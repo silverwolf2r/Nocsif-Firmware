@@ -160,6 +160,37 @@ void nocsif_memdiag_walk(uint32_t caps, nocsif_memdiag_walk_t *out)
     heap_caps_walk(caps, walk_cb, out);
 }
 
+typedef struct {
+    bool                  used;
+    uint32_t              min_size;
+    nocsif_memdiag_blk_t *out;
+    int                   max, n;
+} blk_walk_t;
+
+/* Runs under each heap's lock: keep the `max` largest matching blocks, sorted (insertion), no alloc. */
+static bool blk_cb(walker_heap_into_t heap, walker_block_info_t blk, void *user)
+{
+    (void)heap;
+    blk_walk_t *w = (blk_walk_t *)user;
+    if (blk.used != w->used || (uint32_t)blk.size < w->min_size) return true;
+    nocsif_memdiag_blk_t b = { .addr = (uint32_t)(uintptr_t)blk.ptr, .size = (uint32_t)blk.size };
+    int i = (w->n < w->max) ? w->n++ : w->max;          /* slot past the end = "only if it beats the last" */
+    while (i > 0 && w->out[i - 1].size < b.size) {
+        if (i < w->max) w->out[i] = w->out[i - 1];
+        i--;
+    }
+    if (i < w->max) w->out[i] = b;
+    return true;
+}
+
+int nocsif_memdiag_blocks(uint32_t caps, bool used, uint32_t min_size, nocsif_memdiag_blk_t *out, int max)
+{
+    if (!out || max <= 0) return 0;
+    blk_walk_t w = { .used = used, .min_size = min_size, .out = out, .max = max, .n = 0 };
+    heap_caps_walk(caps, blk_cb, &w);
+    return w.n;
+}
+
 void nocsif_memdiag_extmem_set(size_t limit)
 {
     s_extmem = limit;

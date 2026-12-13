@@ -53,16 +53,24 @@ void nocsif_ui_btn_pwr_double(void);
 void nocsif_ui_btn_fn_short(void);
 void nocsif_ui_btn_fn_double(void);
 
-/* ---- boot splash bring-up log (UI-shell P5) ---- *
- * The boot splash reveals an honest bring-up log; two of its lines —
- * storage and usb — reflect results that aren't known yet when
- * nocsif_ui_init returns. app_main calls these after init, once each
- * result is in, to resolve those lines. Called off the LVGL task; they
- * only publish a small buffer and flag it for the reveal timer to poll.
- * Safe to call even if the UI never came up, or the splash already
- * finished — both are no-ops. `detail` is a short, honest token, e.g.
- * "ready" / "no card" for storage, or "detached" for usb; pass NULL to
- * let storage fall back to ok?"ready":"no card". */
+/* Do Not Disturb or Movie mode is on (the Control Center moon / Life row, or Movie mode). Modules that
+ * make sounds outside the UI (the boot chime, the USB-plug chime) skip them while this is true. Two
+ * cached bools — no NVS, no LVGL; safe from any task. False until the UI has loaded its settings. */
+bool nocsif_ui_quiet(void);
+
+/* Bench hook for the bridge `test` command: post a sample Alert-Center alert of `kind` (an alert_kind_t
+ * index: 1 Phone, 4 Battery, 5 Weather, 6 Signal, 7 Wi-Fi, 8 Tracker, 13 Cell, ...) through the real
+ * notify path, or with ring=true start the alarm ring (kind 3 = the timer ring). Marshalled onto the
+ * LVGL task; false if the UI is not up. The result is logged ("alert <type>: ..." / "ring <type>: ..."). */
+bool nocsif_ui_test_alert(int kind, bool ring);
+
+/* ---- boot splash bring-up log (UI-shell P5) ---------------------------------- *
+ * The boot splash reveals an honest bring-up log; two of its lines (storage, usb) reflect results
+ * that aren't known when nocsif_ui_init returns. app_main calls these AFTER init, once each result
+ * is in, to resolve those lines. Off the LVGL task (they only publish a small buffer + flag the
+ * reveal timer polls). Safe to call even if the UI never came up or the splash already finished
+ * (no-op). `detail` is a short honest token, e.g. "ready" / "no card" (storage) or "detached" (usb);
+ * pass NULL to let storage fall back to ok?"ready":"no card". */
 void nocsif_ui_boot_report_storage(bool ok, const char *detail);
 void nocsif_ui_boot_report_usb(const char *label);
 
@@ -144,6 +152,11 @@ void     nocsif_ui_mirror_knob_state(int *diff, int *early);
  * interval between runs of a 50 ms LVGL timer. 50-60 ms = idle watch; a late timer = the watch itself is
  * lagging. Plain cached scalars, safe from any task. */
 void nocsif_ui_lvgl_tick_stats(uint32_t *avg_x10, uint32_t *max_ms);
+
+/* LoRa Signal Alerts counters as JSON object MEMBERS (no surrounding braces) for the bridge `lal` command:
+ * time per watch state, sweeps, catches vs alerts, strongest reading, the pre-fix rule in shadow. RAM-only,
+ * fixed size. reset=true zeroes them at the watch's next tick. Reads cached values only (no NVS), any task. */
+void nocsif_ui_lal_json(char *out, size_t n, bool reset);
 
 #ifdef __cplusplus
 }

@@ -432,6 +432,38 @@ class RfalRfST25R3916Class : public RfalRfClass {
     ReturnCode rfalTransceiveBlockingTx(uint8_t *txBuf, uint16_t txBufLen, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *actLen, uint32_t flags, uint32_t fwt);
     ReturnCode rfalTransceiveBlockingRx(void);
     ReturnCode rfalTransceiveBlockingTxRx(uint8_t *txBuf, uint16_t txBufLen, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *actLen, uint32_t flags, uint32_t fwt);
+    /* W5-E2d — minimal bare-metal TX arm for the FDT-critical MIFARE-Classic card-emulation reply.
+     * Mirrors ONLY the FIFO-load + TRANSMIT body of rfalTransceiveTx()'s TX_TRANSMIT state, reusing the
+     * MRT (min-FDT), NRT (Rx timeout) and interrupt enables the immediately-preceding manual-parity
+     * transceive (the fixed nonce) already programmed in this listen session. It skips the whole
+     * rfalStartTransceive() + rfalPrepareTransceive() reconfiguration (~20 register ops, each an SPI
+     * burst with a ProcessInterrupts tail) that pushes the reader-dependent {at} reply past the 86.4 us
+     * ISO14443-3A FDT grid, then hands straight to the proven RX FSM (TX_WAIT_TXE -> ... -> RX_DONE) so
+     * receive, parity/CRC keep, FIFO read and cleanup are unchanged. PRECONDITION: called directly after
+     * a completed manual-parity transceive in the same session, with the caller holding the bare-metal
+     * SPI fast path (SPIClass::enterFastMode) — i.e. the W5-E2b transport. On return *tTxIssuedUs is the
+     * esp_timer time the TRANSMIT command was issued (for the on-air turnaround measurement). */
+    /* preArmed: the caller guarantees the chip's TX parity mode and NUM_TX_BYTES are already set for
+     * this frame (held manual parity across a Classic emu session + same-length nonce reply), so the
+     * two FDT-critical register bursts are skipped. false restores the full self-contained arm. */
+    ReturnCode rfalMf1EmuFastReply(const uint8_t *txBuf, uint16_t txBits,
+                                   uint8_t *rxBuf, uint16_t rxBufBits, uint16_t *rxRcvdBits,
+                                   uint32_t flags, uint32_t fwt, bool preArmed, int64_t *tTxIssuedUs);
+    /* W5-E2d probe: copy the 6 per-burst microsecond deltas of the LAST rfalMf1EmuFastReply arm into
+     * out[0..5] ([0]=IRQ-clear [1]=CLEAR_FIFO [2]=parity-RMW [3]=NUM_TX [4]=FIFO-load [5]=TRANSMIT).
+     * Diagnostic only — the stamps are captured on the hot path at ~0.06 us total cost. */
+    void rfalMf1EmuLastArm(uint16_t out[6]);
+    /* W5-E2d iter-4: hold the manual-parity register state across a Classic emu session. While held,
+     * rfalCleanupTransceive() does NOT restore auto parity, so the per-reply parity-RMW can be skipped.
+     * Releasing (false) restores auto parity once, so the listen-mode hardware anticollision that follows
+     * answers with standard parity. Scope it tightly around serveClassicEmu(). */
+    void rfalEmuParityHold(bool on);
+    /* W5-E2d iter-5: pre-arm the {at} reply's parity mode + NUM_TX_BYTES during the nonce's {nr}{ar} RX
+     * wait, so the {at} fast path (preArmed) skips both FDT-critical bursts WITHOUT the nonce reply having
+     * to carry the manual-parity framing itself (which keeps the nonce on its proven auto-parity path).
+     * txBits/flags are the {at} reply's. Call once per nonce exchange, after our nonce TX has clocked out
+     * (rfalIsTransceiveInRx() true) and before the reader's {nr}{ar} lands. Bare-metal; fast mode only. */
+    void rfalEmuPreArmAtReply(uint16_t txBits, uint32_t flags);
     bool rfalIsExtFieldOn(void);
     ReturnCode rfalListenStart(uint32_t lmMask, const rfalLmConfPA *confA, const rfalLmConfPB *confB, const rfalLmConfPF *confF, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *rxLen);
     ReturnCode rfalListenSleepStart(rfalLmState sleepSt, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *rxLen);

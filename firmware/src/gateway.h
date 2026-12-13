@@ -167,10 +167,10 @@ void        nocsif_gateway_set_fast_profile(bool on);        /* LVGL-task-safe (
 bool        nocsif_gateway_fast_profile_wanted(void);        /* RAM-cached                                    */
 bool        nocsif_gateway_fast_profile_persisted(void);     /* NVS read (boot, any task)                     */
 
-/* ---- uplink captive-portal sign-in (the watch's STA behind a hotel/cafe portal) -------------- *
- * Detected on a fresh STA link when travel-routing. autoaccept (opt-in) clicks a simple Terms/Continue
- * page; passthru (opt-in, Tier 2) relays the venue portal to a downstream phone so the user completes a
- * login/code sign-in through the watch. signin() forces a probe + accept attempt now (the UI button). */
+/* ---- uplink sign-in page (the watch's STA behind a hotel/cafe portal) ------------------------- *
+ * Thin Travel Router view of signin.h (the engine, shared with normal mode: checked on every join,
+ * auto-accept on by default). passthru (opt-in, Tier 2) stays here: it relays the venue's page to a
+ * downstream phone so the owner completes a typed sign-in through the watch. signin() = probe + accept now. */
 void        nocsif_gateway_uplink_autoaccept(bool on);
 void        nocsif_gateway_uplink_passthru(bool on);
 void        nocsif_gateway_uplink_signin(void);

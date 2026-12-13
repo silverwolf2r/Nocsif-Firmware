@@ -84,7 +84,14 @@ static const char *TAG = "ui_nav";
  * live state that needs to survive being navigated away from. */
 #define NAV_FLAG_PIN    LV_OBJ_FLAG_USER_1
 
-/* The nav stack of screen roots; s_stack[0] is always Home, and s_sp indexes the current top. */
+/* A screen root carrying this flag opts OUT of swipe-to-back: screen_gesture_cb ignores a
+ * swipe-right on it, so the ONLY way back is the corner arrow. Set via
+ * nocsif_nav_disable_swipe_back — for the NFC read screens, where a tag pressed to the antenna
+ * can drag as a swipe and pop the screen mid-read. The corner arrow (back_click_cb) is a CLICK,
+ * not a GESTURE, so it keeps working. */
+#define NAV_FLAG_NO_SWIPE_BACK  LV_OBJ_FLAG_USER_2
+
+/* Nav stack of screen roots. s_stack[0] is Home; s_sp indexes the top. */
 static lv_obj_t *s_stack[NAV_STACK_MAX];
 static int       s_sp = -1;
 
@@ -444,23 +451,29 @@ static void row_click_cb(lv_event_t *e)
  * normal row navigation is unaffected. */
 static void screen_gesture_cb(lv_event_t *e)
 {
-    (void)e;
+    /* The handler is bound to the screen root; a screen that opted out (NFC read screens) ignores
+     * swipe-back so an accidental swipe while a tag is on the antenna can't navigate away. */
+    lv_obj_t *scr = (lv_obj_t *)lv_event_get_current_target(e);
+    if (scr != NULL && lv_obj_has_flag(scr, NAV_FLAG_NO_SWIPE_BACK)) return;
     lv_indev_t *indev = lv_indev_active();
     if (indev != NULL && lv_indev_get_gesture_dir(indev) == LV_DIR_RIGHT) {
         nav_back_user();
     }
 }
 
-/* ---- dashed header rule ---- *
- * LVGL v9 only supports solid borders, so the single antique dashed rule (spec
- * sections 4/6) is drawn as a 1px ARGB8888 canvas with a 2-on/4-off dash pattern
- * written pixel by pixel. Each screen gets its own small persistent PSRAM buffer
- * (about 1.5 KB); since screens are cached for the app's lifetime, it's never freed
- * until the screen itself is deleted. A failure here is purely cosmetic — the rule
- * just doesn't appear — never fatal. */
-/* Frees the canvas's PSRAM buffer when the canvas object is deleted. lv_canvas
- * does not own the buffer itself, so without this a screen freed on nav-back would
- * leak that buffer every time it's rebuilt. */
+/* Opt a scaffolded screen out of swipe-to-back (corner arrow still navigates). Idempotent. */
+void nocsif_nav_disable_swipe_back(lv_obj_t *scr)
+{
+    if (scr != NULL) lv_obj_add_flag(scr, NAV_FLAG_NO_SWIPE_BACK);
+}
+
+/* ---- dashed header rule ---------------------------------------------------- *
+ * LVGL v9 borders are solid-only, so the one antique dashed rule (spec §4/§6) is a
+ * 1px ARGB8888 canvas with a 2-on/4-off dash written per-pixel. One small persistent
+ * PSRAM buffer per screen (~1.5 KB); screens are cached for the app's life so it is
+ * never freed. A failure is cosmetic (no rule) — never fatal. */
+/* Free the canvas's PSRAM buffer when the canvas is deleted. lv_canvas does NOT own the
+ * buffer, so a screen freed on nav-back would otherwise leak it on each rebuild. */
 static void dashed_rule_deleted_cb(lv_event_t *e)
 {
     uint8_t *buf = (uint8_t *)lv_event_get_user_data(e);

@@ -71,8 +71,26 @@ class SPIClass {
      * the pool; idempotent, returns true once the bounce is resident. */
     static bool reserveBounce();
 
+    /* W5-E2b — bare-metal SPI3 fast path for the MIFARE-Classic card-emulation critical window.
+     * enterFastMode() acquires + holds the spi_master bus for the whole emulation session and drives
+     * the GPSPI3 peripheral registers directly (hal/spi_ll.h) for every transfer — ~6 us/op vs the
+     * ~33-90 us spi_master tax (measured by the E2b gate), which is what lets a reply fit the 86.4 us
+     * ISO-14443-3A FDT grid. RFAL's transparent-mode framing (manual parity, FDT-timed TX) and the
+     * CRYPTO1 cipher are UNCHANGED — only the byte transport underneath is swapped. CS stays driven by
+     * RFAL via digitalWrite(csPin); csPin is forced high for the one-time config warm-up. beginTransaction/
+     * endTransaction become no-ops while fast (the bus is held + the peripheral configured for the
+     * session). exitFastMode() hands the bus back cleanly so SD + LoRa work afterward. The caller MUST
+     * already hold nocsif_sdcard_lock so SPI3 is ours for the window. */
+    void enterFastMode(int csPin);
+    void exitFastMode();
+    bool fastMode() const { return _fast; }
+    /* True while ANY SPIClass instance is in fast mode — lets the responder's transceive loop
+     * (rfal_mf1.cpp) switch its poll from delay(1) to a tight cycle-bounded spin for the FDT window. */
+    static bool fastActive();
+
   private:
     spi_device_handle_t _dev;
+    bool                _fast = false;
 };
 
 #endif /* NOCSIF_ARDUINO_COMPAT_SPI_H */

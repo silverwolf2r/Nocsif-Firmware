@@ -18,6 +18,7 @@
 #include "esp_core_dump.h"
 #include "nvs_flash.h"
 #include "nvs.h"
+#include "flash_safe.h"   /* clear_crash runs on taskLVGL (Diagnostics), which may have a PSRAM stack */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -254,6 +255,24 @@ void nocsif_reliability_force_safe_mode(void)
     s_safe_mode = true;
 }
 
+/* Flash-safe op bodies (nocsif_flash_safe_call): NVS calls only, logging stays on the caller. */
+static esp_err_t op_clear_streak(void *a)
+{
+    uint8_t *was = a;
+    *was = 0;
+    nvs_get_u8(s_nvs, REL_KEY_STREAK, was);
+    if (*was == 0) return ESP_ERR_NOT_FOUND;              /* nothing to clear */
+    esp_err_t err = nvs_set_u8(s_nvs, REL_KEY_STREAK, 0);
+    return err == ESP_OK ? nvs_commit(s_nvs) : err;
+}
+
+static esp_err_t op_clear_lastcrash(void *a)
+{
+    (void)a;
+    nvs_erase_key(s_nvs, REL_KEY_LASTCRASH);               /* ESP_ERR_NVS_NOT_FOUND is fine */
+    return nvs_commit(s_nvs);
+}
+
 void nocsif_reliability_mark_healthy(void)
 {
     if (s_healthy_marked) return;
@@ -261,12 +280,8 @@ void nocsif_reliability_mark_healthy(void)
 
     if (!s_nvs_open) return;
     uint8_t streak = 0;
-    nvs_get_u8(s_nvs, REL_KEY_STREAK, &streak);
-    if (streak != 0) {
-        if (nvs_set_u8(s_nvs, REL_KEY_STREAK, 0) == ESP_OK) {
-            nvs_commit(s_nvs);
-            ESP_LOGI(TAG, "healthy dwell reached — crash streak cleared (was %u)", streak);
-        }
+    if (nocsif_flash_safe_call(op_clear_streak, &streak) == ESP_OK) {
+        ESP_LOGI(TAG, "healthy dwell reached — crash streak cleared (was %u)", streak);
     }
 }
 
@@ -346,8 +361,7 @@ void nocsif_reliability_clear_crash(void)
 {
     s_last_crash[0] = '\0';
     if (s_nvs_open) {
-        nvs_erase_key(s_nvs, REL_KEY_LASTCRASH);   /* ESP_ERR_NVS_NOT_FOUND is fine */
-        nvs_commit(s_nvs);
+        (void)nocsif_flash_safe_call(op_clear_lastcrash, NULL);   /* Diagnostics: runs on taskLVGL */
     }
     ESP_LOGI(TAG, "crash record cleared");
 }

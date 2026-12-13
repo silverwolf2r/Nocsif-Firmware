@@ -985,6 +985,20 @@ static void post(const audio_cmd_t *c)
 
 void nocsif_audio_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct)
 {
+    if (s_muted) {
+        return;                     /* the master Sounds switch silences every feature tone too (2026-12-11) */
+    }
+    /* ...and the master Volume (System > Sound, the Control Center slider) scales it like a cue, so the
+     * watch volume really sets how loud alert chimes and tool tones are. 0 = silent. */
+    const uint32_t v = (uint32_t)(volume_pct > 100 ? 100 : volume_pct) * s_vol / 255;
+    if (v == 0) {
+        return;
+    }
+    nocsif_audio_test_tone(freq_hz, ms, (uint8_t)v);
+}
+
+void nocsif_audio_test_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct)
+{
     if (freq_hz == 0 || ms == 0 || volume_pct == 0) {
         return;
     }

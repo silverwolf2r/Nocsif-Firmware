@@ -125,8 +125,11 @@ const char *nocsif_weather_code_text(int code);
  * The watch's current UTC offset, auto-detected over WiFi: from Open-Meteo's `utc_offset_seconds`
  * (timezone=auto) when a location is known, or an ip-api.com IP-geo lookup as a no-GPS bootstrap.
  * The offset ALREADY includes DST for the location + date, so the clock follows DST + travel with no
- * hand-coded rule. Persisted across reboots. ui.c uses it to set the home-local RTC when "auto
- * timezone" is on, re-applying whenever the offset changes (nocsif_weather_tz_gen). */
+ * hand-coded rule. Travel: each fresh Wi-Fi link re-checks the network's zone (IP-geo) and moves the
+ * location + zone when it is far away in another zone (a recent GPS fix vetoes impossible jumps), and a
+ * GPS fix far from the stored location replaces a zone >= 2 h off its solar time with a whole-hour
+ * estimate ("GPS estimate") until the next fetch. Persisted across reboots. ui.c uses it to set the
+ * home-local RTC when "auto timezone" is on, re-applying whenever the offset changes (nocsif_weather_tz_gen). */
 
 /* Current detected offset in minutes east of UTC + (optional) the IANA zone name ("America/Denver").
  * Returns false until an offset has been detected (or restored from NVS); *off_min/name untouched then

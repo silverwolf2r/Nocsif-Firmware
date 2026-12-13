@@ -111,6 +111,7 @@ typedef enum {
     CMD_NOTIF_SET,         /* phone-notifications gate on/off (arg = 0/1): live CCCD write     */
     CMD_HIDBOND_META,      /* record a HID host (keyboard) bond into its metadata list (NVS)   */
     CMD_HIDBOND_FORGET,    /* delete one saved HID host's bond + drop its link if it's live    */
+    CMD_IOS_SAVE,          /* persist the remembered-iPhone list (NVS "ble_ios")               */
 } ble_cmd_type_t;
 
 typedef struct {
@@ -176,8 +177,12 @@ static portMUX_TYPE       s_dev_mux = portMUX_INITIALIZER_UNLOCKED;
 /* ---- omit list (persisted; addresses dropped at ingestion) ------------------------- *
  * Loaded ONCE from NVS in nocsif_ble_init (before any scan, so the host-task reader can't race the
  * load). Read lock-free-ish by omit_contains on the host task under s_omit_mux; mutated + persisted
- * only from the LVGL task (the sole writer), so omit_save reads the array without the lock. */
-static nocsif_ble_omit_t  s_omit[NOCSIF_BLE_OMIT_MAX];
+ * only from the LVGL task (the sole writer), so omit_save reads the array without the lock.
+ * The array is PSRAM, not internal .bss (docs/RAM-BUDGET.md "Static DRAM is the contiguous pool"): it is
+ * CPU-only and task-context (host task + LVGL; never the controller / an ISR), allocated by omit_load at
+ * nocsif_ble_init. s_omit_cnt only grows in omit_load / omit_add, both of which check s_omit, so with a
+ * NULL table (PSRAM exhausted at boot) the count stays 0 and every other reader's loop never indexes it. */
+static nocsif_ble_omit_t *s_omit;            /* PSRAM [NOCSIF_BLE_OMIT_MAX] */
 static volatile int       s_omit_cnt;
 static bool               s_omit_loaded;
 static portMUX_TYPE       s_omit_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -277,6 +282,15 @@ static int16_t            s_hunt_peak;        /* strongest (closest) RSSI seen s
 static int64_t            s_hunt_last_us;     /* last time the target was heard                */
 static uint16_t           s_hunt_frames;      /* adverts heard from the target since pinned    */
 static char               s_hunt_name[BLE_NAME_MAX];
+/* Per-advert ring (Signal Hunt pointing): EVERY advert's raw RSSI + arrival time, so the UI can bin each one
+ * at the heading it was heard at instead of sampling only the last advert per 90 ms tick through the EMA.
+ * Producer dev_upsert (host task), consumer nocsif_ble_hunt_drain (LVGL task), both under s_dev_mux.
+ * 16 x 5 B static — small enough to stay internal. */
+#define HUNT_RING_N 16
+static int8_t             s_hunt_ring_rssi[HUNT_RING_N];
+static uint32_t           s_hunt_ring_ms[HUNT_RING_N];   /* esp_timer ms */
+static uint32_t           s_hunt_seq;         /* adverts written to the ring (monotonic, never reset) */
+static uint32_t           s_hunt_seq_base;    /* s_hunt_seq when the current target was pinned        */
 
 /* ---- advert PCAP export (M7-P4·3) -------------------------------------------------- *
  * Records every received advertisement to /sd as a Wireshark-readable PCAP. Since the single
@@ -491,6 +505,24 @@ static void hidbond_cfg_load(void);      /* fwd */
  * registered PERMANENTLY at boot (gatt_server_register), so s_hid_mode no longer gates whether the
  * table exists — it just means "currently advertising/linked as a keyboard" (RAM Phase 2 #10). */
 static uint8_t            s_hid_mode;                        /* currently advertising/linked as a keyboard */
+/* iPhone keyboard gating (see "iOS on-screen-keyboard coexistence" below). */
+#define IOS_HOST_MAX        4           /* remembered iPhones (identity addresses, NVS "ble_ios")         */
+static uint8_t            s_ios_addr[IOS_HOST_MAX][6];  /* known iPhones (NimBLE byte order)               */
+static uint8_t            s_ios_kbd[IOS_HOST_MAX];      /* 1 = the last map that iPhone read had the keyboard */
+static int                s_ios_cnt;
+static volatile bool      s_link_ios;         /* the live link is an iPhone (remembered, or ANCS found on it) */
+static volatile bool      s_map_read;         /* the host read the Report Map on this link                    */
+static volatile bool      s_map_kbd;          /* ...and the map it read had the keyboard collection           */
+static volatile bool      s_map_resync_pending; /* Service Changed sent, waiting for the re-read             */
+static volatile int       s_map_resyncs;      /* switches tried for the current intent (loop guard)          */
+static esp_timer_handle_t s_map_timer;
+static void ios_remember(const uint8_t a[6], bool kbd);
+static void ios_forget(const uint8_t a[6]);
+static void phone_meta_remove(const uint8_t addr[6]);   /* fwd: "Forget phone" drops its metadata */
+static void ios_list_load(void);
+static void ios_list_save(void);
+static void hid_map_sync(const char *why);
+static int  ios_find(const uint8_t a[6]);
 static volatile int       s_hid_state;                      /* nocsif_ble_hid_state_t                   */
 static uint16_t           s_hid_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t           s_hid_input_val;                  /* keyboard input report handle (notify, ID1)*/
@@ -597,6 +629,9 @@ static void dev_upsert(const uint8_t addr[6], uint8_t addr_type, int8_t rssi, bo
         if (rssi > s_hunt_peak) s_hunt_peak = rssi;   /* closer = higher (less negative) */
         s_hunt_last_us = now;
         if (s_hunt_frames < 0xFFFF) s_hunt_frames++;
+        s_hunt_ring_rssi[s_hunt_seq % HUNT_RING_N] = rssi;              /* every advert, for the bearing */
+        s_hunt_ring_ms[s_hunt_seq % HUNT_RING_N]   = (uint32_t)(now / 1000);
+        s_hunt_seq++;
     }
     portEXIT_CRITICAL(&s_dev_mux);
 }
@@ -1602,6 +1637,12 @@ static void anc_set_ready(void)
 {
     s_anc_state = NOCSIF_ANCS_READY;
     ams_start_discovery();          /* ANCS's ATT work is done — now discover AMS on the same link */
+    if (!s_link_ios && s_phone_conn_valid) {        /* ANCS only exists on an iPhone/iPad: remember it */
+        s_link_ios = true;
+        ios_remember(s_phone_conn_addr, s_map_read ? s_map_kbd : true);
+        ESP_LOGI(TAG, "hid: host is an iPhone — its link carries the keyboard only in keyboard mode");
+    }
+    hid_map_sync("iPhone linked");
     ios_kbd_check();
 }
 
@@ -1946,38 +1987,181 @@ static int peer_name_read(uint16_t conn, bool is_hid)
 }
 
 /* ---- iOS on-screen-keyboard coexistence ------------------------------------------- *
- * iOS hides its software keyboard whenever a HID keyboard is connected, so pairing the watch used to steal
- * the phone's keyboard until you unpaired. The Consumer "AL Keyboard Layout" usage (0x01AE) brings the iOS
- * on-screen keyboard back WITHOUT dropping the link (our Consumer report already spans 0..0x3FF, so no
- * report-map change). But it is a TOGGLE, and HID gives us no way to read the phone's keyboard state — so
- * the only moment its effect is predictable is right after a fresh connect, when iOS has just hidden the
- * keyboard. Rules that follow from that:
- *   - once per link: the auto-nudge goes out at most once per connection, never on a re-subscribe or
- *     re-encrypt of a link that is still up (a second send would flip the keyboard back off);
- *   - event-driven: it waits for BOTH halves of the unified bond — HID ready (bonded + subscribed) AND
- *     ANCS READY, which only an Apple host reaches (a computer host is never nudged: the usage is a layout
- *     switch there at worst). Whichever completes last arms it, so a slow post-boot reconnect can no longer
- *     outrun a fixed timer and miss the nudge;
- *   - blips are not re-nudged: a link that drops and comes straight back keeps whatever keyboard state iOS
- *     already had, and a blind re-send is exactly what used to turn the keyboard off "later". A gap longer
- *     than IOS_KBD_BLIP_US is treated as a genuine new connect.
- * The manual "Show phone keyboard" row stays as the fallback re-trigger for the rare drift. */
+ * iOS hides its software keyboard whenever a HID KEYBOARD is connected. The phone link is one bond that
+ * carries ANCS + AMS + HID, so being paired used to take the iPhone's on-screen keyboard away.
+ *
+ * Structural fix (owner's call: ONE pairing, no second "keyboard" entry): the Report Map VALUE is chosen
+ * per link. A host we know is an iPhone (ANCS found on it — persisted as "ble_ios") reads a map WITHOUT the
+ * keyboard collection (mouse + consumer only) unless keyboard mode (Controllers) is on, so iOS never sees
+ * a keyboard and never hides its own. Computers always read the full map, exactly as before.
+ * When the wanted map changes on a live iPhone link (first pairing — we learn it is an iPhone only after
+ * ANCS — or entering / leaving keyboard mode) we send Service Changed so iOS re-discovers; if it has not
+ * re-read the map within HID_MAP_REREAD_US we drop the link and iOS reconnects (bonded HID) and reads it.
+ * A loop guard stops after HID_MAP_RESYNC_MAX tries and falls back to the old AL-Keyboard-Layout nudge.
+ *
+ * The nudge (Consumer 0x01AE, a TOGGLE) is now only that fallback: an iPhone link that still carries the
+ * keyboard outside keyboard mode. It goes out once per link, after HID + ANCS are both ready. The old
+ * "reconnect within 20 s = blip, keep iOS's state" rule is gone: on-watch evidence (2026-12-11, phone
+ * Bluetooth off/on, reconnect after 8.3 s) showed iOS had hidden the keyboard again and the rule left it
+ * hidden. The manual "Show phone keyboard" row stays as a re-trigger. */
 #define IOS_KBD_SETTLE_US   1200000LL   /* let iOS finish its own post-connect keyboard handling first */
-#define IOS_KBD_BLIP_US    20000000LL   /* reconnect within this of the last drop = blip: keep iOS's state */
+#define HID_MAP_REREAD_US   1500000LL   /* Service Changed → wait this long for iOS to re-read the map   */
+#define HID_MAP_RESYNC_MAX  2           /* map switches tried per intent before falling back to the nudge */
 
 static esp_timer_handle_t s_ios_kbd_timer;
 static bool               s_ios_kbd_armed;    /* settle timer running for this link                          */
 static bool               s_ios_kbd_done;     /* this link's keyboard state is settled (nudged, or inherited) */
-static int64_t            s_ios_kbd_drop_us;  /* when the last SETTLED link dropped (0 = none since boot)     */
+
+
+static int ios_find(const uint8_t a[6])
+{
+    for (int i = 0; i < s_ios_cnt; i++) if (memcmp(s_ios_addr[i], a, 6) == 0) return i;
+    return -1;
+}
+
+/* NVS "ble_ios" = "AABBCCDDEEFF:k,..." (k = last map had keyboard). Loaded with the phone config. */
+static void ios_list_load(void)
+{
+    char v[IOS_HOST_MAX * 16 + 1];
+    if (nocsif_settings_get_str("ble_ios", v, sizeof v, "") != ESP_OK) v[0] = '\0';
+    int n = 0;
+    for (const char *p = v; *p && n < IOS_HOST_MAX; ) {
+        if (strlen(p) < 14 || p[12] != ':') break;
+        for (int i = 0; i < 6; i++) {
+            char b[3] = { p[i * 2], p[i * 2 + 1], 0 };
+            s_ios_addr[n][i] = (uint8_t)strtol(b, NULL, 16);
+        }
+        s_ios_kbd[n++] = (p[13] == '1');
+        p += 14;
+        if (*p == ',') p++;
+    }
+    s_ios_cnt = n;
+}
+
+static void ios_list_save(void)        /* worker task only (NVS) */
+{
+    uint8_t addr[IOS_HOST_MAX][6], kbd[IOS_HOST_MAX];
+    portENTER_CRITICAL(&s_phone_mux);                  /* snapshot: the host task may update the list */
+    int n = s_ios_cnt;
+    memcpy(addr, s_ios_addr, sizeof addr);
+    memcpy(kbd, s_ios_kbd, sizeof kbd);
+    portEXIT_CRITICAL(&s_phone_mux);
+    char v[IOS_HOST_MAX * 16 + 1];
+    size_t o = 0;
+    v[0] = '\0';
+    for (int i = 0; i < n && o + 16 < sizeof v; i++) {
+        for (int k = 0; k < 6; k++) o += (size_t)snprintf(v + o, sizeof v - o, "%02X", addr[i][k]);
+        o += (size_t)snprintf(v + o, sizeof v - o, ":%d%s", kbd[i] ? 1 : 0, i + 1 < n ? "," : "");
+    }
+    nocsif_settings_set_str("ble_ios", v);
+}
+
+/* Remember `a` as an iPhone (newest first; the oldest drops off a full list). Host task: RAM + post. */
+static void ios_remember(const uint8_t a[6], bool kbd)
+{
+    portENTER_CRITICAL(&s_phone_mux);
+    int i = ios_find(a);
+    if (i < 0) {
+        if (s_ios_cnt < IOS_HOST_MAX) s_ios_cnt++;
+        i = s_ios_cnt - 1;
+    }
+    for (; i > 0; i--) { memcpy(s_ios_addr[i], s_ios_addr[i - 1], 6); s_ios_kbd[i] = s_ios_kbd[i - 1]; }
+    memcpy(s_ios_addr[0], a, 6);
+    s_ios_kbd[0] = kbd;
+    portEXIT_CRITICAL(&s_phone_mux);
+    post(CMD_IOS_SAVE);
+}
+
+static void ios_forget(const uint8_t a[6])   /* worker task (forget paths) */
+{
+    portENTER_CRITICAL(&s_phone_mux);
+    int i = ios_find(a);
+    if (i >= 0) {
+        for (; i < s_ios_cnt - 1; i++) { memcpy(s_ios_addr[i], s_ios_addr[i + 1], 6); s_ios_kbd[i] = s_ios_kbd[i + 1]; }
+        s_ios_cnt--;
+    }
+    portEXIT_CRITICAL(&s_phone_mux);
+    if (i >= 0) ios_list_save();
+}
+
+/* Report Map choice for a read on `conn`: the keyboard collection unless the host is a known iPhone and
+ * keyboard mode is off. Host task (GATT access callback) — RAM only. */
+static bool hid_map_want_kbd(uint16_t conn)
+{
+    if (s_hid_mode) return true;
+    if (s_link_ios && conn == s_anc_conn) return false;
+    struct ble_gap_conn_desc d;
+    if (ble_gap_conn_find(conn, &d) == 0 && ios_find(d.peer_id_addr.val) >= 0) return false;
+    return true;
+}
+
+/* Does the iPhone on the live link currently have the keyboard? The map it read on this link if it read
+ * one, else what it read last time (iOS may reuse a cached map), else assume yes. */
+static bool hid_map_effective_kbd(void)
+{
+    if (s_map_read) return s_map_kbd;
+    int i = s_phone_conn_valid ? ios_find(s_phone_conn_addr) : -1;
+    return i >= 0 ? s_ios_kbd[i] != 0 : true;
+}
+
+static void ios_kbd_check(void);
+
+static void hid_map_timer_cb(void *arg)
+{
+    (void)arg;
+    s_map_resync_pending = false;
+    if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE) return;
+    if (s_map_read) {
+        ESP_LOGI(TAG, "hid: iPhone re-read the HID map in place (keyboard %s)", s_map_kbd ? "on" : "off");
+        ios_kbd_check();
+        return;
+    }
+    ESP_LOGI(TAG, "hid: iPhone did not re-read the HID map — reconnecting so it does");
+    ble_gap_terminate(s_anc_conn, BLE_ERR_REM_USER_CONN_TERM);   /* DISCONNECT re-advertises */
+}
+
+/* Make the live iPhone link's keyboard match keyboard mode. Any task (NimBLE API is locked). */
+static void hid_map_sync(const char *why)
+{
+    if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE || !s_link_ios || s_map_resync_pending) return;
+    bool want = s_hid_mode != 0;
+    if (hid_map_effective_kbd() == want) { s_map_resyncs = 0; return; }
+    if (s_map_resyncs >= HID_MAP_RESYNC_MAX) {
+        ESP_LOGW(TAG, "hid: iPhone kept its old HID map after %d tries — falling back to the keyboard nudge",
+                 HID_MAP_RESYNC_MAX);
+        return;
+    }
+    s_map_resyncs++;
+    s_map_read = false;                       /* watch for the re-read */
+    s_map_resync_pending = true;
+    ESP_LOGI(TAG, "hid: %s — telling the iPhone the HID map changed (keyboard %s, try %d)",
+             why, want ? "on" : "off", s_map_resyncs);
+    ble_svc_gatt_changed(0x0001, 0xFFFF);
+    if (s_map_timer == NULL) {
+        const esp_timer_create_args_t a = { .callback = hid_map_timer_cb, .name = "hidmap" };
+        esp_timer_create(&a, &s_map_timer);
+    }
+    if (s_map_timer) {
+        esp_timer_stop(s_map_timer);
+        esp_timer_start_once(s_map_timer, HID_MAP_REREAD_US);
+    }
+}
+
+/* The nudge applies only when the iPhone still has the keyboard outside keyboard mode (map switch not
+ * possible or still pending → wait). */
+static bool ios_kbd_nudge_wanted(void)
+{
+    return nocsif_ble_hid_ready() && s_anc_state == NOCSIF_ANCS_READY && !s_hid_mode &&
+           !s_map_resync_pending && hid_map_effective_kbd();
+}
 
 static void ios_kbd_show_cb(void *arg)
 {
     (void)arg;
     s_ios_kbd_armed = false;
-    /* Re-check at fire time: the link may have dropped or lost encryption during the settle delay. If it
-     * completes "ready" again without a disconnect, ios_kbd_check re-arms (nothing has been sent yet). */
-    if (!nocsif_ble_hid_ready() || s_anc_state != NOCSIF_ANCS_READY) {
-        ESP_LOGI(TAG, "hid: iOS keyboard nudge deferred — link not ready when the settle timer fired");
+    /* Re-check at fire time: the link may have dropped, lost encryption, or switched maps meanwhile. */
+    if (!ios_kbd_nudge_wanted()) {
+        ESP_LOGI(TAG, "hid: iOS keyboard nudge skipped — link not ready or no keyboard on the iPhone");
         return;
     }
     s_ios_kbd_done = true;
@@ -1985,21 +2169,12 @@ static void ios_kbd_show_cb(void *arg)
     nocsif_ble_hid_consumer(NOCSIF_HID_CC_KBD_LAYOUT);
 }
 
-/* Call after any transition that can complete the pair (HID SUBSCRIBE / ENC_CHANGE, ANCS READY). Arms the
- * one-shot settle timer the first time both are true on a link; a disconnect resets it for the next link. */
+/* Call after any transition that can complete the pair (HID SUBSCRIBE / ENC_CHANGE, ANCS READY, a map
+ * re-read). Arms the one-shot settle timer once per link; a disconnect resets it for the next link. */
 static void ios_kbd_check(void)
 {
     if (s_ios_kbd_done || s_ios_kbd_armed) return;                              /* once per link */
-    if (!nocsif_ble_hid_ready() || s_anc_state != NOCSIF_ANCS_READY) return;    /* not both yet   */
-    int64_t now = esp_timer_get_time();
-    if (s_ios_kbd_drop_us != 0 && now - s_ios_kbd_drop_us < IOS_KBD_BLIP_US) {
-        /* Reconnect blip: iOS still holds the keyboard state the previous link settled — a re-send would
-         * toggle it off. Inherit it (so a later drop within the window inherits again) and stay quiet. */
-        ESP_LOGI(TAG, "hid: reconnected %lld ms after the last drop — keeping iOS's keyboard state (no nudge)",
-                 (long long)((now - s_ios_kbd_drop_us) / 1000));
-        s_ios_kbd_done = true;
-        return;
-    }
+    if (!ios_kbd_nudge_wanted()) return;
     if (s_ios_kbd_timer == NULL) {
         const esp_timer_create_args_t a = { .callback = ios_kbd_show_cb, .name = "ioskbd" };
         esp_timer_create(&a, &s_ios_kbd_timer);
@@ -2011,13 +2186,18 @@ static void ios_kbd_check(void)
     }
 }
 
-/* Disconnect: remember when a settled link dropped (for the blip window) and reset the per-link latches. */
+/* Disconnect: reset the per-link latches (nudge + map state). s_map_resyncs survives so a reconnect that
+ * still has the wrong map counts against the loop guard. */
 static void ios_kbd_link_dropped(void)
 {
-    s_ios_kbd_drop_us = s_ios_kbd_done ? esp_timer_get_time() : 0;
     s_ios_kbd_done  = false;
     s_ios_kbd_armed = false;
     if (s_ios_kbd_timer) esp_timer_stop(s_ios_kbd_timer);
+    s_link_ios = false;
+    s_map_read = false;
+    s_map_kbd  = false;
+    s_map_resync_pending = false;
+    if (s_map_timer) esp_timer_stop(s_map_timer);
 }
 
 /* ---- ANCS GAP events (our connectable advertising) --------------------------------- */
@@ -2025,23 +2205,45 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
 {
     (void)arg;
     switch (event->type) {
-    case BLE_GAP_EVENT_CONNECT:
-        if (event->connect.status == 0) {
-            /* Unified bond: one link is both the phone companion (ANCS/AMS, GATT client) and the HID keyboard (controllers, GATT server). */
+    case BLE_GAP_EVENT_CONNECT: {
+        /* ESP NimBLE delivers a peripheral's CONNECT only after it has read the host's LL version, and
+         * connect.status is THAT read's HCI status — a live link can arrive with status != 0 (a Windows PC
+         * answered 0x1A "unsupported remote feature", seen 2026-12-12). Trust the link, not the status:
+         * treating it as a failed connect left the link unregistered and re-advertised into a full
+         * connection table (adv_start rc=6). */
+        struct ble_gap_conn_desc cd;
+        bool live = ble_gap_conn_find(event->connect.conn_handle, &cd) == 0;
+        if (event->connect.status == 0 || live) {
+            if (event->connect.status != 0)
+                ESP_LOGI(TAG, "ble: link up despite connect status %d (host's version read) — continuing",
+                         event->connect.status);
+            /* UNIFIED BOND: one link is both the phone companion (ANCS/AMS, we are the GATT client) and the
+             * HID keyboard (controllers, we are the GATT server). Set BOTH conn handles to it. */
             s_anc_conn  = event->connect.conn_handle;
             s_hid_conn  = event->connect.conn_handle;
             s_anc_state = NOCSIF_ANCS_CONNECTED;
             s_hid_state = NOCSIF_HID_CONNECTED;
             s_want_ancs = true;                              /* the Resilience-Test "Connect to watch" path
                                                               * relies on this so its bond persists */
-            ESP_LOGI(TAG, "ble: host connected (conn=%u) — requesting pairing", s_anc_conn);
-            ble_gap_security_initiate(s_anc_conn);           /* prompt the host to pair/bond */
+            if (s_hid_encrypted && s_hid_subscribed) s_hid_state = NOCSIF_HID_READY;   /* ENC may come first */
+            /* Ask a new host to pair — but NOT when the link is already encrypted. A bonded iPhone restores
+             * encryption itself, often before this event is delivered; a Security Request on an encrypted
+             * link is never answered, so NimBLE's SMP timed out 30 s later and reported ENC_CHANGE status 13
+             * on a healthy link, which marked HID dead (controllers + "Show phone keyboard" stopped working).
+             * Seen on-watch 2026-12-11 after every reconnect. */
+            if (live && cd.sec_state.encrypted) {
+                ESP_LOGI(TAG, "ble: host connected (conn=%u) — already encrypted (bonded)", s_anc_conn);
+            } else {
+                ESP_LOGI(TAG, "ble: host connected (conn=%u) — requesting pairing", s_anc_conn);
+                ble_gap_security_initiate(s_anc_conn);       /* prompt the host to pair/bond */
+            }
         } else {
             ESP_LOGW(TAG, "ble: connect failed status=%d", event->connect.status);
             /* Phantom connect-fail: never clobber a live link; only re-advertise if truly idle. */
             if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE && s_want_ancs) ancs_adv_start();
         }
         return 0;
+    }
     case BLE_GAP_EVENT_DISCONNECT:
         ESP_LOGI(TAG, "ble: disconnected (reason=%d)", event->disconnect.reason);
         s_anc_conn = BLE_HS_CONN_HANDLE_NONE;
@@ -2057,8 +2259,16 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
         if (s_want_ancs) { s_anc_state = NOCSIF_ANCS_ADVERTISING; ancs_adv_start(); }
         else             { s_anc_state = NOCSIF_ANCS_IDLE; }
         return 0;
-    case BLE_GAP_EVENT_ENC_CHANGE:
+    case BLE_GAP_EVENT_ENC_CHANGE: {
         ESP_LOGI(TAG, "ble: encryption status=%d", event->enc_change.status);
+        struct ble_gap_conn_desc ed;
+        bool ed_ok = ble_gap_conn_find(event->enc_change.conn_handle, &ed) == 0;
+        if (event->enc_change.status != 0 && ed_ok && ed.sec_state.encrypted) {
+            /* A late failure (e.g. an unanswered Security Request timing out) on a link that IS encrypted:
+             * the link is fine — keep it and its HID/ANCS state. */
+            ESP_LOGW(TAG, "ble: ignoring security result %d — the link is encrypted", event->enc_change.status);
+            return 0;
+        }
         s_hid_encrypted = (event->enc_change.status == 0);
         if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE) s_anc_conn = event->enc_change.conn_handle;  /* recover */
         if (s_hid_conn == BLE_HS_CONN_HANDLE_NONE) s_hid_conn = event->enc_change.conn_handle;
@@ -2073,6 +2283,7 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
                 s_phone_conn_valid = true;
                 memcpy(s_meta_addr, desc.peer_id_addr.val, 6);
                 s_meta_atype = desc.peer_id_addr.type;
+                if (ios_find(desc.peer_id_addr.val) >= 0) s_link_ios = true;   /* known iPhone */
             }
             /* Read the phone's GAP name first (friendly label), then start ANCS discovery from the read's completion callback. */
             if (peer_name_read(s_anc_conn, false) != 0) {
@@ -2081,9 +2292,18 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
                 anc_start_discovery();
             }
         } else {
+            /* Pairing / encryption really failed (rejected prompt, missing keys after a one-sided forget,
+             * timeout). Drop the link: left up, it is useless (no ANCS, no HID) and it keeps the advert down,
+             * so the watch vanishes from the phone's Bluetooth list until a reboot. The DISCONNECT handler
+             * re-advertises. If the phone still holds an old bond, it must forget "NocSif" too. */
             s_anc_state = NOCSIF_ANCS_FAILED;
+            ESP_LOGW(TAG, "ble: pairing/encryption failed (status=%d) — dropping the link and re-advertising"
+                          " (if the phone still lists NocSif, forget it there and pair again)",
+                     event->enc_change.status);
+            ble_gap_terminate(event->enc_change.conn_handle, BLE_ERR_REM_USER_CONN_TERM);
         }
         return 0;
+    }
     case BLE_GAP_EVENT_SUBSCRIBE:
         /* The host subscribed to our HID input report → controllers can send */
         if (event->subscribe.attr_handle == s_hid_input_val) {
@@ -2120,6 +2340,8 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_REPEAT_PAIRING: {
         struct ble_gap_conn_desc desc;                       /* iOS is re-pairing — drop the stale bond */
         if (ble_gap_conn_find(event->repeat_pairing.conn_handle, &desc) == 0) {
+            ESP_LOGI(TAG, "ble: host re-pairing — replacing its old bond (%02X:%02X)",
+                     desc.peer_id_addr.val[1], desc.peer_id_addr.val[0]);
             ble_store_util_delete_peer(&desc.peer_id_addr);
         }
         return BLE_GAP_REPEAT_PAIRING_RETRY;
@@ -2132,9 +2354,16 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
     }
 }
 
-/* Advertises connectable, soliciting ANCS. The name goes in the scan response (the 128-bit
- * solicitation fills most of the 31-byte adv payload). Host- or worker-task safe (NimBLE API is
- * internally locked). */
+static esp_timer_handle_t s_adv_retry_timer;
+static int                s_adv_retries;
+static void ancs_adv_retry_cb(void *arg)
+{
+    (void)arg;
+    if (s_want_ancs && s_bt_master && s_anc_conn == BLE_HS_CONN_HANDLE_NONE && !ble_gap_adv_active()) ancs_adv_start();
+}
+
+/* Advertise connectable, soliciting ANCS. Name goes in the scan response (the 128-bit solicitation
+ * fills most of the 31-byte adv payload). host- or worker-task (NimBLE API is internally locked). */
 static void ancs_adv_start(void)
 {
     if (!s_synced) {
@@ -2177,8 +2406,20 @@ static void ancs_adv_start(void)
         s_hid_state = NOCSIF_HID_ADVERTISING;
         ESP_LOGI(TAG, "ble: advertising as keyboard \"%s\" (unified bond); int-dma free=%u largest=%u",
                  nm, (unsigned)nocsif_int_dma_free(), (unsigned)nocsif_int_dma_largest());
+        s_adv_retries = 0;
     } else {
-        ESP_LOGW(TAG, "ble: adv_start rc=%d", rc);
+        /* Nothing else re-arms the phone advert until the next disconnect / screen change, so a transient
+         * failure here (controller busy right after a link drop) left the watch invisible to the phone.
+         * Retry a few times. */
+        ESP_LOGW(TAG, "ble: adv_start rc=%d%s", rc, s_adv_retries < 5 ? " — retrying in 2 s" : "");
+        if (s_adv_retries < 5) {
+            s_adv_retries++;
+            if (s_adv_retry_timer == NULL) {
+                const esp_timer_create_args_t a = { .callback = ancs_adv_retry_cb, .name = "advretry" };
+                esp_timer_create(&a, &s_adv_retry_timer);
+            }
+            if (s_adv_retry_timer) { esp_timer_stop(s_adv_retry_timer); esp_timer_start_once(s_adv_retry_timer, 2000000LL); }
+        }
     }
 }
 
@@ -2252,17 +2493,73 @@ static void ble_host_task(void *param)
 }
 
 /* One-time controller bring-up on the worker. Runs ONLY at boot now (from nocsif_ble_boot_reserve,
- * before WiFi); once up, the controller is held RESIDENT for the whole session — WiFi and BLE
- * coexist on the single 2.4 GHz radio via esp_coex software coexistence
- * (CONFIG_ESP_COEX_SW_COEXIST_ENABLE). The ~31.7 KB CONTIGUOUS internal-DMA block is claimed from
- * the pristine boot pool and NEVER freed at runtime, since a released block can't be re-claimed
- * once WiFi is up (measured: WiFi-released largest 21,504 < 31,744) — which is why a runtime
- * "make room for BLE" was structurally impossible and has been removed (see
- * nocsif_ble_boot_reserve + coex.h). The gate below is the measured floor NOCSIF_RADIO_MIN_DMA_BLE:
- *    largest = 27648  -> "BLE_INIT: Malloc failed"   (fails, and the controller's int-WDT then panics)
- *    largest = 31736  -> controller up, host synced  (works)
- * so bring-up is only attempted when it will very likely succeed. From the pristine ~90 KB boot
- * pool it clears easily; if it ever refuses, the boot init order has regressed (WiFi came up first). */
+ * before WiFi), and once up the controller is held RESIDENT for the whole session — WiFi + BLE coexist
+ * on the single 2.4 GHz radio via esp_coex software coexistence (CONFIG_ESP_COEX_SW_COEXIST_ENABLE).
+ * The ~31.7 KB CONTIGUOUS int-DMA block is claimed from the pristine boot pool and NEVER freed at
+ * runtime; a released block can't be re-claimed once WiFi is up (measured: WiFi-released largest 21,504
+ * < 31,744), which is why "make room for BLE" at runtime was structurally impossible and has been
+ * removed (see nocsif_ble_boot_reserve + coex.h). The gate below is the measured floor
+ * NOCSIF_RADIO_MIN_DMA_BLE:
+ *    largest = 27648  -> "BLE_INIT: Malloc failed"   (FAILS -> btController int-WDT panic)
+ *    largest = 31736  -> controller up, host synced  (WORKS)
+ * so bring-up is attempted only when it will very likely succeed. From the pristine ~90 KB boot pool it
+ * clears easily; if it ever refuses, the boot init order regressed (WiFi came up first). */
+/* Bond-store overflow (NimBLE store_status_cb). NimBLE's stock ble_store_util_status_rr evicts the
+ * EARLIEST-PAIRED bond (store order = pairing order; reconnects never refresh it), i.e. the daily iPhone
+ * once enough computers have paired, and its ble_gap_unpair fails with BLE_HS_EBUSY whenever the background
+ * scan or an advert is running — ble_sm_persist_keys ignores that, so the new bond was silently NOT saved
+ * and the host had to re-pair after the next reboot. This picks the LEAST RECENTLY CONNECTED bond instead
+ * (recency = the saved-phone list, which records every host that bonds; a bond missing from it is older
+ * than all of them), never the peer being written, and pauses scan/advert around the unpair. Host task. */
+static int bond_evict_lru(const ble_addr_t *keep)
+{
+    ble_addr_t peers[CONFIG_BT_NIMBLE_MAX_BONDS];
+    int n = 0;
+    if (ble_store_util_bonded_peers(peers, &n, CONFIG_BT_NIMBLE_MAX_BONDS) != 0 || n == 0) return BLE_HS_EUNKNOWN;
+    int victim = -1;
+    uint32_t best = UINT32_MAX;
+    portENTER_CRITICAL(&s_phone_mux);
+    for (int i = 0; i < n; i++) {                     /* store order = oldest pairing first */
+        if (keep && memcmp(peers[i].val, keep->val, 6) == 0) continue;
+        if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE && s_phone_conn_valid &&
+            memcmp(peers[i].val, s_phone_conn_addr, 6) == 0) continue;
+        uint32_t seq = 0;                             /* not in the recency list → older than all of it */
+        for (int k = 0; k < s_phone_cnt; k++)
+            if (memcmp(s_phone[k].addr, peers[i].val, 6) == 0) { seq = s_phone[k].seq; break; }
+        if (seq < best) { best = seq; victim = i; }    /* strict: ties keep the oldest pairing */
+    }
+    portEXIT_CRITICAL(&s_phone_mux);
+    if (victim < 0) return BLE_HS_EUNKNOWN;
+    bool scan = ble_gap_disc_active() != 0, adv = ble_gap_adv_active() != 0;
+    if (scan) { ble_gap_disc_cancel(); s_scan_active = false; }
+    if (adv)  ble_gap_adv_stop();
+    int rc = ble_gap_unpair(&peers[victim]);
+    ESP_LOGW(TAG, "ble: bond store full — removed the least recently used bond %02X:%02X (rc=%d)",
+             peers[victim].val[1], peers[victim].val[0], rc);
+    if (scan) scan_start();
+    if (adv) {
+        if (s_want_adv) adv_start_now();
+        else if (s_want_ancs && s_anc_conn == BLE_HS_CONN_HANDLE_NONE) ancs_adv_start();
+    }
+    return rc;
+}
+
+static int store_status_cb(struct ble_store_status_event *ev, void *arg)
+{
+    if (ev->event_code == BLE_STORE_EVENT_OVERFLOW) {
+        switch (ev->overflow.obj_type) {
+        case BLE_STORE_OBJ_TYPE_OUR_SEC:
+        case BLE_STORE_OBJ_TYPE_PEER_SEC:
+            return bond_evict_lru(&ev->overflow.value->sec.peer_addr);
+        case BLE_STORE_OBJ_TYPE_CCCD:
+            return bond_evict_lru(&ev->overflow.value->cccd.peer_addr);
+        default:
+            break;
+        }
+    }
+    return ble_store_util_status_rr(ev, arg);
+}
+
 static bool bring_up(void)
 {
     if (s_host_up) {
@@ -2302,8 +2599,12 @@ static bool bring_up(void)
     ble_hs_cfg.sm_io_cap = BLE_HS_IO_NO_INPUT_OUTPUT;
     ble_hs_cfg.sm_our_key_dist   = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
     ble_hs_cfg.sm_their_key_dist = BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID;
-    /* Bond-store overflow handler: round-robin evicts the oldest bond when the NVS store fills, so a new pairing never fails for room. */
-    ble_hs_cfg.store_status_cb = ble_store_util_status_rr;
+    /* Bond-store OVERFLOW handler: without this, once the NVS bond store fills (we re-pair a lot — phone
+     * forget/re-pair, a computer, every Resilience-Test "Connect to watch"), NimBLE cannot persist the new
+     * bond and pairing FAILS on our side even though the host shows "paired" — and HID reports only unlock
+     * on a successful encrypted bond, so the controllers never work. The round-robin handler evicts the
+     * oldest bond so a new pairing always succeeds. */
+    ble_hs_cfg.store_status_cb = store_status_cb;      /* LRU eviction, scan/advert-safe */
     ble_store_config_init();               /* register the NVS bond store (idempotent) */
     /* GATT server: registered permanently here, in the one window between host init and host start. */
     gatt_server_register();
@@ -2674,7 +2975,7 @@ static void do_scan_bg(void)
 static void do_bg_hold(void)
 {
     if (s_bg_hold && s_scan_bg_owned) {
-        ESP_LOGW(TAG, "background scan paused while the web remote is in use");
+        ESP_LOGW(TAG, "background scan paused (web remote or WiFi hunt is using the radio)");
         s_want_scan = false;                /* one still waiting for the host to sync does not start either */
         s_starting  = false;
         if (s_scan_active) scan_stop();
@@ -2807,8 +3108,32 @@ static void do_ancs_forget(void)
     if (!s_host_up) {
         return;
     }
-    ble_store_clear();              /* wipes every bond so the next pairing starts fresh */
-    ESP_LOGI(TAG, "ancs: bonds cleared");
+    /* "Forget phone" forgets THE phone — the linked one, else the most recently connected saved one. It
+     * used to ble_store_clear() every bond, silently unpairing every computer too (and leaving the phone's
+     * metadata behind). */
+    phone_cfg_load();
+    ble_addr_t tgt;
+    bool have = false;
+    if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE && s_phone_conn_valid) {
+        tgt.type = s_phone_conn_atype;
+        memcpy(tgt.val, s_phone_conn_addr, 6);
+        have = true;
+    } else {
+        int best = -1;
+        portENTER_CRITICAL(&s_phone_mux);
+        for (int k = 0; k < s_phone_cnt; k++) if (best < 0 || s_phone[k].seq > s_phone[best].seq) best = k;
+        if (best >= 0) { tgt.type = s_phone[best].addr_type; memcpy(tgt.val, s_phone[best].addr, 6); have = true; }
+        portEXIT_CRITICAL(&s_phone_mux);
+    }
+    if (have) {
+        ble_store_util_delete_peer(&tgt);
+        phone_meta_remove(tgt.val);
+        ios_forget(tgt.val);
+        ESP_LOGI(TAG, "ancs: forgot the phone %02X:%02X (other saved hosts kept) — forget NocSif on the phone too",
+                 tgt.val[1], tgt.val[0]);
+    } else {
+        ESP_LOGI(TAG, "ancs: forget — no linked or saved phone");
+    }
     if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE) {
         ble_gap_terminate(s_anc_conn, BLE_ERR_REM_USER_CONN_TERM);
         s_anc_conn = BLE_HS_CONN_HANDLE_NONE;
@@ -2886,6 +3211,7 @@ static void phone_cfg_load(void)
         }
     }
     s_phone_cnt = cnt;
+    ios_list_load();
 }
 
 static void phone_slots_save(void)
@@ -3135,8 +3461,9 @@ static void do_phone_forget(void)
     }
     s_forget_pending = false;
     ble_addr_t tgt = s_forget_target;
-    /* The metadata was already dropped optimistically by the request function; this deletes the
-     * pairing keys and drops the live link if this is the connected peer. Needs the host to be up. */
+    /* Metadata was already dropped optimistically by the request fn; delete the pairing keys + drop the
+     * live link if this is the connected peer. Needs the host up. */
+    ios_forget(tgt.val);
     if (s_host_up) {
         ble_store_util_delete_peer(&tgt);
         if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE && s_phone_conn_valid &&
@@ -3178,17 +3505,21 @@ static void do_hidbond_forget(void)
 }
 
 /* ============================== BLE HID keyboard (M7) ================================ *
- * The watch hosts a standard HID-over-GATT keyboard (report protocol), plus Device Information and
- * Battery services, and advertises with the keyboard appearance. A host pairs (Just Works, bonded)
- * and subscribes to the input report; the DuckyScript engine then types by notifying 8-byte
- * boot-keyboard reports on the input-report value handle. The GATT *server* is registered
- * PERMANENTLY at boot (gatt_server_register) alongside the resident controller; the input-report
- * notify path is gated on an actual subscribed and encrypted keyboard host, so a
- * registered-but-not-advertised HID service emits nothing on its own. Type only on hosts you own. */
+ * The watch hosts a standard HID-over-GATT keyboard (report protocol) + Device Information + Battery
+ * services and advertises with the keyboard appearance. A host pairs (Just Works, bonded) + subscribes
+ * to the input report; the DuckyScript engine then types by notifying 8-byte boot-keyboard reports on
+ * the input-report value handle. The GATT *server* is registered PERMANENTLY at boot (gatt_server_register)
+ * with the controller resident; the input-report notify path is gated on an actual subscribed + encrypted
+ * keyboard host, so a registered-but-not-advertised HID service emits nothing. Type on hosts you own. */
 
-/* Composite HID report map — three collections behind Report IDs so one HID service backs the keyboard, mouse and media control. */
-static const uint8_t HID_REPORT_MAP[] = {
-    /* ---- Keyboard (Report ID 1) ---- */
+/* Composite HID report map — three top-level collections behind Report IDs so ONE HID service backs the
+ * keyboard AND the Controllers (mouse / consumer-media). BLE HOGP conveys the report id via each Report
+ * characteristic's Report Reference descriptor, so the notified payloads carry NO id prefix.
+ *   ID 1 Keyboard : [mod][resv][k1..k6]         (8 B) — the DuckyScript / keyboard path, unchanged wire
+ *   ID 2 Mouse    : [buttons][dx][dy][wheel]    (4 B)
+ *   ID 3 Consumer : [usage16]                   (2 B) — media keys (play/next/vol/…) */
+static const uint8_t HID_MAP_KBD[] = {
+    /* ---- Keyboard (Report ID 1) — left out for an iPhone outside keyboard mode (see hid_map_want_kbd) ---- */
     0x05, 0x01,        /* Usage Page (Generic Desktop) */
     0x09, 0x06,        /* Usage (Keyboard)             */
     0xA1, 0x01,        /* Collection (Application)     */
@@ -3199,6 +3530,8 @@ static const uint8_t HID_REPORT_MAP[] = {
     0x95, 0x01, 0x75, 0x03, 0x91, 0x01,                                                             /* LED pad   */
     0x95, 0x06, 0x75, 0x08, 0x15, 0x00, 0x26, 0xE7, 0x00, 0x05, 0x07, 0x19, 0x00, 0x2A, 0xE7, 0x00, 0x81, 0x00, /* 6 keys 0..0xE7 (match iOS-proven) */
     0xC0,
+};
+static const uint8_t HID_MAP_REST[] = {
     /* ---- Mouse (Report ID 2) ---- */
     0x05, 0x01,        /* Usage Page (Generic Desktop) */
     0x09, 0x02,        /* Usage (Mouse)                */
@@ -3249,7 +3582,23 @@ static int hid_access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ct
 {
     (void)conn; (void)attr;
     switch ((int)(intptr_t)arg) {
-    case HID_A_REPORT_MAP: return hid_chr_read(ctxt->om, HID_REPORT_MAP, sizeof HID_REPORT_MAP);
+    case HID_A_REPORT_MAP: {
+        /* Per-link map: no keyboard collection for an iPhone outside keyboard mode, so iOS keeps its own
+         * on-screen keyboard. A long map is read in pieces (Read Blob); every piece gets the same answer. */
+        bool kbd = hid_map_want_kbd(conn);
+        if (conn == s_anc_conn) {
+            if (!s_map_read || s_map_kbd != kbd)
+                ESP_LOGI(TAG, "hid: host read the HID map (%s)", kbd ? "with keyboard" : "no keyboard");
+            s_map_read = true;
+            s_map_kbd  = kbd;
+            if (s_link_ios && s_phone_conn_valid) {
+                int i = ios_find(s_phone_conn_addr);
+                if (i >= 0 && (s_ios_kbd[i] != 0) != kbd) { s_ios_kbd[i] = kbd; post(CMD_IOS_SAVE); }
+            }
+        }
+        int rc = kbd ? hid_chr_read(ctxt->om, HID_MAP_KBD, sizeof HID_MAP_KBD) : 0;
+        return rc ? rc : hid_chr_read(ctxt->om, HID_MAP_REST, sizeof HID_MAP_REST);
+    }
     case HID_A_INFO:       return hid_chr_read(ctxt->om, HID_INFO, sizeof HID_INFO);
     case HID_A_PNP:        return hid_chr_read(ctxt->om, HID_PNP_ID, sizeof HID_PNP_ID);
     case HID_A_MANUF:      return hid_chr_read(ctxt->om, "NocSif", 6);
@@ -3408,8 +3757,12 @@ static void gatt_server_register(void)
  * intent). */
 static void hid_teardown(void)
 {
-    /* Unified bond: leaving controller mode is a pure state change — never drop the link (it is also the phone companion). */
+    /* Unified bond: leaving controller mode is a pure state change — never drop the link (it is also the
+     * phone companion). Just clear controller mode, which un-mutes alerts. */
+    if (!s_hid_mode) return;
     s_hid_mode = 0;
+    s_map_resyncs = 0;                            /* new intent: the iPhone should lose the keyboard */
+    hid_map_sync("keyboard mode off");
 }
 
 /* Enter controller mode */
@@ -3425,9 +3778,17 @@ static void do_hid_start(void)
         s_hid_state = NOCSIF_HID_FAILED;
         return;
     }
+    bool was = s_hid_mode != 0;
     s_hid_mode = 1;                 /* controllers active → alerts muted (ui gates the phone ingest on this) */
     phone_cfg_load();
-    /* The one advert is the keyboard advert; keep it up when Bluetooth is on and nothing is linked, so an unbonded host can pair. */
+    if (!was) {                     /* an iPhone link gets its keyboard back for typing */
+        s_map_resyncs = 0;
+        hid_map_sync("keyboard mode on");
+    }
+    /* The one advert is the keyboard advert; ensure it is up when Bluetooth is on and nothing is linked yet
+     * (so an unbonded host can pair the first time). Skip if already linked or already advertising — every
+     * controller sub-screen calls this, and it must not stop/restart a live advert each time. If Bluetooth
+     * is off the user turns it on; we do not force it, keeping the advert governed by the one master. */
     if (s_bt_master && s_anc_conn == BLE_HS_CONN_HANDLE_NONE && s_anc_state != NOCSIF_ANCS_ADVERTISING) {
         s_want_ancs = true;
         ancs_adv_start();
@@ -3745,6 +4106,7 @@ static void ble_task(void *arg)
             case CMD_HIDBOND_FORGET:  do_hidbond_forget();   break;
             case CMD_BT_ENABLE:       do_bt_enable(c.arg);   break;
             case CMD_NOTIF_SET:       do_notif_set(c.arg);   break;
+            case CMD_IOS_SAVE:        ios_list_save();       break;
             }
         }
         if (s_pcap_want) {
@@ -3962,7 +4324,8 @@ nocsif_ble_hid_state_t nocsif_ble_hid_state(void) { return (nocsif_ble_hid_state
 
 bool nocsif_ble_hid_ready(void)
 {
-    return s_hid_conn != BLE_HS_CONN_HANDLE_NONE && s_hid_subscribed && s_hid_encrypted;
+    /* Not while an iPhone is switching HID maps: reports would hit the old map (or a link about to drop). */
+    return s_hid_conn != BLE_HS_CONN_HANDLE_NONE && s_hid_subscribed && s_hid_encrypted && !s_map_resync_pending;
 }
 
 /* True while a Controllers screen is open (unified bond) */
@@ -4416,6 +4779,8 @@ static void omit_load(void)
         return;
     }
     s_omit_loaded = true;                          /* set first: a missing key just leaves it empty */
+    if (s_omit == NULL) s_omit = heap_caps_calloc(NOCSIF_BLE_OMIT_MAX, sizeof *s_omit, MALLOC_CAP_SPIRAM);
+    if (s_omit == NULL) { ESP_LOGE(TAG, "omit table alloc failed - omit list stays empty"); return; }
     char *buf = heap_caps_malloc(OMIT_BUF_SZ, MALLOC_CAP_SPIRAM);   /* transient; off the internal pool */
     if (buf == NULL) return;
     if (nocsif_settings_get_str("ble_omit", buf, OMIT_BUF_SZ, "") != ESP_OK || !buf[0]) {
@@ -4477,7 +4842,7 @@ void nocsif_ble_omit_add(const uint8_t addr[6], uint8_t addr_type, const char *n
     for (int i = 0; i < s_omit_cnt; i++) {
         if (s_omit[i].addr_type == addr_type && memcmp(s_omit[i].addr, addr, 6) == 0) { found = i; break; }
     }
-    if (found < 0 && s_omit_cnt < NOCSIF_BLE_OMIT_MAX) {
+    if (found < 0 && s_omit && s_omit_cnt < NOCSIF_BLE_OMIT_MAX) {
         nocsif_ble_omit_t *o = &s_omit[s_omit_cnt++];
         memcpy(o->addr, addr, 6);
         o->addr_type = addr_type;
@@ -5018,6 +5383,7 @@ void nocsif_ble_hunt_set_target(const uint8_t addr[6], uint8_t addr_type, const 
     s_hunt_peak      = -128;
     s_hunt_last_us   = 0;
     s_hunt_frames    = 0;
+    s_hunt_seq_base  = s_hunt_seq;     /* the drain never hands out the previous target's adverts */
     if (name && name[0]) {
         strncpy(s_hunt_name, name, sizeof s_hunt_name - 1);
         s_hunt_name[sizeof s_hunt_name - 1] = '\0';
@@ -5071,6 +5437,30 @@ bool nocsif_ble_hunt_snapshot(nocsif_ble_hunt_t *out)
         out->age_ms = 0xFFFFFFFFu;   /* pinned but not yet heard */
     }
     return true;
+}
+
+int nocsif_ble_hunt_drain(uint32_t *cursor, nocsif_ble_hunt_sample_t *out, int max)
+{
+    if (cursor == NULL || out == NULL || max <= 0) {
+        return 0;
+    }
+    int n = 0;
+    portENTER_CRITICAL(&s_dev_mux);
+    uint32_t seq  = s_hunt_seq;
+    uint32_t from = *cursor;
+    if ((int32_t)(from - s_hunt_seq_base) < 0) from = s_hunt_seq_base;    /* never the previous target's */
+    if (seq - from > HUNT_RING_N)      from = seq - HUNT_RING_N;            /* overrun: the oldest are gone */
+    if (seq - from > (uint32_t)max)    from = seq - (uint32_t)max;          /* keep the newest that fit     */
+    if (s_hunt_active) {
+        for (uint32_t s = from; s != seq; s++) {
+            out[n].rssi = s_hunt_ring_rssi[s % HUNT_RING_N];
+            out[n].ms   = s_hunt_ring_ms[s % HUNT_RING_N];
+            n++;
+        }
+    }
+    *cursor = seq;
+    portEXIT_CRITICAL(&s_dev_mux);
+    return n;
 }
 
 const char *nocsif_ble_hunt_target_str(void)

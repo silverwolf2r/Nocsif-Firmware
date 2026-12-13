@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 13 px
  * Bpp: 4
- * Opts: --font D:\NocSif_Firmware\nocsif-ui-shell-p3-2-69f236\firmware\src\fonts\.fontwork\Fraunces-Ital40.ttf --size 13 --bpp 4 --format lvgl --no-compress -r 0x20-0x7F -r 0xB0 -r 0xB7 -r 0x2013 --lv-font-name nocsif_serif_13i -o D:\NocSif_Firmware\nocsif-ui-shell-p3-2-69f236\firmware\src\fonts\nocsif_serif_13i.c
+ * Opts: --font .fontwork/Fraunces-Ital40.ttf --size 13 --bpp 4 --format lvgl --no-compress -r 0x20-0x7F -r 0xB0 -r 0xB7 -r 0x2013 -r 0xB1 -r 0xB5 -r 0x2014 -r 0x2026 -r 0x2212 --lv-font-name nocsif_serif_13i -o nocsif_serif_13i.c
  ******************************************************************************/
 
 #include "lvgl.h"
@@ -661,11 +661,34 @@ static LV_ATTRIBUTE_LARGE_CONST const uint8_t glyph_bitmap[] = {
     0x3, 0x67, 0x2, 0x60, 0x35, 0x63, 0x7, 0x21,
     0x76, 0x30,
 
+    /* U+00B1 "±" */
+    0x0, 0x0, 0x30, 0x0, 0x0, 0x9, 0x0, 0x0,
+    0x0, 0x90, 0x0, 0x48, 0xaa, 0x86, 0x0, 0x7,
+    0x10, 0x0, 0x0, 0x80, 0x0, 0x0, 0x0, 0x0,
+    0x2, 0x88, 0x88, 0x70,
+
+    /* U+00B5 "µ" */
+    0x0, 0x2f, 0x40, 0x9c, 0x0, 0x3f, 0x0, 0xb8,
+    0x0, 0x8b, 0x1, 0xf2, 0x0, 0xe5, 0x8, 0xc0,
+    0x3, 0xf1, 0x4d, 0x71, 0x8, 0xfa, 0x2d, 0xc2,
+    0x8, 0x0, 0x0, 0x0, 0x67, 0x0, 0x0, 0x0,
+    0xa4, 0x0, 0x0, 0x0,
+
     /* U+00B7 "·" */
     0x8, 0x52, 0xf7,
 
     /* U+2013 "–" */
-    0x59, 0x99, 0x99, 0x20
+    0x59, 0x99, 0x99, 0x20,
+
+    /* U+2014 "—" */
+    0x59, 0x99, 0x99, 0x99, 0x99, 0x0,
+
+    /* U+2026 "…" */
+    0x49, 0x1, 0x83, 0x7, 0x6a, 0xd0, 0x4f, 0x41,
+    0xf8,
+
+    /* U+2212 "−" */
+    0x58, 0x88, 0x84
 };
 
 
@@ -771,8 +794,13 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
     {.bitmap_index = 3152, .adv_w = 81, .box_w = 7, .box_h = 12, .ofs_x = -1, .ofs_y = -2},
     {.bitmap_index = 3194, .adv_w = 125, .box_w = 8, .box_h = 2, .ofs_x = 0, .ofs_y = 3},
     {.bitmap_index = 3202, .adv_w = 79, .box_w = 5, .box_h = 4, .ofs_x = 1, .ofs_y = 5},
-    {.bitmap_index = 3212, .adv_w = 54, .box_w = 3, .box_h = 2, .ofs_x = 0, .ofs_y = 2},
-    {.bitmap_index = 3215, .adv_w = 105, .box_w = 7, .box_h = 1, .ofs_x = 0, .ofs_y = 3}
+    {.bitmap_index = 3212, .adv_w = 113, .box_w = 7, .box_h = 8, .ofs_x = 0, .ofs_y = 1},
+    {.bitmap_index = 3240, .adv_w = 118, .box_w = 8, .box_h = 9, .ofs_x = -1, .ofs_y = -3},
+    {.bitmap_index = 3276, .adv_w = 54, .box_w = 3, .box_h = 2, .ofs_x = 0, .ofs_y = 2},
+    {.bitmap_index = 3279, .adv_w = 105, .box_w = 7, .box_h = 1, .ofs_x = 0, .ofs_y = 3},
+    {.bitmap_index = 3283, .adv_w = 165, .box_w = 11, .box_h = 1, .ofs_x = 0, .ofs_y = 3},
+    {.bitmap_index = 3289, .adv_w = 157, .box_w = 9, .box_h = 2, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 3298, .adv_w = 112, .box_w = 6, .box_h = 1, .ofs_x = 1, .ofs_y = 4}
 };
 
 /*---------------------
@@ -780,7 +808,7 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
  *--------------------*/
 
 static const uint16_t unicode_list_1[] = {
-    0x0, 0x7, 0x1f63
+    0x0, 0x1, 0x5, 0x7, 0x1f63, 0x1f64, 0x1f76, 0x2162
 };
 
 /* Maps Unicode code point ranges to glyph_dsc indices */
@@ -791,8 +819,8 @@ static const lv_font_fmt_txt_cmap_t cmaps[] =
         .unicode_list = NULL, .glyph_id_ofs_list = NULL, .list_length = 0, .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY
     },
     {
-        .range_start = 176, .range_length = 8036, .glyph_id_start = 96,
-        .unicode_list = unicode_list_1, .glyph_id_ofs_list = NULL, .list_length = 3, .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY
+        .range_start = 176, .range_length = 8547, .glyph_id_start = 96,
+        .unicode_list = unicode_list_1, .glyph_id_ofs_list = NULL, .list_length = 8, .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY
     }
 };
 
@@ -816,7 +844,7 @@ static const uint8_t kern_left_class_mapping[] =
     53, 54, 55, 56, 57, 50, 54, 54,
     58, 58, 59, 60, 61, 62, 55, 63,
     63, 64, 65, 66, 67, 0, 5, 0,
-    0, 68, 69
+    0, 7, 0, 68, 69, 0, 8, 7
 };
 
 /*Map glyph_ids to kern right classes*/
@@ -834,7 +862,7 @@ static const uint8_t kern_right_class_mapping[] =
     41, 38, 42, 43, 38, 38, 44, 44,
     39, 45, 39, 44, 46, 47, 48, 49,
     49, 50, 51, 52, 0, 0, 53, 0,
-    54, 55, 56
+    54, 5, 48, 55, 56, 0, 6, 5
 };
 
 /*Kern values between classes*/

@@ -273,7 +273,12 @@ CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
 # composite HID host subscribes to ~6 CCCDs on its own). Bigger store + the round-robin overflow handler
 # (ble_hs_cfg.store_status_cb in ble.c) so a new pairing never fails for lack of room.
 CONFIG_BT_NIMBLE_MAX_BONDS=8
-CONFIG_BT_NIMBLE_MAX_CCCDS=24
+# CCCDs: every HID host subscribes to ~5 (kbd/mouse/consumer input, battery, Service Changed), so 24 filled
+# at the 5th host and the CCCD overflow then unpaired another host outright. 8 bonds x 5 = 40.
+CONFIG_BT_NIMBLE_MAX_CCCDS=40
+# GATT procedures: the default 4 ran out on the phone link (peer-name read + ANCS discovery/control-point
+# writes + AMS discovery overlap) -> "GATTC proc alloc failed", ANCS/AMS rc=6. Pool is heap (PSRAM), tiny.
+CONFIG_BT_NIMBLE_GATT_MAX_PROCS=8
 CONFIG_BT_NIMBLE_ROLE_OBSERVER=y
 CONFIG_BT_NIMBLE_ROLE_CENTRAL=y
 CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
@@ -465,3 +470,30 @@ CONFIG_LV_USE_QRCODE=y
 # don't use the bridge itself; this is the documented fix for third-party lwIP netifs. (Verify
 # post-build: the generated sdkconfig must carry this; see gotcha-stale-sdkconfig.)
 CONFIG_ESP_NETIF_BRIDGE_EN=y
+
+# ---- IRAM -> flash: grow the contiguous int-DMA pool (2026-12-11 audit, docs/RAM-BUDGET.md) -----------
+# On the S3, IRAM code, .data and .bss share internal SRAM and the main internal heap starts where they end
+# (_heap_start, guarded by src/coex_budget.ld), so every IRAM byte moved to flash is a byte of contiguous
+# int-DMA headroom for the BLE controller / Wi-Fi / display stage. Audited: no app interrupt is allocated
+# with ESP_INTR_FLAG_IRAM, nothing app-side calls these APIs with the cache off, and the NFC bare-metal
+# {at} fast path calls none of them. Measured: IRAM -14,331 B, _heap_start 0x3FCBF5C8 -> 0x3FCBBDC8
+# (+14,336 B main heap; coex_budget.ld headroom 4,424 -> 18,760 B). docs/RAM-BUDGET.md "2026-12-11 IRAM -> flash".
+#  - FreeRTOS task-level API (queue/semaphore/task/timer/event-group, non-ISR) to flash; the ...FromISR
+#    variants, tick + context switch, xTaskGetTickCount/xTaskGetSchedulerState (called by IDF with the
+#    cache off) stay in IRAM. ~12.0 KB. Excludes SPI_MASTER_IN_IRAM (already off).
+CONFIG_FREERTOS_PLACE_FUNCTIONS_INTO_FLASH=y
+#  - Ringbuffer non-ISR API to flash (users: USB-Serial/JTAG bridge driver, GNSS UART driver; both ISRs
+#    are non-IRAM and use only the ...FromISR variants, which stay). ~1.7 KB.
+CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
+#  - I2C master ISR handler to flash. I2C_ISR_IRAM_SAFE is off, so the interrupt is masked during flash
+#    ops anyway; this only costs a cache miss on an I2C interrupt (touch/PMU/haptic/RTC). 750 B.
+# CONFIG_I2C_MASTER_ISR_HANDLER_IN_IRAM is not set
+#  REJECTED (measured, kept OFF — see RAM-BUDGET):
+#  - HEAP_PLACE_FUNCTION_INTO_FLASH: Kconfig forces SPI_MASTER_ISR_IN_IRAM off (spi_master ISR, its HAL
+#    and bus-lock ISR funcs leave IRAM with it) and moves free()/__real_free behind sd_bounce.c's IRAM wrap.
+#  - BT_CTRL_RUN_IN_FLASH_ONLY: BLE controller ISR stops during every flash erase/write (logbook commits a
+#    4 KB sector at least every 30 s, NVS, OTA) without SPI_FLASH_AUTO_SUSPEND; the phone link rides on it.
+#  - LIBC_LOCKS_PLACE_IN_IRAM=n: ~30 IDF components call _lock_* (phy, pm, hw_support, log, nvs ...).
+#  - GPTIMER_ISR_HANDLER_IN_IRAM=n: 134 B; would skew the NFC timing harness's interrupt-jitter number.
+# ⚠ A warm checkout's generated sdkconfig.<env> pins the old values ("# ... is not set" wins over this
+#   file): delete it so it regenerates, then check the three keys above in .pio/build/<env>/config/sdkconfig.h.

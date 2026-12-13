@@ -10,6 +10,10 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # Internal-RAM diagnostics — failed-allocation ring (size / caps / task /
                             # backtrace, PSRAM) + heap walk + the live malloc internal-first threshold.
                             "memdiag.c"
+                            # RAM-BUDGET row 4a — flash-safe shim: NVS / partition / otadata ops from a
+                            # PSRAM-stacked task run on one shared internal (RTC-fast) stack, so taskLVGL
+                            # and the weather worker can live on PSRAM stacks (flash_safe.h).
+                            "flash_safe.c"
                             # Travel Router mode — one boot flag; Wi-Fi gets the radio memory, other features pause.
                             "trmode.c"
                             # Travel Router traffic — per-device usage + calls-first priority (WMM marking, no caps).
@@ -60,8 +64,33 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # NFC (ST25R3916 / RFAL) worker + UI glue. C++ (drives the 'rfal'
                             # component's classes); its public API is extern "C".
                             "nfc.cpp"
-                            # WiFi (on-SoC 2.4 GHz, STA) worker + UI glue. esp_wifi on a worker
-                            # task; lazy safe-mode-gated bring-up; NVS-persisted creds.
+                            # WR5/6/7/8/19 — NDEF record composition (URI / Text / Wi-Fi / Bluetooth
+                            # OOB / vCard / email / phone / geo). Pure byte assembly, no platform
+                            # deps; the compose UI builds, nfc.cpp wraps + writes + verifies.
+                            "ndef.c"
+                            # NFC TL2 / mfkey32 P3 — on-watch MIFARE Classic sector-key recovery
+                            # (compact crapto1). Pure computation, PSRAM scratch; nfc.cpp drives it.
+                            "mfkey32.c"
+                            # PC1/PC2/PC7 — iCLASS / PicoPass crypto (iClass CRC + hash0 key
+                            # diversification + reader MAC + self-contained single-DES). Pure C,
+                            # extern "C" API consumed by nfc.cpp.
+                            "iclass_crypto.c"
+                            # SV16 — durable saved-tag store: compact NVS index + per-tag
+                            # /sd/nfc/<id>.bin raw dump + portable .nfc export/import. NVS via the
+                            # flash-safe shim, SD via sdfs claim+lock (callable from the LVGL task).
+                            "nfc_store.c"
+                            # TL6 — MIFARE Classic key-dictionary manager: built-in standard/extended
+                            # sets in flash + an operator custom list persisted to NVS (small blob) +
+                            # an /sd/nfc/keys/custom.dic mirror. nfc.cpp's dictionary attack + nested /
+                            # autopwn anchor search query the active set (classic_find_key).
+                            "keydict.c"
+                            # J2-J5 — NFC fusion features: tap-to-type credential (J2) + tap-to-fire
+                            # macro deck (J3) over HID, out-of-band Wi-Fi/BT handover decode (J4), and a
+                            # bounded geo+time access-audit log (J5). Bind table via nfc_store's NVS kv;
+                            # audit SD I/O under the sdfs claim+lock. Reuses ndef.c / ducky.c / wifi.c.
+                            "nfc_fusion.c"
+                            # M5-P1 — WiFi (on-SoC 2.4 GHz, STA) worker + UI glue. esp_wifi on a
+                            # worker task; lazy safe-mode-gated bring-up; NVS-persisted creds.
                             "wifi.c"
                             # WiFi sector #6 — on-LAN network tooling (ping sweep / connect-scan /
                             # targeted ping / nmap+masscan presets) over lwIP sockets on the STA link.
@@ -71,6 +100,9 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # splash + DNS-transport fallback). Rides wifi.c's STA driver (APSTA); owns
                             # the SoftAP while sharing. See gateway.h + docs/design/network-gateway.md.
                             "gateway.c"
+                            # Wi-Fi sign-in pages (captive portals), both modes: the engine (signin.c) and
+                            # its pure-C page parser (portal_form.c, host-tested in tools/portal_testbed).
+                            "signin.c" "portal_form.c"
                             # M7-P1 — BLE (on-SoC 2.4 GHz, NimBLE observer) worker + UI glue. NimBLE
                             # host on its own task; lazy safe-mode-gated bring-up; device scan.
                             "ble.c"
@@ -88,8 +120,12 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # Audio output (MAX98357A I2S speaker on BLDO2). Worker task owns
                             # the I2S TX channel + amp rail; synthesizes tones / named cues.
                             "audio.c"
-                            # PDM microphone (I2S_NUM_0 PDM RX, GPIO17/18). Worker task reads PCM
-                            # and publishes a cached level for the Microphone meter screen.
+                            # M11-A2 — haptic (DRV2605L ERM motor on I2C 0x5A, enable XL9555 IO6).
+                            # Lazy register init on first play; NVS "haptic_en" master switch.
+                            # The on-wrist touch-feedback sibling of audio.c's speaker cues.
+                            "haptic.c"
+                            # M11-E1·2 — PDM microphone (I2S_NUM_0 PDM RX, GPIO17/18). Worker task
+                            # reads PCM + publishes a cached level for the Microphone meter screen.
                             "mic.c"
                             # Weather: HTTP client that fetches Open-Meteo (HTTPS) for a
                             # GNSS-captured home location and publishes a cached record for the
@@ -114,7 +150,11 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             "ui_background.c"
                             # Menu-first navigation shell (screen stack + widgets).
                             "ui_nav.c"
-                            # Embedded LVGL fonts, generated 4bpp bitmaps (see fonts/README.md).
+                            # UI apps framework — per-screen state in PSRAM only while the screen is open
+                            # (ui_app.h); migrated screens live one app per file under apps/ (docs/UI-APPS-PLAN.md)
+                            "ui_app.c"
+                            "apps/omit.c" "apps/tuner.c" "apps/hunt.c" "apps/lora_survey.c" "apps/cellmon.c"
+                            # UI-shell P1/P3.2 — embedded LVGL fonts (generated 4bpp, see fonts/README.md)
                             "fonts/nocsif_serif_30.c" "fonts/nocsif_serif_21.c"
                             "fonts/nocsif_serif_23.c" "fonts/nocsif_serif_26.c"
                             # Larger type-scale steps: full-charset serif 28 / 30 + mono 20 / 22.
@@ -141,7 +181,10 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             "icons/nocsif_icons.c" "icons/nocsif_icons_lg.c" "icons/nocsif_icons_cc.c" "icons/nocsif_icons_xl.c"
                        INCLUDE_DIRS "."
                        PRIV_REQUIRES esp_driver_i2c esp_driver_spi esp_driver_gpio esp_lcd
-                                     # GNSS receiver on a dedicated UART (gnss.c).
+                                     # W5-E1 — hardware-timer alarm ISR for the card-emulation listen-path
+                                     # interrupt-dispatch-jitter measurement (nfc.cpp nfc_timing_probe)
+                                     esp_driver_gptimer
+                                     # M8 — GNSS receiver on a dedicated UART (gnss.c)
                                      esp_driver_uart
                                      # LoRa SX1262 via vendored RadioLib (components/RadioLib),
                                      # driven by lora.cpp through the custom S3 HAL (nocsif_esp_hal.h).
@@ -195,3 +238,8 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
 # esp_lcd_co5300 and esp_lvgl_port (which pulls lvgl) come from idf_component.yml
 # (managed components); the component manager adds them to this component's
 # requires automatically, so ui.c can #include "esp_lvgl_port.h" / "lvgl.h".
+
+# Static internal-RAM budget (docs/RAM-BUDGET.md "Static DRAM is the contiguous pool"): the link fails
+# if IRAM + .data + .bss grow far enough to shrink the main internal heap region below 164 KiB — the
+# silent ~41 KB static regression that starved WiFi/LoRa/mic on 2026-11. See coex_budget.ld.
+target_linker_script(${COMPONENT_LIB} INTERFACE "${CMAKE_CURRENT_LIST_DIR}/coex_budget.ld")

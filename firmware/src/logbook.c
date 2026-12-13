@@ -21,6 +21,7 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "flash_safe.h"   /* read_tail / flush may run on a PSRAM-stacked task (taskLVGL Diagnostics) */
 
 static const char *TAG = "logbook";
 
@@ -201,23 +202,24 @@ void nocsif_logbook_append(const char *line)
     lb_ram_put("\n", 1);   /* one append == one line */
 }
 
-void nocsif_logbook_flush(void)
+static esp_err_t op_commit(void *a)
 {
+    (void)a;
     lb_commit();
+    return ESP_OK;
 }
 
-size_t nocsif_logbook_read_tail(char *out, size_t out_sz)
+void nocsif_logbook_flush(void)
 {
-    if (!out || out_sz == 0) return 0;
-    out[0] = '\0';
-    if (!s_ready) return 0;
+    (void)nocsif_flash_safe_call(op_commit, NULL);   /* direct on an internal stack */
+}
 
-    /* Assemble [newest flushed sector payload][current RAM buffer] into a
-     * temp, then return its tail. That is the freshest content the ring holds. */
-    char *tmp = malloc((size_t)LB_PAYLOAD * 2 + 1);
-    if (!tmp) return 0;
-    size_t tlen = 0;
+/* Flash half of read_tail: copy the newest committed sector's payload into tmp, return its length. */
+typedef struct { char *tmp; size_t tlen; } lb_tail_op_t;
 
+static esp_err_t op_read_newest(void *a)
+{
+    lb_tail_op_t *o = a;
     uint32_t max_seq = 0; int max_idx = -1;
     for (int i = 0; i < s_num_sectors; i++) {
         lb_hdr_t h;
@@ -230,10 +232,26 @@ size_t nocsif_logbook_read_tail(char *out, size_t out_sz)
         lb_hdr_t h;
         if (esp_partition_read(s_part, (size_t)max_idx * LB_SECTOR_SZ, &h, sizeof(h)) == ESP_OK &&
             h.magic == LB_MAGIC && h.len <= LB_PAYLOAD) {
-            if (esp_partition_read(s_part, (size_t)max_idx * LB_SECTOR_SZ + sizeof(h), tmp, h.len) == ESP_OK)
-                tlen = h.len;
+            if (esp_partition_read(s_part, (size_t)max_idx * LB_SECTOR_SZ + sizeof(h), o->tmp, h.len) == ESP_OK)
+                o->tlen = h.len;
         }
     }
+    return ESP_OK;
+}
+
+size_t nocsif_logbook_read_tail(char *out, size_t out_sz)
+{
+    if (!out || out_sz == 0) return 0;
+    out[0] = '\0';
+    if (!s_ready) return 0;
+
+    /* Assemble [newest flushed sector payload][current RAM buffer] into a temp, then return its tail.
+     * That is the freshest content the ring holds. */
+    char *tmp = malloc((size_t)LB_PAYLOAD * 2 + 1);
+    if (!tmp) return 0;
+    lb_tail_op_t op = { .tmp = tmp, .tlen = 0 };
+    (void)nocsif_flash_safe_call(op_read_newest, &op);   /* flash reads: legal from any stack */
+    size_t tlen = op.tlen;
     portENTER_CRITICAL(&s_spin);
     uint32_t rl = s_ram_len;
     if (rl) { memcpy(tmp + tlen, s_ram, rl); tlen += rl; }

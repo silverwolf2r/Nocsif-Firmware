@@ -47,16 +47,14 @@
 #include "esp_timer.h"
 #include "esp_random.h"                 /* DNS relay: unpredictable upstream ids */
 #include "esp_http_server.h"
-#include "esp_http_client.h"          /* uplink captive-portal probe / auto-accept / passthrough */
-#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-#  include "esp_crt_bundle.h"         /* HTTPS portal fetch (auto-accept)                        */
-#endif
+#include "esp_http_client.h"          /* Tier 2: relay the uplink sign-in page to a phone        */
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/ip4_addr.h"            /* ip4addr_aton — upstream/override parse */
 #include "lwip/stats.h"              /* lwip_stats.ip.fw — forwarded-packet throughput sampler */
 #include "trmode.h"                   /* Travel Router mode: sharing on exactly in the mode */
 #include "qos.h"                      /* per-device usage + calls-first priority on the shared path */
+#include "signin.h"                   /* uplink sign-in page state (engine moved to signin.c)       */
 
 #include "coex.h"            /* int-DMA telemetry (shared gauge)                 */
 #include "wifi.h"            /* uplink preconditions: nocsif_wifi_connected / _ip_str */
@@ -145,8 +143,7 @@ static const char *TAG = "gateway";
 /* SoftAP name / passphrase edited on-watch (override gateway.conf). */
 #define K_APSSID  "gw_apssid"      /* hotspot SSID                                                */
 #define K_APPASS  "gw_appass"      /* hotspot passphrase ("" = open)                             */
-/* Uplink captive-portal sign-in (the watch's STA behind a hotel/cafe portal). */
-#define K_AUTOACC "gw_autoacc"     /* 1 = auto-accept simple Terms/Continue portals               */
+/* Uplink sign-in page (the auto-accept policy lives in signin.c: si_auto). */
 #define K_PXY     "gw_pxy"         /* 1 = passthrough the portal to a downstream phone (Tier 2)    */
 
 /* ---- worker commands -------------------------------------------------------------------- */
@@ -209,6 +206,11 @@ static bool         s_bl_trunc;        /* hit a cap (arena / max domains)       
 static int          s_bl_size = -1;    /* domains loaded, -1 = not loaded                       */
 static SemaphoreHandle_t s_bl_mutex;   /* guards rebuild vs the dns_task lookups                */
 static DRAM_ATTR char s_bl_linebuf[GW_LINE]; /* INTERNAL buffer for SD reads (no PSRAM bounce) */
+/* Cold CPU-only scratch in PSRAM, not internal .bss (docs/RAM-BUDGET.md "Static DRAM is the contiguous
+ * pool": every static byte shrinks the int-DMA run the radios need). Allocated once in
+ * nocsif_gateway_init, before the workers that use them exist; kept for the session. Not a DMA target:
+ * the file names are strncpy'd from readdir (the SD reads land in s_bl_linebuf above). */
+static char       (*s_bl_names)[64];   /* PSRAM [BL_MAX_FILES]: blocklist file names (gw_task, bl_load) */
 
 static volatile uint32_t s_dns_q, s_dns_blocked, s_dns_fwd, s_dns_cached;
 /* Relay pipeline telemetry (bridge `gw dns`): upstream timeouts, one-shot re-sends, replies that matched
@@ -245,31 +247,18 @@ typedef struct {
 static dns_cache_ent_t *s_dnsc;         /* [DNS_CACHE_ENTRIES] in PSRAM (NULL = cache disabled)       */
 static uint32_t         s_dnsc_hand;    /* round-robin eviction hand                                  */
 
-/* ---- uplink captive-portal sign-in state (the watch's STA behind a hotel/cafe portal) ---------- *
- * Declared here so the DNS gate (dns_task) + reconcile can read it. Set by the transient portal task. */
-typedef enum {
-    UP_NONE = 0,        /* not checked / no uplink                                                    */
-    UP_CHECKING,        /* probing connectivity                                                       */
-    UP_ONLINE,          /* internet reachable, no portal                                              */
-    UP_SIGNIN,          /* captive portal detected — sign-in required                                 */
-    UP_SIGNING,         /* auto-accept attempt in progress                                            */
-    UP_SIGNED,          /* auto-accept succeeded (online now)                                         */
-    UP_LOGIN,           /* portal needs a human login/code — use the phone passthrough                */
-    UP_FAILED,          /* auto-accept tried, still blocked                                           */
-} up_state_t;
-static volatile up_state_t s_up_state;
-static char       s_up_url[256];        /* detected portal URL                                        */
-static char       s_up_host[96];        /* portal host (Tier 2 passthrough default target)            */
-static char       s_up_detail[GW_STR];  /* short status line for the UI                               */
-static volatile bool s_up_autoacc;      /* setting: auto-accept simple Terms/Continue portals         */
+/* ---- uplink sign-in page (the watch's STA behind a hotel/cafe portal) --------------------------- *
+ * Detection + auto-accept run in signin.c for both modes; the gateway keeps Tier 2, the phone relay: while
+ * a sign-in page is in the way and the owner turned "Portal to phone" on, the DNS gate points downstream
+ * phones at the watch and h_proxy fetches the venue's page over the STA (which the venue then authorises). */
 static volatile bool s_up_passthru;     /* setting: proxy the portal to a downstream phone (Tier 2)   */
-static volatile uint32_t s_up_gen;      /* bumps on state change (UI refresh)                         */
-static bool       s_up_link_last;       /* STA link edge tracker (gw_tick)                            */
-static TaskHandle_t s_up_task;          /* transient PSRAM-stacked probe/auto-accept task             */
+static uint32_t      s_si_gen_seen;     /* gw_tick: reconcile when the sign-in state changes          */
 /* True while a downstream phone should be steered to the watch to complete the UPSTREAM portal. */
 static inline bool up_passthru_active(void)
 {
-    return s_up_passthru && (s_up_state == UP_SIGNIN || s_up_state == UP_LOGIN || s_up_state == UP_FAILED);
+    if (!s_up_passthru) return false;
+    nocsif_signin_state_t st = nocsif_signin_state();
+    return st == NOCSIF_SI_SIGNIN || st == NOCSIF_SI_NEEDS_INPUT || st == NOCSIF_SI_FAILED;
 }
 
 /* Forwarded-traffic throughput (NAPT), sampled 1 Hz in gw_tick from lwIP's ip.fw counter. */
@@ -315,9 +304,8 @@ static bool            s_wg_inited;
 /* ================================ small helpers ========================================== */
 
 static void publish_strings(void);   /* fwd */
-static void post(gw_cmd_t c);        /* fwd (portal_task reconciles when it changes online/passthru) */
+static void post(gw_cmd_t c);        /* fwd */
 static esp_err_t h_proxy(httpd_req_t *req);   /* fwd: Tier 2 portal passthrough (defined below)      */
-static void portal_kick(bool force);          /* fwd: spawn the uplink-portal probe/auto-accept task */
 
 static bool safe_mode(void) { return nocsif_reliability_safe_mode(); }
 
@@ -575,9 +563,9 @@ static void bl_load(void)
         return;
     }
 
-    static char names[BL_MAX_FILES][64];
+    char (*names)[64] = s_bl_names;    /* PSRAM, allocated at init; NULL = scan no files */
     int nn = 0;
-    DIR *d = opendir(NOCSIF_GW_PIHOLE_DIR);
+    DIR *d = names ? opendir(NOCSIF_GW_PIHOLE_DIR) : NULL;
     if (d) {
         struct dirent *e;
         while ((e = readdir(d)) != NULL) {
@@ -1141,26 +1129,16 @@ static void http_stop(void)
     if (s_portal_html) { free(s_portal_html); s_portal_html = NULL; s_portal_html_len = 0; }
 }
 
-/* ============================ Uplink captive-portal sign-in ============================= *
- * When the watch's STA joins a network behind a captive portal (hotel/cafe), it associates + gets an IP
- * but the internet is blocked behind a "tap to agree" page, so the shared uplink is dead. This detects
- * that, and (opt-in) either AUTO-ACCEPTS a simple Terms/Continue portal (Tier 1) or PASSES the portal
- * through to a downstream phone so the user completes any sign-in on the phone, through the watch (Tier 2).
- * Because the venue authorises the device that submits the form, and every request here is made from the
- * WATCH's STA, completing the portal (either tier) authorises the WATCH — then NAPT shares the live uplink.
- * The probe/auto-accept run on a transient PSRAM-stacked task (esp_http_client is sockets + software-AES
- * TLS: no DMA, no flash writes -> a PSRAM stack is safe and keeps internal RAM free). SAFETY: auto-accept
- * only ever clicks agree/continue-type buttons; it REFUSES any form asking for a password / email / phone /
- * login / code / payment (-> UP_LOGIN, which the phone passthrough handles). */
-#define UP_PROBE_URL   "http://connectivitycheck.gstatic.com/generate_204"
-#define UP_HTML_CAP    (32 * 1024)          /* max portal page / proxied body we buffer (PSRAM)         */
-#define UP_POST_MAX    8192                  /* max proxied POST body                                    */
+/* ============================ Uplink sign-in page: phone relay (Tier 2) ================== *
+ * Detection and auto-accept moved to signin.c (both modes). What stays here needs the gateway's httpd
+ * and DNS gate: relaying the venue's sign-in page to a downstream phone. */
+#define UP_HTML_CAP    (32 * 1024)          /* max proxied body we buffer (PSRAM)                        */
+#define UP_POST_MAX    8192                  /* max proxied POST body                                     */
 
 typedef struct {
     char *buf; int cap; int len;            /* response body accumulator (PSRAM)                        */
-    char cookie[256];                       /* last Set-Cookie (name=value, attrs stripped)             */
-    char setcookie[256];                    /* raw Set-Cookie to relay downstream (proxy)               */
-    char ctype[96];                         /* Content-Type to relay downstream (proxy)                 */
+    char setcookie[256];                    /* raw Set-Cookie to relay downstream                       */
+    char ctype[96];                         /* Content-Type to relay downstream                         */
 } up_fetch_t;
 
 /* esp_http_client event handler: accumulate the body, capture Set-Cookie + Content-Type. */
@@ -1171,8 +1149,6 @@ static esp_err_t up_http_evt(esp_http_client_event_t *e)
     if (e->event_id == HTTP_EVENT_ON_HEADER && e->header_key && e->header_value) {
         if (!strcasecmp(e->header_key, "Set-Cookie")) {
             snprintf(f->setcookie, sizeof f->setcookie, "%s", e->header_value);
-            snprintf(f->cookie, sizeof f->cookie, "%s", e->header_value);
-            char *sc = strchr(f->cookie, ';'); if (sc) *sc = '\0';   /* keep just name=value */
         } else if (!strcasecmp(e->header_key, "Content-Type")) {
             snprintf(f->ctype, sizeof f->ctype, "%s", e->header_value);
         }
@@ -1183,299 +1159,6 @@ static esp_err_t up_http_evt(esp_http_client_event_t *e)
         f->len += n; f->buf[f->len] = '\0';
     }
     return ESP_OK;
-}
-
-static void up_set(up_state_t st, const char *detail)
-{
-    if (detail) snprintf(s_up_detail, sizeof s_up_detail, "%s", detail);
-    if (st != s_up_state) { s_up_state = st; }
-    s_up_gen++;
-}
-
-/* Case-insensitive bounded substring search in [hay,end). */
-static const char *ci_find(const char *hay, const char *end, const char *needle)
-{
-    size_t nl = strlen(needle);
-    if (!nl) return hay;
-    for (const char *p = hay; p + nl <= end; p++)
-        if (strncasecmp(p, needle, nl) == 0) return p;
-    return NULL;
-}
-
-/* Read attribute `name`'s value from an HTML tag in [tag,tagend). Handles "..", '..', or bare. */
-static bool tag_attr(const char *tag, const char *tagend, const char *name, char *out, size_t outsz)
-{
-    char pat[24]; snprintf(pat, sizeof pat, "%s", name);
-    for (const char *p = tag; p < tagend; ) {
-        const char *a = ci_find(p, tagend, pat);
-        if (!a) return false;
-        const char *q = a + strlen(pat);
-        while (q < tagend && (*q == ' ' || *q == '\t')) q++;
-        if (q >= tagend || *q != '=') { p = a + 1; continue; }   /* attr name must be followed by '=' */
-        /* require the char before `a` to be a boundary so "action" != "reaction" */
-        if (a > tag && (isalnum((unsigned char)a[-1]) || a[-1] == '-' || a[-1] == '_')) { p = a + 1; continue; }
-        q++;
-        while (q < tagend && (*q == ' ' || *q == '\t')) q++;
-        char quote = 0;
-        if (q < tagend && (*q == '"' || *q == '\'')) { quote = *q; q++; }
-        size_t o = 0;
-        while (q < tagend && o < outsz - 1) {
-            if (quote && *q == quote) break;
-            if (!quote && (*q == ' ' || *q == '>' || *q == '\t' || *q == '/')) break;
-            out[o++] = *q++;
-        }
-        out[o] = '\0';
-        return true;
-    }
-    return false;
-}
-
-/* Does this token read like an "accept/continue" control (and not a reject)? */
-static bool up_is_accept(const char *s)
-{
-    if (!s || !s[0]) return false;
-    char t[80]; snprintf(t, sizeof t, "%s", s); str_lower(t);
-    const char *no[] = { "cancel", "decline", "reject", "deny", "back", "logout", "sign out", "exit", NULL };
-    for (int i = 0; no[i]; i++) if (strstr(t, no[i])) return false;
-    const char *yes[] = { "continue", "accept", "agree", "connect", "proceed", "start", "enter",
-                          "online", "free", "guest", "submit", "ok", "confirm", "allow", NULL };
-    for (int i = 0; yes[i]; i++) if (strstr(t, yes[i])) return true;
-    return false;
-}
-
-/* Would this input field require a credential / personal detail? (auto-accept safety gate) */
-static bool up_is_sensitive(const char *type, const char *name)
-{
-    char ty[24]; snprintf(ty, sizeof ty, "%s", type ? type : ""); str_lower(ty);
-    if (!strcmp(ty, "password") || !strcmp(ty, "email") || !strcmp(ty, "tel")) return true;
-    char nm[64]; snprintf(nm, sizeof nm, "%s", name ? name : ""); str_lower(nm);
-    const char *bad[] = { "pass", "user", "login", "mail", "phone", "mobile", "otp", "code", "pin",
-                          "card", "cvv", "cvc", "account", "ssn", "credit", NULL };
-    for (int i = 0; bad[i]; i++) if (strstr(nm, bad[i])) return true;
-    return false;
-}
-
-/* Percent-encode + append "name=value&" to a urlencoded body. */
-static void up_urlenc(char *dst, size_t dstsz, const char *name, const char *val)
-{
-    size_t o = strlen(dst);
-    const char *srcs[2] = { name, val };
-    for (int s = 0; s < 2; s++) {
-        for (const char *p = srcs[s]; *p && o < dstsz - 4; p++) {
-            unsigned char c = (unsigned char)*p;
-            if (isalnum(c) || c == '-' || c == '_' || c == '.' || c == '~') dst[o++] = (char)c;
-            else { static const char hx[] = "0123456789ABCDEF"; dst[o++] = '%'; dst[o++] = hx[c >> 4]; dst[o++] = hx[c & 15]; }
-        }
-        if (s == 0 && o < dstsz - 1) dst[o++] = '=';
-    }
-    if (o < dstsz - 1) dst[o++] = '&';
-    dst[o] = '\0';
-}
-
-/* Parse the host out of an http(s):// URL into out. */
-static void up_host_of(const char *url, char *out, size_t outsz)
-{
-    out[0] = '\0';
-    const char *h = strstr(url, "://");
-    h = h ? h + 3 : url;
-    size_t o = 0;
-    while (*h && *h != '/' && *h != ':' && o < outsz - 1) out[o++] = *h++;
-    out[o] = '\0';
-}
-
-/* Resolve a form action (absolute / root-relative / relative) against the portal base URL. */
-static void up_url_join(const char *base, const char *action, char *out, size_t outsz)
-{
-    if (!action || !action[0]) { snprintf(out, outsz, "%s", base); return; }
-    if (!strncasecmp(action, "http://", 7) || !strncasecmp(action, "https://", 8)) {
-        snprintf(out, outsz, "%s", action); return;
-    }
-    char scheme[8] = "http", host[96]; up_host_of(base, host, sizeof host);
-    if (!strncasecmp(base, "https", 5)) snprintf(scheme, sizeof scheme, "https");
-    if (action[0] == '/') { snprintf(out, outsz, "%s://%s%s", scheme, host, action); return; }
-    /* relative to the base directory */
-    char dir[256]; snprintf(dir, sizeof dir, "%s", base);
-    char *sl = strrchr(dir + 8, '/'); if (sl) sl[1] = '\0'; else snprintf(dir, sizeof dir, "%s://%s/", scheme, host);
-    snprintf(out, outsz, "%s%s", dir, action);
-}
-
-/* Connectivity probe: GET generate_204. Returns HTTP status; fills loc with a redirect target if any. */
-static int up_probe(char *loc, size_t locsz)
-{
-    esp_http_client_config_t cfg = {
-        .url = UP_PROBE_URL, .method = HTTP_METHOD_GET,
-        .timeout_ms = 4000, .disable_auto_redirect = true,
-        .buffer_size = 1024, .buffer_size_tx = 512,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) return -1;
-    loc[0] = '\0';
-    int status = -1;
-    if (esp_http_client_open(c, 0) == ESP_OK) {
-        esp_http_client_fetch_headers(c);
-        status = esp_http_client_get_status_code(c);
-        char *v = NULL;
-        if (esp_http_client_get_header(c, "Location", &v) == ESP_OK && v && v[0]) snprintf(loc, locsz, "%s", v);
-        esp_http_client_close(c);
-    }
-    esp_http_client_cleanup(c);
-    return status;
-}
-
-/* Tier 1: fetch the portal page, find a simple accept form, submit it. Returns true if submitted (still
- * re-probe after to confirm). Sets UP_LOGIN if the form needs a credential. */
-static bool up_auto_accept(void)
-{
-    char *html = heap_caps_malloc(UP_HTML_CAP, MALLOC_CAP_SPIRAM);
-    if (!html) return false;
-    up_fetch_t f = { .buf = html, .cap = UP_HTML_CAP, .len = 0 };
-    f.cookie[0] = f.setcookie[0] = f.ctype[0] = '\0';
-
-    esp_http_client_config_t cfg = {
-        .url = s_up_url, .method = HTTP_METHOD_GET,
-        .timeout_ms = 6000, .disable_auto_redirect = false,
-        .event_handler = up_http_evt, .user_data = &f,
-        .buffer_size = 2048, .buffer_size_tx = 1024,
-#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-        .crt_bundle_attach = esp_crt_bundle_attach,
-#endif
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) { free(html); return false; }
-    esp_err_t er = esp_http_client_perform(c);
-    esp_http_client_cleanup(c);
-    if (er != ESP_OK || f.len <= 0) { free(html); return false; }
-
-    const char *end = html + f.len;
-    const char *form = ci_find(html, end, "<form");
-    if (!form) { free(html); return false; }
-    const char *ftag_end = memchr(form, '>', end - form);
-    if (!ftag_end) { free(html); return false; }
-    const char *form_end = ci_find(ftag_end, end, "</form");
-    if (!form_end) form_end = end;
-
-    char action[256] = "", method[8] = "";
-    tag_attr(form, ftag_end, "action", action, sizeof action);
-    tag_attr(form, ftag_end, "method", method, sizeof method);
-    bool post = (method[0] == 0) || !strcasecmp(method, "post");
-
-    /* Walk the inputs: build the hidden/default body, run the safety gate, find the accept control. */
-    static char body[1024];   /* static: keep it off the 8 KB PSRAM task stack */
-    body[0] = '\0';
-    char accept_name[64] = "", accept_val[64] = "";
-    bool have_accept = false, needs_login = false;
-
-    for (const char *p = form; (p = ci_find(p, form_end, "<input")) != NULL; ) {
-        const char *tend = memchr(p, '>', form_end - p);
-        if (!tend) break;
-        char type[24] = "text", name[64] = "", val[128] = "";
-        tag_attr(p, tend, "type", type, sizeof type);
-        tag_attr(p, tend, "name", name, sizeof name);
-        tag_attr(p, tend, "value", val, sizeof val);
-        if (up_is_sensitive(type, name)) needs_login = true;
-        bool is_btn = !strcasecmp(type, "submit") || !strcasecmp(type, "button") || !strcasecmp(type, "image");
-        if (is_btn) {
-            if (!have_accept && (up_is_accept(val) || up_is_accept(name))) {
-                snprintf(accept_name, sizeof accept_name, "%s", name);
-                snprintf(accept_val, sizeof accept_val, "%s", val);
-                have_accept = true;
-            }
-        } else if (name[0] && (!strcasecmp(type, "hidden") || !strcasecmp(type, "text") ||
-                               !strcasecmp(type, "checkbox") || !strcasecmp(type, "radio"))) {
-            up_urlenc(body, sizeof body, name, val);   /* include hidden/default fields */
-        }
-        p = tend + 1;   /* advance past this <input ...> (ci_find would otherwise re-match it) */
-    }
-    /* A <button> (no type) with accept text also counts. */
-    if (!have_accept) {
-        for (const char *p = form; (p = ci_find(p, form_end, "<button")) != NULL; p++) {
-            const char *tend = memchr(p, '>', form_end - p);
-            const char *bclose = tend ? ci_find(tend, form_end, "</button") : NULL;
-            char txt[80] = "";
-            if (tend && bclose) { size_t L = (size_t)(bclose - tend - 1); if (L >= sizeof txt) L = sizeof txt - 1; memcpy(txt, tend + 1, L); txt[L] = '\0'; }
-            char bname[64] = "", bval[64] = "";
-            if (tend) { tag_attr(p, tend, "name", bname, sizeof bname); tag_attr(p, tend, "value", bval, sizeof bval); }
-            if (up_is_accept(txt) || up_is_accept(bval) || up_is_accept(bname)) {
-                snprintf(accept_name, sizeof accept_name, "%s", bname);
-                snprintf(accept_val, sizeof accept_val, "%s", bval);
-                have_accept = true; break;
-            }
-        }
-    }
-    free(html);
-
-    if (needs_login) { up_set(UP_LOGIN, "sign-in needs a login - use phone passthrough"); return false; }
-    if (!have_accept) { return false; }
-    if (accept_name[0]) up_urlenc(body, sizeof body, accept_name, accept_val);
-
-    char url[512]; up_url_join(s_up_url, action, url, sizeof url);
-    up_fetch_t f2 = { .buf = NULL, .cap = 0, .len = 0 };
-    esp_http_client_config_t sc = {
-        .url = url, .method = post ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .timeout_ms = 6000, .disable_auto_redirect = false,
-        .event_handler = up_http_evt, .user_data = &f2,
-        .buffer_size = 2048, .buffer_size_tx = 1024,
-#if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
-        .crt_bundle_attach = esp_crt_bundle_attach,
-#endif
-    };
-    esp_http_client_handle_t sh = esp_http_client_init(&sc);
-    if (!sh) return false;
-    if (f.cookie[0]) esp_http_client_set_header(sh, "Cookie", f.cookie);
-    esp_http_client_set_header(sh, "Referer", s_up_url);
-    if (post) {
-        esp_http_client_set_header(sh, "Content-Type", "application/x-www-form-urlencoded");
-        esp_http_client_set_post_field(sh, body, (int)strlen(body));
-    }
-    esp_err_t se = esp_http_client_perform(sh);
-    esp_http_client_cleanup(sh);
-    return se == ESP_OK;
-}
-
-/* The transient worker: probe, publish state, optionally auto-accept, re-probe. */
-static void portal_task(void *arg)
-{
-    bool force_accept = (bool)(intptr_t)arg;
-    up_set(UP_CHECKING, "checking uplink");
-    char loc[256] = "";
-    int st = up_probe(loc, sizeof loc);
-
-    if (st == 204) { up_set(UP_ONLINE, "online"); s_up_url[0] = s_up_host[0] = '\0'; goto done; }
-    if (st < 0)    { up_set(UP_NONE, "no uplink"); goto done; }
-
-    /* Portal detected. Record its URL/host. */
-    if (loc[0]) snprintf(s_up_url, sizeof s_up_url, "%s", loc);
-    else if (!s_up_url[0]) snprintf(s_up_url, sizeof s_up_url, "%s", UP_PROBE_URL);
-    up_host_of(s_up_url, s_up_host, sizeof s_up_host);
-    up_set(UP_SIGNIN, "sign-in required");
-
-    if (force_accept || s_up_autoacc) {
-        up_set(UP_SIGNING, "auto-accepting");
-        bool submitted = up_auto_accept();
-        if (s_up_state == UP_LOGIN) goto done;   /* safety gate tripped */
-        if (submitted) {
-            vTaskDelay(pdMS_TO_TICKS(600));
-            char l2[256]; int st2 = up_probe(l2, sizeof l2);
-            if (st2 == 204) up_set(UP_SIGNED, "signed in");
-            else            up_set(UP_FAILED, "auto-accept didn't take - try phone passthrough");
-        } else {
-            up_set(UP_FAILED, "no simple accept found - use phone passthrough");
-        }
-    }
-done:
-    /* If we turned a portal into online, or need the passthrough AP/DNS up, reconcile. */
-    post(CMD_RECONCILE);
-    s_up_task = NULL;
-    vTaskDeleteWithCaps(NULL);
-}
-
-/* Spawn the transient portal task (idempotent while one runs). force = attempt auto-accept regardless
- * of the setting (the on-watch "Sign in" button). */
-static void portal_kick(bool force)
-{
-    if (s_up_task) return;
-    if (!nocsif_wifi_connected()) { up_set(UP_NONE, "no uplink"); return; }
-    xTaskCreateWithCaps(portal_task, "gwportal", 8192, (void *)(intptr_t)force, 4, &s_up_task, MALLOC_CAP_SPIRAM);
 }
 
 /* Tier 2: reverse-proxy a downstream request to the venue portal over the STA uplink. Because the DNS
@@ -1504,7 +1187,7 @@ static esp_err_t h_proxy(httpd_req_t *req)
 
     up_fetch_t f = { .buf = heap_caps_malloc(UP_HTML_CAP, MALLOC_CAP_SPIRAM), .cap = UP_HTML_CAP, .len = 0 };
     if (!f.buf) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem"); return ESP_FAIL; }
-    f.cookie[0] = f.setcookie[0] = f.ctype[0] = '\0';
+    f.setcookie[0] = f.ctype[0] = '\0';
 
     esp_http_client_config_t cfg = {
         .url = url, .method = (req->method == HTTP_POST) ? HTTP_METHOD_POST : HTTP_METHOD_GET,
@@ -1551,7 +1234,7 @@ static esp_err_t h_proxy(httpd_req_t *req)
     if (f.setcookie[0]) httpd_resp_set_hdr(req, "Set-Cookie", f.setcookie);
     httpd_resp_send(req, f.buf, f.len);
     free(f.buf);
-    if (!s_up_task) portal_kick(false);            /* the sign-in may have just authorised us */
+    nocsif_signin_recheck_soon();                  /* the sign-in may have just authorised us (coalesced) */
     return ESP_OK;
 }
 
@@ -2053,12 +1736,13 @@ static void gw_tick(void *arg)
     if ((ap_should_be_up && !s_ap_up) || (s_want_share && !s_napt_on && linked) || (s_napt_on && !linked)) {
         gw_cmd_t c = CMD_RECONCILE; if (s_q) xQueueSend(s_q, &c, 0);
     }
-    /* Uplink captive-portal detection: on a fresh STA link, probe for a sign-in page (only when the
-     * owner is travel-routing — share intended — or auto-accept is armed, so we don't probe on every
-     * casual join). A manual "Sign in" from the UI calls portal_kick(true) directly. */
-    if (linked && !s_up_link_last && (s_want_share || s_up_autoacc || s_up_passthru)) portal_kick(false);
-    if (!linked && s_up_link_last) { s_up_state = UP_NONE; s_up_url[0] = s_up_host[0] = '\0'; s_up_gen++; }
-    s_up_link_last = linked;
+    /* Uplink sign-in page (signin.c checks every join): when its state changes, the phone relay's AP / DNS
+     * gate / httpd may need to come up or go down. */
+    uint32_t sg = nocsif_signin_gen();
+    if (sg != s_si_gen_seen) {
+        s_si_gen_seen = sg;
+        if (s_up_passthru || s_want_share) { gw_cmd_t c = CMD_RECONCILE; if (s_q) xQueueSend(s_q, &c, 0); }
+    }
     /* Web remote self-heal: if the surface we asked for got torn down from elsewhere (e.g. the System
      * Companion "Stop" clears the shared surface) while we still want it and the AP is up, re-raise it.
      * Only fires when we believe it is on but wifi.c reports it off, so there is no steady-state spam. */
@@ -2112,10 +1796,8 @@ esp_err_t nocsif_gateway_init(void)
     s_want_dnst   = nocsif_settings_get_i32(K_DNST,   0) != 0;
     s_want_remote = !nocsif_trmode_active() && nocsif_settings_get_i32(K_REMOTE, 0) != 0;
     s_want_fast   = nocsif_settings_get_i32(K_FAST, 1) != 0;
-    /* Uplink captive-portal sign-in prefs. */
-    s_up_autoacc  = nocsif_settings_get_i32(K_AUTOACC, 0) != 0;
-    s_up_passthru = nocsif_settings_get_i32(K_PXY,     0) != 0;
-    snprintf(s_up_detail, sizeof s_up_detail, "%s", "not checked");
+    /* Uplink sign-in page: phone relay preference (detection / auto-accept prefs live in signin.c). */
+    s_up_passthru = nocsif_settings_get_i32(K_PXY, 0) != 0;
 
     /* WireGuard selection + minor overrides, and dnst settings, from NVS (UI shows them at once). */
     nocsif_settings_get_str(K_WGFILE, s_wg_file,   sizeof s_wg_file,   "wg0.conf");
@@ -2139,6 +1821,10 @@ esp_err_t nocsif_gateway_init(void)
     snprintf(s_dnst_status,   GW_STR, "off");
 
     s_bl_mutex = xSemaphoreCreateMutex();   /* guards blocklist rebuild vs the dns_task lookups */
+
+    /* Cold scratch table -> PSRAM before the gateway worker can use it (see s_bl_names). */
+    if (!s_bl_names) s_bl_names = heap_caps_calloc(BL_MAX_FILES, sizeof *s_bl_names, MALLOC_CAP_SPIRAM);
+    if (!s_bl_names) ESP_LOGW(TAG, "PSRAM scratch alloc failed - blocklist degrades to off");
 
     s_q = xQueueCreate(GW_CMD_QLEN, sizeof(gw_cmd_t));
     if (!s_q) return ESP_ERR_NO_MEM;
@@ -2318,39 +2004,20 @@ const char *nocsif_gateway_portal_status_str(void)  { return s_portal_status; }
 const char *nocsif_gateway_dnst_status_str(void)    { return s_dnst_status; }
 const char *nocsif_gateway_tag_str(void)            { return s_tag; }
 
-/* ---- uplink captive-portal sign-in (Travel Router) ------------------------------------------ */
-void nocsif_gateway_uplink_autoaccept(bool on)
-{
-    s_up_autoacc = on; nocsif_settings_set_i32(K_AUTOACC, on);
-}
+/* ---- uplink sign-in page (Travel Router view; the engine is signin.c, shared with normal mode) ---- */
+void nocsif_gateway_uplink_autoaccept(bool on) { nocsif_signin_set_auto(on); }
 void nocsif_gateway_uplink_passthru(bool on)
 {
     s_up_passthru = on; nocsif_settings_set_i32(K_PXY, on);
     post(CMD_RECONCILE);                 /* bring the AP/DNS/proxy up or down for the passthrough */
 }
-void nocsif_gateway_uplink_signin(void) { portal_kick(true); }   /* manual: probe + auto-accept now */
+void nocsif_gateway_uplink_signin(void) { nocsif_signin_check(true); }   /* manual: probe + accept now */
 
-bool nocsif_gateway_uplink_autoaccept_on(void) { return s_up_autoacc; }
+bool nocsif_gateway_uplink_autoaccept_on(void) { return nocsif_signin_auto_on(); }
 bool nocsif_gateway_uplink_passthru_on(void)   { return s_up_passthru; }
-bool nocsif_gateway_uplink_online(void) { return s_up_state == UP_ONLINE || s_up_state == UP_SIGNED; }
-bool nocsif_gateway_uplink_signin_needed(void)
-{
-    return s_up_state == UP_SIGNIN || s_up_state == UP_SIGNING ||
-           s_up_state == UP_LOGIN  || s_up_state == UP_FAILED;
-}
-uint32_t    nocsif_gateway_uplink_gen(void)        { return s_up_gen; }
-const char *nocsif_gateway_uplink_detail_str(void) { return s_up_detail; }
-const char *nocsif_gateway_uplink_url_str(void)    { return s_up_url; }
-const char *nocsif_gateway_uplink_status_str(void)
-{
-    switch (s_up_state) {
-        case UP_CHECKING: return "checking";
-        case UP_ONLINE:   return "online";
-        case UP_SIGNIN:   return "sign-in required";
-        case UP_SIGNING:  return "signing in";
-        case UP_SIGNED:   return "signed in";
-        case UP_LOGIN:    return "login needed";
-        case UP_FAILED:   return "sign-in failed";
-        default:          return "not checked";
-    }
-}
+bool nocsif_gateway_uplink_online(void)        { return nocsif_signin_online(); }
+bool nocsif_gateway_uplink_signin_needed(void) { return nocsif_signin_blocked(); }
+uint32_t    nocsif_gateway_uplink_gen(void)        { return nocsif_signin_gen(); }
+const char *nocsif_gateway_uplink_detail_str(void) { return nocsif_signin_detail_str(); }
+const char *nocsif_gateway_uplink_url_str(void)    { return nocsif_signin_url_str(); }
+const char *nocsif_gateway_uplink_status_str(void) { return nocsif_signin_status_str(); }

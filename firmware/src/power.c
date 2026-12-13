@@ -57,14 +57,18 @@
  * A separate register from PWROFF_EN above, so disabling the hardware auto-off doesn't
  * block this command. Read-modify-write to avoid disturbing the discharge-config bit. */
 #define AXP2101_REG_COMMON_CFG  0x10
-#define AXP2101_SOFT_PWROFF_BIT (1u << 0)
+#define AXP2101_SOFT_PWROFF_BIT (1u << 0)   /* 0x10 b0 = soft power-off */
+#define AXP2101_PMU_RESTART_BIT (1u << 1)   /* 0x10 b1 = POWEROFF then POWERON: every rail drops and comes back */
 
-/* Battery fuel gauge + charge state registers:
- *   STATUS1: battery-present and VBUS-good flags.
- *   STATUS2: charge-current direction (standby/charging/discharging).
- *   MODULE_EN / ADC_CH_CTRL / BAT_DET: enable bits for the gauge, its voltage ADC, and
- *     battery detection (all default on, but not trusted without an explicit set).
- *   BAT_PERCENT: state-of-charge as a direct 0-100 value. */
+/* Battery fuel gauge + charge state (P4.3). Verified against the AXP2101 datasheet V1.0
+ * (6.11 E-Gauge, 6.13.2 register tables), XPowersLib, and LilyGoLib usage (2026-08-10).
+ *   0x00 STATUS1 (RO): b3 battery-present, b5 VBUS-good.
+ *   0x01 STATUS2 (RO): b2:0 charger FSM (tri/pre/CC/CV/done/stop), b6:5 current direction
+ *                      (00=standby, 01=charging, 10=discharging).
+ *   0x18 MODULE_EN (RW): b3 fuel-gauge module enable (POR default 1).
+ *   0x30 ADC_CH_CTRL (RW): b0 battery-voltage ADC enable — feeds the gauge (POR default 1).
+ *   0x68 BAT_DET (RW): b0 battery-detection enable (POR default 1).
+ *   0xA4 BAT_PERCENT (RO): state-of-charge 0..100, direct uint8 (NOT the VBAT voltage ADC). */
 #define AXP2101_REG_STATUS1     0x00
 #define AXP2101_REG_STATUS2     0x01
 #define AXP2101_REG_MODULE_EN   0x18
@@ -108,6 +112,16 @@
 #define AXP2101_IINLIM_1500MA     0x04        /* 0x16 b2:0 code 4  = 1500 mA input ceiling */
 #define AXP2101_ICC_500MA         0x0B        /* 0x62 b4:0 code 11 = 500 mA charge (thermal cap) */
 #define AXP2101_CV_4V2            0x03        /* 0x64 b2:0 code 3  = 4.2 V CV target */
+/* Button/backup (RTC) battery charger. Stock LilyGo does setButtonBatteryChargeVoltage(3300) +
+ * enableButtonBatteryCharge() (LilyGoWatchUltra.cpp) so the PCF85063A keeps time across a flat main
+ * battery; NocSif's charger (#260) programmed only the main cell (0x18 b1), so a deep drain that
+ * cold-reset the PMU to defaults left this backup charger OFF — the RTC's backup cell drained, the
+ * chip lost power and dropped off the I2C bus (0x51 absent) => clock stuck at --:--. 0x6A b2:0 is
+ * the target voltage code (mV-2600)/100; 0x18 b2 is the enable (matches XPowersLib). */
+#define AXP2101_REG_BTN_CHG_VOL   0x6A        /* button-battery charge target voltage (b2:0) */
+#define AXP2101_BTN_VOL_MASK      0x07        /* 0x6A b2:0 = (mV-2600)/100 */
+#define AXP2101_BTN_VOL_3V3       0x07        /* (3300-2600)/100 = 7 -> 3.3 V, the stock LilyGo value */
+#define AXP2101_BTN_CHG_EN_BIT    (1u << 2)   /* 0x18 b2 = button-battery charge enable */
 
 static const char *TAG = "axp2101";
 
@@ -446,6 +460,25 @@ esp_err_t nocsif_power_off(void)
     return err;   /* on success, power is usually gone before this line is reached */
 }
 
+esp_err_t nocsif_power_pmu_restart(void)
+{
+    if (s_dev == NULL) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    /* Same fire-and-forget discipline as the soft power-off above: last log line first, then an RMW
+     * set of just b1. Measured on the bench (2026-11-10): the rails are down for well under a second
+     * (USB de-enumerates and re-enumerates ~0.8 s apart), the XL9555 comes back at its power-on
+     * defaults (proof VDD3V3 really collapsed), the PMU registers return to their defaults, and the
+     * SoC boots with reset reason POWERON. */
+    ESP_LOGW(TAG, "AXP2101 PMU restart now (0x10 b1) — all rails off, then on");
+    esp_err_t err = reg_update(AXP2101_REG_COMMON_CFG, AXP2101_PMU_RESTART_BIT,
+                               AXP2101_PMU_RESTART_BIT);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "PMU restart write failed: %s", esp_err_to_name(err));
+    }
+    return err;   /* on success the SoC loses power before this returns */
+}
+
 esp_err_t nocsif_power_pwrkey_poll(uint8_t *events)
 {
     if (events) {
@@ -732,6 +765,11 @@ void nocsif_power_charge_program(void)
     reg_update(AXP2101_REG_BATFET, AXP2101_BATFET_EN_BIT, AXP2101_BATFET_EN_BIT);
     /* Cell-charge enable (0x18 b1) — the bit an ESP32 reset cannot restore on its own. */
     reg_update(AXP2101_REG_CHG_GAUGE_WDT, AXP2101_CELL_CHG_EN_BIT, AXP2101_CELL_CHG_EN_BIT);
+    /* Button/backup (RTC) battery charge: set the 3.3 V target FIRST, then enable (stock LilyGo
+     * order). Keeps the PCF85063A's backup cell topped up so the RTC holds time across a dead main
+     * battery; without it a PMU cold-reset leaves the RTC unpowered and absent from the I2C bus. */
+    reg_update(AXP2101_REG_BTN_CHG_VOL, AXP2101_BTN_VOL_MASK, AXP2101_BTN_VOL_3V3);
+    reg_update(AXP2101_REG_CHG_GAUGE_WDT, AXP2101_BTN_CHG_EN_BIT, AXP2101_BTN_CHG_EN_BIT);
     /* Input current ceiling 1500 mA (0x16 b2:0): room for system load + the 500 mA charge. VINDPM
      * (0x15) auto-throttles a weak source, so this ceiling is safe on a 500 mA PC port too. */
     reg_update(AXP2101_REG_IINLIM, AXP2101_IINLIM_MASK, AXP2101_IINLIM_1500MA);
@@ -741,16 +779,18 @@ void nocsif_power_charge_program(void)
     reg_update(AXP2101_REG_CV_CHG, AXP2101_CV_MASK, AXP2101_CV_4V2);
 
     /* Readback so the applied config is on-device-verifiable (same discipline as the rails). */
-    uint8_t b12 = 0, b18 = 0, b16 = 0, b62 = 0, b64 = 0;
+    uint8_t b12 = 0, b18 = 0, b16 = 0, b62 = 0, b64 = 0, b6a = 0;
     reg_read(AXP2101_REG_BATFET, &b12);
     reg_read(AXP2101_REG_CHG_GAUGE_WDT, &b18);
     reg_read(AXP2101_REG_IINLIM, &b16);
     reg_read(AXP2101_REG_ICC_CHG, &b62);
     reg_read(AXP2101_REG_CV_CHG, &b64);
-    ESP_LOGI(TAG, "charge program: batfet=%d chg-en=%d in-ilim=%dmA chg-ilim=%dmA cv=%dmV  "
-                  "raw[0x12=%02X 0x18=%02X 0x16=%02X 0x62=%02X 0x64=%02X]",
+    reg_read(AXP2101_REG_BTN_CHG_VOL, &b6a);
+    ESP_LOGI(TAG, "charge program: batfet=%d chg-en=%d btn-chg=%d in-ilim=%dmA chg-ilim=%dmA cv=%dmV  "
+                  "raw[0x12=%02X 0x18=%02X 0x16=%02X 0x62=%02X 0x64=%02X 0x6A=%02X]",
              (b12 & AXP2101_BATFET_EN_BIT) ? 1 : 0, (b18 & AXP2101_CELL_CHG_EN_BIT) ? 1 : 0,
-             iinlim_ma(b16), icc_ma(b62), cv_mv(b64), b12, b18, b16, b62, b64);
+             (b18 & AXP2101_BTN_CHG_EN_BIT) ? 1 : 0,
+             iinlim_ma(b16), icc_ma(b62), cv_mv(b64), b12, b18, b16, b62, b64, b6a);
 
     /* Refresh the cached snapshot so getters/UI reflect the programmed values. */
     nocsif_power_charge_config_refresh();

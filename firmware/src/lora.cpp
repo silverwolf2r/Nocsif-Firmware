@@ -44,6 +44,7 @@
 #include "esp_heap_caps.h"            /* MALLOC_CAP_SPIRAM — external-memory task stack */
 #include "esp_mac.h"
 #include "esp_log.h"
+#include "esp_random.h"               /* esp_random — survey inter-sweep jitter */
 
 #include "lora.h"             /* extern "C" API we implement */
 #include "power.h"            /* nocsif_power_lora_rail (ALDO3) */
@@ -96,12 +97,16 @@ static const char *TAG = "lora";
 #define LORA_SURVEY_BW_KHZ    500.0f
 #define LORA_SURVEY_DETECT_DB  10
 
-/* Signal hunt: park on one frequency at a sensitive narrow BW and read the
- * RSSI fast for a live "getting warmer" envelope (fast attack, slow decay so
- * a bursty signal doesn't collapse instantly). */
-#define LORA_HUNT_BW_KHZ      125.0f
-#define LORA_HUNT_POLL_MS     60
-#define LORA_HUNT_DECAY       0.25f    /* envelope EMA toward a lower reading (per poll) */
+/* Signal hunt: park on one frequency and read the RSSI fast for a live "getting warmer" envelope (fast
+ * attack, slow decay so a bursty signal doesn't collapse instantly). The UI parks at the SAME RX bandwidth
+ * the band survey detected the signal with (nocsif_lora_set_hunt_ex): a 125 kHz park at the centre of a
+ * 500 kHz survey bin saw a narrowband emitter only ~1/4 of the time (it sits anywhere in the bin).
+ * Every read also goes into a small PSRAM ring the dial drains (nocsif_lora_hunt_drain), so a 15-50 ms burst
+ * or a TDMA slot is not lost between the UI's 90 ms looks (it used to see only the latest of ~63 ms reads). */
+#define LORA_HUNT_BW_KHZ      125.0f   /* default park BW (nocsif_lora_set_hunt) */
+#define LORA_HUNT_POLL_MS     10       /* one GetRssiInst per 10 ms (cheap: no retune) */
+#define LORA_HUNT_DECAY       0.047f   /* envelope EMA toward a lower reading, per 10 ms poll (= the old 0.25 per 60 ms) */
+#define LORA_HUNT_RING        64       /* reads kept for the UI drain (640 ms: covers a stalled tick) */
 
 /* Cell-Band Monitor Tier 2 (carrier-steadiness probe): park and sample the RSSI fast for a short dwell, then
  * classify. The probe keeps the cell-monitor survey's RX bandwidth (so the absolute QUIET/duty thresholds stay
@@ -198,9 +203,11 @@ static float                s_survey_bw_khz = LORA_SURVEY_BW_KHZ; /* RX BW auto-
 
 /* ---- survey omit list (frequency ± tolerance dropped from the detected-signal list) -------------- *
  * MAC-less analogue of the BLE/WiFi omit lists. Written from the LVGL task (add/remove/clear), read on
- * the worker (survey_sweep) under the spinlock. Tiny (16 entries) so it stays in internal RAM like the
- * BLE list; only the persistence scratch goes to PSRAM. */
-static nocsif_lora_omit_t   s_lora_omit[NOCSIF_LORA_OMIT_MAX];
+ * the worker (survey_sweep) under the spinlock. The table itself is PSRAM, not internal .bss (docs/
+ * RAM-BUDGET.md "Static DRAM is the contiguous pool": every static byte shrinks the int-DMA run): CPU-only,
+ * task-context, allocated by lora_omit_load at nocsif_lora_init. s_lora_omit_n only grows in load / add,
+ * both of which check the table, so a NULL table keeps the count 0 and no other reader indexes it. */
+static nocsif_lora_omit_t  *s_lora_omit;           /* PSRAM [NOCSIF_LORA_OMIT_MAX] */
 static volatile int         s_lora_omit_n;
 static bool                 s_lora_omit_loaded;
 static portMUX_TYPE         s_lora_omit_mux = portMUX_INITIALIZER_UNLOCKED;
@@ -230,6 +237,11 @@ static uint32_t           s_hunt_frames;
 static int64_t            s_hunt_last_us;    /* time of the last RSSI read */
 static nocsif_lora_hunt_t s_hunt;
 static portMUX_TYPE       s_hunt_mux = portMUX_INITIALIZER_UNLOCKED;
+static float              s_hunt_bw_khz = LORA_HUNT_BW_KHZ;   /* parked RX bandwidth */
+/* Every hunt read (dBm x2, 0.5 dB steps) for the UI drain. PSRAM (allocated with the inbox in nocsif_lora_init):
+ * written by the worker, read by the LVGL task, both under s_hunt_mux, never from an ISR / with the cache off. */
+static int16_t           *s_hunt_ring;
+static uint32_t           s_hunt_wr;         /* reads written since boot (wraps; the drain cursor follows it) */
 
 /* ---- cell-band steadiness probe (Tier 2): worker parks + accumulates RSSI stats, snapshot copied out --- */
 static volatile bool      s_cellprobe;       /* a steadiness dwell is in progress */
@@ -370,6 +382,7 @@ extern "C" float nocsif_lora_survey_bin_khz(void)
 {
     return (s_range_hi - s_range_lo) / (float)(NOCSIF_LORA_SURVEY_BINS - 1) * 1000.0f;
 }
+extern "C" float nocsif_lora_survey_rx_bw_khz(void) { return s_survey_bw_khz; }   /* read-only (Signal Hunt park BW) */
 
 /* Widest SX126x-supported LoRa bandwidth <= the bin spacing (so bins stay gap-free; capped at 500 kHz).
  * A narrow window therefore gets a narrow, MORE sensitive BW automatically; a >26 MHz window saturates at
@@ -416,6 +429,9 @@ static void lora_omit_load(void)
 {
     if (s_lora_omit_loaded) return;
     s_lora_omit_loaded = true;                       /* set first: a missing key just leaves it empty */
+    if (s_lora_omit == nullptr)
+        s_lora_omit = (nocsif_lora_omit_t *)heap_caps_calloc(NOCSIF_LORA_OMIT_MAX, sizeof *s_lora_omit, MALLOC_CAP_SPIRAM);
+    if (s_lora_omit == nullptr) { ESP_LOGE(TAG, "lora omit table alloc failed - omit list stays empty"); return; }
     char *buf = (char *)heap_caps_malloc(LORA_OMIT_BUF_SZ, MALLOC_CAP_SPIRAM);
     if (buf == nullptr) return;
     if (nocsif_settings_get_str("lora_omit", buf, LORA_OMIT_BUF_SZ, "") != ESP_OK || !buf[0]) {
@@ -461,7 +477,7 @@ extern "C" bool nocsif_lora_omit_add(float mhz, float tol, const char *note)
     snprintf(e.note, sizeof e.note, "%s", note ? note : "");
     bool ok = false;
     portENTER_CRITICAL(&s_lora_omit_mux);
-    if (s_lora_omit_n < NOCSIF_LORA_OMIT_MAX) { s_lora_omit[s_lora_omit_n] = e; s_lora_omit_n = s_lora_omit_n + 1; ok = true; }
+    if (s_lora_omit && s_lora_omit_n < NOCSIF_LORA_OMIT_MAX) { s_lora_omit[s_lora_omit_n] = e; s_lora_omit_n = s_lora_omit_n + 1; ok = true; }
     portEXIT_CRITICAL(&s_lora_omit_mux);
     if (ok) lora_omit_save();
     return ok;
@@ -1183,11 +1199,11 @@ static void do_survey_selftest(void)
     ESP_LOGW(TAG, "======================================================================");
 }
 
-/* Starts an energy hunt: parks on one frequency at the hunt BW in
- * continuous RX. The worker loop then polls the RSSI fast (hunt_poll).
- * Mutually exclusive with listen / scan / survey. */
-static void do_hunt(float mhz)
+/* Start an energy hunt: park on one frequency at the hunt BW in continuous RX. The worker loop then
+ * polls the RSSI fast (hunt_poll). Mutually exclusive with listen / scan / survey. */
+static void do_hunt(float mhz, float bw_khz)
 {
+    if (!(bw_khz >= 7.8f && bw_khz <= 500.0f)) bw_khz = LORA_HUNT_BW_KHZ;
     s_listening = false;
     s_scanning  = false;
     s_surveying = false;
@@ -1202,11 +1218,12 @@ static void do_hunt(float mhz)
     if (s_brought_up) {
         s_radio->standby();
         s_radio->setFrequency(mhz);
-        s_radio->setBandwidth(LORA_HUNT_BW_KHZ);
+        s_radio->setBandwidth(bw_khz);
         s_radio->startReceive();
     }
     nocsif_sdcard_unlock();
     if (s_brought_up) {
+        s_hunt_bw_khz = bw_khz;
         s_hunt_mhz    = mhz;
         s_hunt_have   = false;
         s_hunt_frames = 0;
@@ -1216,7 +1233,7 @@ static void do_hunt(float mhz)
         char line[96];
         snprintf(line, sizeof line, "Hunting %.2f MHz\xE2\x80\xA6", (double)mhz);
         publish_readout(line);
-        ESP_LOGI(TAG, "signal hunt ON @ %.2f MHz (BW %.0f kHz)", (double)mhz, (double)LORA_HUNT_BW_KHZ);
+        ESP_LOGI(TAG, "signal hunt ON @ %.3f MHz (BW %.1f kHz)", (double)mhz, (double)bw_khz);
     }
 }
 
@@ -1226,10 +1243,12 @@ static void do_hunt(float mhz)
 static void hunt_poll(void)
 {
     if (!s_brought_up || !s_hunting) return;
-    int rssi;
+    int rssi, rssi_x2;
     if (!nocsif_sdcard_lock(500)) return;   /* SD busy this tick — skip, try next */
-    rssi = (int)s_radio->getRSSI(false);
+    float rf = s_radio->getRSSI(false);     /* GetRssiInst: 0.5 dB steps */
     nocsif_sdcard_unlock();
+    rssi_x2 = (int)lroundf(rf * 2.0f);
+    rssi    = (int)lroundf(rf);
 
     if (!s_hunt_have) {
         s_hunt_env  = (float)rssi;
@@ -1245,6 +1264,7 @@ static void hunt_poll(void)
     s_hunt_last_us = esp_timer_get_time();
 
     portENTER_CRITICAL(&s_hunt_mux);
+    if (s_hunt_ring) { s_hunt_ring[s_hunt_wr % LORA_HUNT_RING] = (int16_t)(rssi_x2); s_hunt_wr++; }
     s_hunt.smoothed = (int)lroundf(s_hunt_env);
     s_hunt.raw      = rssi;
     s_hunt.peak     = s_hunt_peak;
@@ -2320,8 +2340,8 @@ static void do_tx_file(const char *path, uint32_t max_ms)
 static void do_hunt_selftest(void)
 {
     ESP_LOGW(TAG, "==== LoRa SIGNAL-HUNT SELF-TEST (node %08lX) ====", (unsigned long)s_node_id);
-    do_hunt(LORA_FREQ_MHZ);
-    for (int k = 0; k < 20 && s_hunting; k++) {
+    do_hunt(LORA_FREQ_MHZ, LORA_HUNT_BW_KHZ);
+    for (int k = 0; k < 120 && s_hunting; k++) {
         hunt_poll();
         vTaskDelay(pdMS_TO_TICKS(LORA_HUNT_POLL_MS));
     }
@@ -2329,7 +2349,7 @@ static void do_hunt_selftest(void)
     bool have = nocsif_lora_hunt_snapshot(&h);
     if (have) {
         ESP_LOGW(TAG, "  hunting %.2f MHz (BW %.0f kHz): envelope %d dBm, peak %d dBm, %lu frames",
-                 (double)h.freq_mhz, (double)LORA_HUNT_BW_KHZ, h.smoothed, h.peak,
+                 (double)h.freq_mhz, (double)s_hunt_bw_khz, h.smoothed, h.peak,
                  (unsigned long)h.frames);
         bool sane = (h.smoothed < 0 && h.smoothed > -140 && h.frames > 0);
         ESP_LOGW(TAG, "---- VERDICT: hunt %s (RSSI envelope %s) ----",
@@ -2452,7 +2472,7 @@ static void radio_recover(const char *why)
         } else if (s_hunting) {
             s_radio->standby();
             s_radio->setFrequency(s_hunt_mhz);
-            s_radio->setBandwidth(LORA_HUNT_BW_KHZ);
+            s_radio->setBandwidth(s_hunt_bw_khz);
             s_radio->startReceive();
         } else if (s_capturing) {
             subghz_apply_preset_locked(&s_cap_preset);
@@ -2510,6 +2530,29 @@ static void do_recover_selftest(void)
              (stuck && st == RADIOLIB_ERR_NONE && busy_low) ? "PASS (stuck radio detected and recovered)" : "FAIL");
 }
 
+/* Idle pause between survey sweeps. 200 ms by default (the foreground Band Survey's pace). The background
+ * Signal-Alerts watch shortens it and adds a random jitter while it owns the survey: a sweeping receiver reads
+ * each bin once per sweep, so a shorter sweep catches more short bursts, and the jitter stops a fixed sweep
+ * period from phase-locking with a periodic emitter (which then always lands between its bursts). Plain
+ * scalars written from the LVGL task, read here; a torn read only changes one pause. */
+static volatile uint16_t s_survey_pause_ms  = 200;
+static volatile uint16_t s_survey_jitter_ms = 0;
+static uint32_t survey_pause_ms(void)
+{
+    uint32_t ms = s_survey_pause_ms, j = s_survey_jitter_ms;
+    if (j) ms += esp_random() % (j + 1);
+    return ms;
+}
+extern "C" void nocsif_lora_survey_set_pause_ms(int base_ms, int jitter_ms)
+{
+    if (base_ms < 0) base_ms = 0;
+    if (base_ms > 1000) base_ms = 1000;
+    if (jitter_ms < 0) jitter_ms = 0;
+    if (jitter_ms > 500) jitter_ms = 500;
+    s_survey_pause_ms  = (uint16_t)base_ms;
+    s_survey_jitter_ms = (uint16_t)jitter_ms;
+}
+
 static void lora_task(void *arg)
 {
     (void)arg;
@@ -2526,7 +2569,7 @@ static void lora_task(void *arg)
         if (s_hunting)        { hunt_poll();      wait = pdMS_TO_TICKS(LORA_HUNT_POLL_MS); }
         else if (s_cellprobe) { cellprobe_poll(); wait = pdMS_TO_TICKS(LORA_CP_POLL_MS); }
         else if (s_carrier)   { carrier_tick();   wait = pdMS_TO_TICKS(s_cw_sweep ? 20 : 100); }
-        else if (s_surveying) { survey_sweep();   wait = pdMS_TO_TICKS(200); }
+        else if (s_surveying) { survey_sweep();   wait = pdMS_TO_TICKS(survey_pause_ms()); }
         else if (s_scanning)  { activity_sweep(); wait = pdMS_TO_TICKS(250); }
         else if (s_capturing) { cap_poll();       wait = pdMS_TO_TICKS(60);  }
         else if (s_listening) { rx_poll();        wait = pdMS_TO_TICKS(25);  }
@@ -2545,7 +2588,7 @@ static void lora_task(void *arg)
                 case CMD_SURVEY_RESET: do_survey_reset();  break;
                 case CMD_SURVEY_RANGE: do_survey_range(c.fval, c.fval2); break;
                 case CMD_SURVEY_SELFTEST: do_survey_selftest(); break;
-                case CMD_HUNT_ON:      do_hunt(c.fval);    break;
+                case CMD_HUNT_ON:      do_hunt(c.fval, c.fval2); break;
                 case CMD_HUNT_OFF:     do_hunt_stop();     break;
                 case CMD_HUNT_SELFTEST: do_hunt_selftest(); break;
                 case CMD_RECOVER_SELFTEST: do_recover_selftest(); break;
@@ -2597,13 +2640,32 @@ extern "C" void nocsif_lora_set_activity(bool on)            { post_cmd(on ? CMD
 extern "C" void nocsif_lora_set_survey(bool on)              { post_cmd(on ? CMD_SURVEY_ON : CMD_SURVEY_OFF, nullptr); }
 extern "C" void nocsif_lora_survey_reset(void)               { post_cmd(CMD_SURVEY_RESET, nullptr); }
 extern "C" void nocsif_lora_hunt_stop(void)                  { post_cmd(CMD_HUNT_OFF, nullptr); }
-extern "C" void nocsif_lora_set_hunt(float mhz)
+extern "C" void nocsif_lora_set_hunt_ex(float mhz, float bw_khz)
 {
     if (s_cmd_q == nullptr) return;
     lora_cmd_t c = {};
-    c.type = CMD_HUNT_ON;
-    c.fval = mhz;
+    c.type  = CMD_HUNT_ON;
+    c.fval  = mhz;
+    c.fval2 = bw_khz;
     xQueueSend(s_cmd_q, &c, 0);
+}
+extern "C" void nocsif_lora_set_hunt(float mhz) { nocsif_lora_set_hunt_ex(mhz, LORA_HUNT_BW_KHZ); }
+extern "C" float nocsif_lora_hunt_bw_khz(void) { return s_hunt_bw_khz; }
+
+/* Copy out every hunt read since *cursor (dBm x2), oldest first, at most max. A cursor that fell more than the
+ * ring behind (screen covered, a stalled tick) skips to the oldest read still held. Spinlock-guarded copy. */
+extern "C" int nocsif_lora_hunt_drain(uint32_t *cursor, int16_t *out_x2, int max)
+{
+    if (!cursor || !out_x2 || max <= 0) return 0;
+    int n = 0;
+    portENTER_CRITICAL(&s_hunt_mux);
+    if (s_hunt_ring) {
+        uint32_t wr = s_hunt_wr;
+        if (wr - *cursor > (uint32_t)LORA_HUNT_RING) *cursor = wr - LORA_HUNT_RING;
+        while (*cursor != wr && n < max) { out_x2[n++] = s_hunt_ring[*cursor % LORA_HUNT_RING]; (*cursor)++; }
+    }
+    portEXIT_CRITICAL(&s_hunt_mux);
+    return n;
 }
 extern "C" void nocsif_lora_cellprobe_stop(void)            { post_cmd(CMD_CELLPROBE_OFF, nullptr); }
 extern "C" void nocsif_lora_cellprobe_start(float mhz, int floor_hint_dbm, uint32_t dwell_ms)
@@ -2776,6 +2838,8 @@ extern "C" esp_err_t nocsif_lora_init(void)
             return ESP_ERR_NO_MEM;
         }
     }
+    if (s_hunt_ring == nullptr)   /* hunt read ring (PSRAM, 128 B); without it the hunt still runs, the drain is empty */
+        s_hunt_ring = (int16_t *)heap_caps_calloc(LORA_HUNT_RING, sizeof *s_hunt_ring, MALLOC_CAP_SPIRAM);
 
     publish_status("idle");
     publish_readout("LoRa idle. Send a message or listen.");

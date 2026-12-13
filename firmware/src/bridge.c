@@ -21,7 +21,9 @@
 #include "driver/usb_serial_jtag_vfs.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
-#include "driver/i2c_master.h"          /* i2c_master_probe — used by the health check's device census */
+#include "esp_memory_utils.h"           /* esp_ptr_external_ram — `mem a=stacks` internal vs PSRAM */
+#include "flash_safe.h"                 /* `mem a=stacks` — the shared flash-op stack's placement + depth */
+#include "driver/i2c_master.h"          /* i2c_master_probe — the health check's targeted census */
 #include "esp_log.h"
 #include "esp_mac.h"
 #include "esp_system.h"
@@ -41,6 +43,7 @@
 #include "imu.h"
 #include "rtc.h"
 #include "audio.h"
+#include "haptic.h"                    /* test t=haptic: fire a DRV2605 effect through the driver */
 #include "mic.h"
 #include "gnss.h"
 #include "lora.h"
@@ -57,6 +60,7 @@
 #include "host/ble_hs.h"                  /* ble_hs_sched_reset after a controller restart */
 #include "governor.h"                  /* wifi park= — phone-over-hotspot router-link park */
 #include "gateway.h"        /* network-gateway test/status over the bridge (gw command) */
+#include "signin.h"         /* wifi a=signin* — Wi-Fi sign-in pages (captive portals)    */
 #include "ble.h"
 #include "radio_state.h"
 #include "coex.h"
@@ -515,14 +519,15 @@ static void cmd_health(int id)
     chk(id, "reliability", ok, d); TALLY(ok);
 
     /* Haptic: VERIFY the DRV2605 rather than skip it. Assert its enable line (XL9555 IO6) and probe I2C
-     * 0x5A — a live driver ACKs; on this reference unit it never does, which confirms the fault. */
+     * 0x5A. A silent chip is not necessarily a dead one: a DRV2605 that has stopped acknowledging only
+     * comes back after a real power cycle of the 3.3 V rail (see haptic.c). */
     {
         nocsif_xl9555_haptic_enable(true);
         vTaskDelay(pdMS_TO_TICKS(20));
         i2c_master_bus_handle_t hbus = nocsif_i2c_bus();
         int hok = (hbus && i2c_master_probe(hbus, 0x5A, 50) == ESP_OK) ? 1 : 0;
-        snprintf(d, sizeof d, hok ? "DRV2605 responds at 0x5A (present; no motor driver yet)"
-                                  : "DRV2605 does not respond at 0x5A with enable asserted — driver dead / absent");
+        snprintf(d, sizeof d, hok ? "DRV2605 responds at 0x5A"
+                                  : "DRV2605 silent at 0x5A — needs a full power-off/on (see haptic.c)");
         chk(id, "haptic", hok, d); TALLY(hok);
     }
 #undef TALLY
@@ -542,16 +547,50 @@ static void cmd_test(int id, cJSON *root)
             reply_err(id, "tone: hz 20-20000, ms 10-2000, vol 1-100");
             return;
         }
-        nocsif_audio_tone((uint32_t)hz, (uint32_t)ms, (uint8_t)vol);
+        nocsif_audio_test_tone((uint32_t)hz, (uint32_t)ms, (uint8_t)vol);
         char m[96];
         snprintf(m, sizeof m, "\"msg\":\"%d Hz tone, %d ms, vol %d%%\"", hz, ms, vol);
         reply_end(id, m);
     }
-    else if (!strcmp(t, "nfc"))  { nocsif_nfc_request_selftest();             reply_end(id, "\"msg\":\"NFC RF front-end self-test started — verdict in the log\""); }
+    else if (!strcmp(t, "alert") || !strcmp(t, "ring")) {
+        /* Fire a sample alert through the real notify path (DND, per-type + master switches all apply), or
+         * the alarm / timer ring ({"t":"ring","k":3} = timer). The verdict is the "alert ..."/"ring ..." log. */
+        const bool ring = !strcmp(t, "ring");
+        const int k = jint(root, "k", ring ? 2 : 1);
+        if (!nocsif_ui_test_alert(k, ring)) { reply_err(id, "UI not ready or bad kind"); return; }
+        char m[64];
+        snprintf(m, sizeof m, "\"msg\":\"%s posted (kind %d)\"", ring ? "ring" : "alert", k);
+        reply_end(id, m);
+    }
+    else if (!strcmp(t, "haptic")) {
+        /* The haptic sibling of the tone test: fire one DRV2605 ROM effect through the driver's ungated
+         * test path (I2C only — safe on this task) and say whether the chip took it. "ready":false means
+         * the chip is not answering — see haptic.c for why that is not the same as dead. */
+        int fx = jint(root, "fx", NOCSIF_HAPTIC_ALERT);
+        if (fx < 1 || fx > 123) {
+            reply_err(id, "haptic: fx 1-123");
+            return;
+        }
+        nocsif_haptic_test((uint8_t)fx);
+        bool ready = nocsif_haptic_ready();
+        char m[96];
+        snprintf(m, sizeof m, "\"msg\":\"haptic effect %d %s\",\"ready\":%s", fx,
+                 ready ? "fired" : "NOT played (chip silent)", ready ? "true" : "false");
+        reply_end(id, m);
+    }
+    else if (!strcmp(t, "nfc"))  { nocsif_nfc_request_selftest();            reply_end(id, "\"msg\":\"NFC RF front-end self-test started — verdict in the log\""); }
+    else if (!strcmp(t, "aat"))  { nocsif_nfc_request_aat_sweep();            reply_end(id, "\"msg\":\"NFC AAT antenna sweep started — table in the log\""); }
+    else if (!strcmp(t, "nested")) { nocsif_nfc_request_nested_probe();       reply_end(id, "\"msg\":\"NFC nested feasibility probe started — verdict in the log\""); }
+    else if (!strcmp(t, "capture")) { nocsif_nfc_request_reader_capture();    reply_end(id, "\"msg\":\"NFC reader-auth capture started (emulating Classic ~12 s) — present to a reader; frames in the log\""); }
+    else if (!strcmp(t, "magic")) { nocsif_nfc_request_magic_probe();         reply_end(id, "\"msg\":\"NFC magic-tag probe started — hold a tag; class verdict in the log\""); }
+    else if (!strcmp(t, "solve")) { nocsif_nfc_request_solve_selftest();      reply_end(id, "\"msg\":\"mfkey32 solver known-answer self-test started — PASS/FAIL in the log\""); }
+    else if (!strcmp(t, "nested-solve")) { nocsif_nfc_request_nested_selftest(); reply_end(id, "\"msg\":\"nested solver known-answer self-test started — PASS/FAIL in the log\""); }
+    else if (!strcmp(t, "emu"))  { nocsif_nfc_request_emulate_selftest();      reply_end(id, "\"msg\":\"W5-E2 CRYPTO1 responder cipher self-test started — PASS/FAIL in the log/readout\""); }
+    else if (!strcmp(t, "autopwn")) { nocsif_nfc_request_autopwn();           reply_end(id, "\"msg\":\"NFC autopwn started (dictionary -> nested) — hold a MIFARE Classic; verdict in the log\""); }
     else if (!strcmp(t, "lora")) { nocsif_lora_request_hunt_selftest();       reply_end(id, "\"msg\":\"LoRa passive RSSI probe started — verdict in the log\""); }
     else if (!strcmp(t, "lora-reset")) { nocsif_lora_request_recover_selftest(); reply_end(id, "\"msg\":\"LoRa stuck-radio recovery self-test started — verdict in the log\""); }
     else if (!strcmp(t, "gnss")) { nocsif_gnss_request_selftest();            reply_end(id, "\"msg\":\"GNSS self-test started — verdict in the log\""); }
-    else reply_err(id, "unknown test (tone | nfc | lora | lora-reset | gnss)");
+    else reply_err(id, "unknown test (tone | haptic | nfc | aat | nested | nested-solve | emu | autopwn | capture | solve | lora | lora-reset | gnss)");
 }
 
 /* ---- microSD --------------------------------------------------------------------------------- */
@@ -957,12 +996,13 @@ static void cmd_screenshot(int id)
     reply_end(id, extra);
 }
 
-/* Flash may not be touched from this PSRAM-stacked task, even for reads: every SPI-flash API call
- * disables the cache and then asserts that the calling task's stack is internal
- * (esp_task_stack_is_sane_cache_disabled). The logbook lives in a flash partition, so its read is
- * dispatched onto the LVGL task (internal stack — the Diagnostics screen does the same) via
- * lv_async_call, and this task simply waits on a semaphore for it. Reboot takes the same route,
- * since shutdown handlers may flush data to flash. */
+/* ⚠ Flash may not be touched DIRECTLY from this PSRAM-stacked task (reads included: every SPI-flash API
+ * call disables the cache and asserts esp_task_stack_is_sane_cache_disabled). The logbook lives in a flash
+ * partition; nocsif_logbook_read_tail now routes its reads through the flash-safe shim (flash_safe.h), and
+ * the read still hops to the LVGL task via lv_async_call (taskLVGL may itself be PSRAM-stacked now —
+ * NOCSIF_LVGL_STACK_PSRAM — which is fine for the same reason). Same route for reboot: esp_restart from a
+ * PSRAM stack is IDF-supported (esp_restart_noos moves SP to internal RAM under
+ * CONFIG_FREERTOS_TASK_CREATE_ALLOW_EXT_MEM), and the registered shutdown handlers do no flash I/O. */
 typedef struct { char *buf; size_t n; SemaphoreHandle_t done; } logtail_req_t;
 static void logtail_async(void *p)
 {
@@ -1171,6 +1211,8 @@ static void cmd_gw(int id, cJSON *root)
  *   mem            pools now + lowest ever, failed-allocation counts, the internal heap's used/free
  *                  block histogram (<=64 / <=256 / <=1K / <=2K / <=4K / >4K) and its four largest used blocks
  *   mem a=fails    the newest recorded failures, one "e" line each (pc = caller chain for addr2line)
+ *   mem a=blocks   the int-DMA map: the 32 largest used blocks + 16 largest free holes, with addresses
+ *   mem a=stacks   each known task's stack start (internal / PSRAM) + high-water mark — match to a=blocks
  *   mem ext=N      live: malloc() prefers internal RAM below N bytes (boot: CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) */
 static void cmd_mem(int id, cJSON *root)
 {
@@ -1194,6 +1236,63 @@ static void cmd_mem(int id, cJSON *root)
         char extra[96];
         snprintf(extra, sizeof extra, "\"n\":%d,\"fails\":%u,\"skipped\":%u", n, (unsigned)nocsif_memdiag_fail_count(),
                  (unsigned)nocsif_memdiag_fail_skipped());
+        reply_end(id, extra);
+        return;
+    }
+    if (!strcmp(a, "blocks")) {
+        /* The int-DMA MAP: the largest used blocks (who holds the pool) and the free holes, each with its
+         * address — `big[4]` with names attached once matched against `mem a=stacks` / the boot log. */
+        enum { MB_USED = 32, MB_FREE = 16 };
+        nocsif_memdiag_blk_t *b = heap_caps_calloc(MB_USED + MB_FREE, sizeof *b, MALLOC_CAP_SPIRAM);
+        if (!b) { reply_err(id, "no memory"); return; }
+        const int nu = nocsif_memdiag_blocks(NOCSIF_DMA_CAPS, true, 256, b, MB_USED);
+        const int nf = nocsif_memdiag_blocks(NOCSIF_DMA_CAPS, false, 32, b + MB_USED, MB_FREE);
+        char js[128];
+        for (int i = 0; i < nu + nf; i++) {
+            const nocsif_memdiag_blk_t *e = (i < nu) ? &b[i] : &b[MB_USED + (i - nu)];
+            snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"used\":%d,\"at\":\"0x%08x\",\"size\":%u}}",
+                     id, i < nu, (unsigned)e->addr, (unsigned)e->size);
+            out_line(js);
+        }
+        heap_caps_free(b);
+        char extra[64];
+        snprintf(extra, sizeof extra, "\"used_n\":%d,\"free_n\":%d", nu, nf);
+        reply_end(id, extra);
+        return;
+    }
+    if (!strcmp(a, "stacks")) {
+        /* Where each known task's stack lives (start address; internal vs PSRAM) + its high-water mark. An
+         * internal stack is one of the used blocks in `mem a=blocks` (same start address); a PSRAM stack
+         * costs the int-DMA pool nothing. xTaskGetHandle is the task-safe lookup (no trace facility needed). */
+        static const char *const names[] = {
+            "main", "taskLVGL", "ble", "nimble_host", "btController", "wifi", "gateway", "logflush",
+            "nocsif_wx", "sys_evt", "tiT", "esp_timer", "ipc0", "ipc1", "IDLE0", "IDLE1", "ota", "nfc",
+            "lora", "mic", "audio", "imu", "gnss", "buttons", "usb_gadget", "TinyUSB", "bridge", "httpd",
+            "mdns", "dnsrelay", "wifiparse", "ducky", "signin",
+        };
+        char js[160];
+        int n = 0;
+        for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) {
+            TaskHandle_t h = xTaskGetHandle(names[i]);
+            if (h == NULL) continue;
+            const uint8_t *lo = pxTaskGetStackStart(h);
+            snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"task\":\"%s\",\"at\":\"0x%08x\",\"mem\":\"%s\",\"hwm\":%u}}",
+                     id, names[i], (unsigned)(uintptr_t)lo, esp_ptr_external_ram(lo) ? "psram" : "internal",
+                     (unsigned)uxTaskGetStackHighWaterMark(h));
+            out_line(js);
+            n++;
+        }
+        /* The flash-safe shim's shared stack (not a task): where it lives, its deepest use, routed calls. */
+        nocsif_flash_safe_stats_t fs;
+        nocsif_flash_safe_stats(&fs);
+        snprintf(js, sizeof js,
+                 "{\"id\":%d,\"e\":{\"task\":\"(flash_safe)\",\"at\":\"0x%08x\",\"mem\":\"%s\",\"hwm\":%u,"
+                 "\"calls\":%u,\"refused\":%u}}",
+                 id, (unsigned)(uintptr_t)fs.stack, fs.stack == NULL ? "none" : (fs.rtc ? "rtc" : "internal"),
+                 (unsigned)(fs.size - fs.max_used), (unsigned)fs.calls, (unsigned)fs.refused);
+        out_line(js);
+        char extra[48];
+        snprintf(extra, sizeof extra, "\"n\":%d,\"tasks\":%u", n, (unsigned)uxTaskGetNumberOfTasks());
         reply_end(id, extra);
         return;
     }
@@ -1223,15 +1322,58 @@ static void cmd_mem(int id, cJSON *root)
 /* ---- station link (wifi.h link check) -------------------------------------------------------------
  *   wifi           RSSI / channel + the router link check (watching / misses / last RTT / probes / re-joins)
  *   wifi a=dump    also print the driver's internal statistics to the log
- *   wifi a=rejoin  drop and re-join the current network now (the link check's own remedy, by hand) */
+ *   wifi a=rejoin  drop and re-join the current network now (the link check's own remedy, by hand)
+ *   wifi a=signin [accept=0|1]       check for a sign-in page now; accept=1 (default) accepts a terms page even
+ *                                    with auto-accept off; accept=0 follows the auto-accept settings
+ *   wifi a=signin_status             state / detail / page URL / what it asks for / policy
+ *   wifi a=signin_auto on=0|1        "Auto-accept terms" (global)
+ *   wifi a=signin_check on=0|1       "Check for sign-in pages" on every join
+ *   wifi a=signin_net on=0|1 [ssid=] per network: 0 = never auto-accept there (default: this network)
+ *   wifi a=signin_probe url=… [recheck=s]  bench: probe this URL instead of the public check, re-check every s
+ *                                    seconds (RAM only; url="" / recheck=0 restore the defaults) */
 /* `wifi a=tune` persists through the LVGL task: NVS writes must not run on this PSRAM-stacked task. */
 static int s_tune_req[4];
 static void tune_save_async(void *arg) { (void)arg; nocsif_wifi_lean_tune_save(s_tune_req[0], s_tune_req[1], s_tune_req[2], s_tune_req[3]); }
+
+/* Every signin action answers with the current sign-in state (the bench reads it after each step). */
+static void cmd_wifi_signin(int id, cJSON *root, const char *a)
+{
+    const int on = jint(root, "on", -1);
+    if (!strcmp(a, "signin"))                       nocsif_signin_check(jint(root, "accept", 1) != 0);
+    else if (!strcmp(a, "signin_auto")  && on >= 0) nocsif_signin_set_auto(on != 0);
+    else if (!strcmp(a, "signin_check") && on >= 0) nocsif_signin_set_check(on != 0);
+    else if (!strcmp(a, "signin_net")   && on >= 0) nocsif_signin_set_net_auto(jstr(root, "ssid", nocsif_signin_ssid_str()), on != 0);
+    else if (!strcmp(a, "signin_probe")) {          /* bench: url= probe override; recheck=<s> re-check period (0 = 15 min) */
+        cJSON *u = cJSON_GetObjectItem(root, "url");
+        if (cJSON_IsString(u)) nocsif_signin_set_probe_override(u->valuestring);
+        const int rs = jint(root, "recheck", -1);
+        if (rs >= 0) nocsif_signin_set_recheck_s((uint32_t)rs);
+    }
+    else if (strcmp(a, "signin_status"))            { reply_err(id, "signin actions: signin|signin_status|signin_auto|signin_check|signin_net|signin_probe"); return; }
+    char ssid[68], detail[100], url[200], needs[100], probe[120];
+    json_escape(nocsif_signin_ssid_str(),   ssid,   sizeof ssid);
+    json_escape(nocsif_signin_detail_str(), detail, sizeof detail);
+    json_escape(nocsif_signin_url_str(),    url,    sizeof url);
+    json_escape(nocsif_signin_needs_str(),  needs,  sizeof needs);
+    json_escape(nocsif_signin_probe_url(),  probe,  sizeof probe);
+    char extra[760];
+    snprintf(extra, sizeof extra,
+             "\"state\":%d,\"status\":\"%s\",\"detail\":\"%s\",\"ssid\":\"%s\",\"url\":\"%s\",\"needs\":\"%s\","
+             "\"blocked\":%d,\"can_accept\":%d,\"online\":%d,\"auto\":%d,\"check\":%d,\"net_auto\":%d,\"probe\":\"%s\",\"gen\":%u,"
+             "\"evt\":%d,\"evt_gen\":%u,\"recheck_s\":%u",
+             (int)nocsif_signin_state(), nocsif_signin_status_str(), detail, ssid, url, needs,
+             nocsif_signin_blocked() ? 1 : 0, nocsif_signin_can_accept() ? 1 : 0, nocsif_signin_online() ? 1 : 0, nocsif_signin_auto_on() ? 1 : 0,
+             nocsif_signin_check_on() ? 1 : 0, nocsif_signin_net_auto_here() ? 1 : 0, probe,
+             (unsigned)nocsif_signin_gen(), (int)nocsif_signin_event_kind(), (unsigned)nocsif_signin_event_gen(),
+             (unsigned)nocsif_signin_recheck_s());
+    reply_end(id, extra);
+}
 
 static void cmd_wifi(int id, cJSON *root)
 {
     const char *a = jstr(root, "a", "");
     if (!strcmp(a, "rejoin")) { nocsif_wifi_request_rejoin(); reply_end(id, "\"msg\":\"re-join requested\""); return; }
+    if (!strncmp(a, "signin", 6)) { cmd_wifi_signin(id, root, a); return; }
     if (!strcmp(a, "tune")) {   /* wifi a=tune [srx=2..6] [stx=2..6] [rxq=2..64] [agg=0|1] — saved now, applied at the next boot */
         s_tune_req[0] = jint(root, "srx", -1); s_tune_req[1] = jint(root, "stx", -1);
         s_tune_req[2] = jint(root, "rxq", -1); s_tune_req[3] = jint(root, "agg", -1);
@@ -1382,6 +1524,17 @@ static void cmd_tr(int id, cJSON *root)
     reply_end(id, extra);
 }
 
+/* ---- LoRa Signal Alerts counters (ui.c lora_alert_tick; RAM only, fixed size, never logged) ------------
+ *   lal           time per state (listening / each stand-down reason), sweeps + pace, catches vs alerts,
+ *                 strongest in-window reading, and the pre-fix rule run in shadow on the same sweeps
+ *   lal a=reset   zero the counters (applied at the watch's next 0.5 s tick) */
+static void cmd_lal(int id, cJSON *root)
+{
+    char extra[BR_OUT_MAX - 40];
+    nocsif_ui_lal_json(extra, sizeof extra, !strcmp(jstr(root, "a", ""), "reset"));
+    reply_end(id, extra);
+}
+
 /* ---- dispatch --------------------------------------------------------------------------------- */
 static void handle_line(const char *line)
 {
@@ -1416,6 +1569,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "wifi"))         cmd_wifi(id, root);
     else if (!strcmp(c, "link"))         cmd_link(id, root);
     else if (!strcmp(c, "tr"))           cmd_tr(id, root);
+    else if (!strcmp(c, "lal"))          cmd_lal(id, root);
     else if (!strcmp(c, "reboot"))       { xfer_close_all(); reply_end(id, "\"msg\":\"rebooting\""); vTaskDelay(pdMS_TO_TICKS(300));
                                            if (!on_lvgl(reboot_async, NULL)) reply_err(id, "UI busy"); }
     else reply_err(id, "unknown command");
