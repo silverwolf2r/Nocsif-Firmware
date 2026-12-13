@@ -17,13 +17,13 @@ extern "C" {
 #endif
 
 typedef struct {
-    bool ble_logical_on;          /* Bluetooth master switch is on (this drives the tile's on/off look) */
-    bool ble_controller_resident; /* the BLE controller memory was claimed and is currently held */
-    bool ble_link_live;           /* a phone is actually connected (an accent state, not "on") */
-    bool wifi_sta_on;             /* WiFi radio is powered on (drives the tile's on/off look) */
-    bool wifi_link_live;          /* associated with an AP and has an IP (an accent, not "on") */
-    bool wifi_parked;             /* WiFi is logically on but the radio is stopped to save power;
-                                   * the tile still shows on, and a tap wakes the radio back up */
+    bool ble_logical_on;          /* Bluetooth master toggled on (nocsif_ble_bt_enabled) — the tile on/off */
+    bool ble_controller_resident; /* the ~31.7 KB controller block is claimed + held (boot reserve ran)    */
+    bool ble_link_live;           /* a host is actually linked (ANCS connected/ready/linked) — an accent    */
+    bool wifi_sta_on;             /* STA radio powered on (nocsif_wifi_enabled) — the tile on/off           */
+    bool wifi_link_live;          /* associated + has IP (nocsif_wifi_connected) — an accent, not on        */
+    bool wifi_parked;             /* §4.6 Governor P1: intent ON but the STA is stopped to save power — the
+                                   * tile reads ON ("idle"); a tap wakes it (nocsif_gov_wifi_wake)          */
 } nocsif_radio_state_t;
 
 /* Fill *out with the current radio state snapshot. Safe to call from the LVGL task. */

@@ -1438,6 +1438,17 @@ static bool idle_hook_on(int c)
 static bool idle_hook0(void) { return idle_hook_on(0); }
 static bool idle_hook1(void) { return idle_hook_on(1); }
 
+/* `ble`: the phone link (host kind, ANCS/HID state, per-link HID map) + remembered handsets — read-only, for
+ * verifying pairing / the keyboard-map rule without screenshots. Scratch in PSRAM (no static DRAM). */
+static void cmd_ble(int id)
+{
+    char *b = heap_caps_malloc(640, MALLOC_CAP_SPIRAM);
+    if (!b) { reply_err(id, "no memory"); return; }
+    nocsif_ble_diag_json(b, 640);
+    reply_end(id, b);
+    free(b);
+}
+
 static void cmd_link(int id, cJSON *root)
 {
     static bool hooked;
@@ -1568,6 +1579,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "mem"))          cmd_mem(id, root);
     else if (!strcmp(c, "wifi"))         cmd_wifi(id, root);
     else if (!strcmp(c, "link"))         cmd_link(id, root);
+    else if (!strcmp(c, "ble"))          cmd_ble(id);
     else if (!strcmp(c, "tr"))           cmd_tr(id, root);
     else if (!strcmp(c, "lal"))          cmd_lal(id, root);
     else if (!strcmp(c, "reboot"))       { xfer_close_all(); reply_end(id, "\"msg\":\"rebooting\""); vTaskDelay(pdMS_TO_TICKS(300));

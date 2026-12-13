@@ -355,6 +355,9 @@ typedef enum {
     NOCSIF_ANCS_CONNECTED,      /* linked; pairing + discovering ANCS               */
     NOCSIF_ANCS_READY,          /* subscribed; mirroring notifications              */
     NOCSIF_ANCS_FAILED,         /* pairing / discovery failed                       */
+    NOCSIF_ANCS_LINKED,         /* bonded + linked, but the host has no ANCS (an Android phone, a
+                                 * computer, or an iPhone not sharing notifications): controllers and
+                                 * media keys work, nothing to mirror. Not a failure.                   */
 } nocsif_ble_ancs_state_t;
 
 typedef struct {
@@ -406,20 +409,48 @@ bool        nocsif_ble_ams_get(nocsif_ble_ams_t *out);   /* now-playing snapshot
 uint32_t    nocsif_ble_ams_gen(void);              /* change counter                                */
 const char *nocsif_ble_ams_tag_str(void);          /* BLE-menu row tag ("—" / "playing" / "paused") */
 
-/* ============================ Phone companion hub (M7, "Connect Phone" screen) ============= *
- * Lifecycle and persistence around the ONE bonded iOS link (ANCS notifications and AMS media both
- * ride it). The watch is the BLE peripheral: "connect" means advertising to solicit ANCS so a
- * bonded iPhone reconnects (an open re-arm — whichever saved phone is nearest, no directed
- * advertising). A persisted "Bluetooth" master switch governs whether the phone link auto-connects
- * at all (at boot and whenever in range); it does NOT gate the other BLE recon screens (scan /
- * GATT / advertise / HID), which stay lazy regardless. Up to NOCSIF_BLE_PHONE_MAX phones are
- * remembered (the bond store itself holds MAX_BONDS); only one live link at a time
- * (MAX_CONNECTIONS=1). All getters below are LVGL-task-safe (RAM-cached, no stack I/O); the
- * setters just post to the worker. */
-#define NOCSIF_BLE_PHONE_MAX 3      /* saved phones tracked (matches BT_NIMBLE_MAX_BONDS) */
+/* Phone media button (NOCSIF_AMS_CMD_PLAY..VOL_DN) for whatever is linked: Apple Media Service when the
+ * phone offers it (iPhone), else the standard HID Consumer media keys on the same link (Android phones and
+ * computers take those natively). Never both, so no host gets a double action. LVGL-task-safe. */
+void        nocsif_ble_media_cmd(int cmd_id);
 
-/* Bluetooth master switch (persisted, default ON). OFF releases the phone link, hands the radio
- * back to WiFi, and disarms auto-connect; ON arms it (advertise + reconnect + boot-connect). */
+/* ============================ Phone companion hub (M7, "Connect Phone" screen) ============= *
+ * Lifecycle + persistence around the ONE bonded iOS link (ANCS notifications + AMS media ride it). The
+ * watch is the BLE *peripheral*: "connect" means advertise soliciting ANCS so a bonded iPhone reconnects
+ * (open re-arm — whichever saved phone is nearest, no directed advertising). A persisted "Bluetooth"
+ * master governs whether the phone link auto-connects at all (boot + in-range); it does NOT gate the BLE
+ * recon screens (scan / GATT / advertise / HID), which stay lazy. Up to NOCSIF_BLE_PHONE_MAX phones are
+ * remembered (bond store holds MAX_BONDS); one live link at a time (MAX_CONNECTIONS=1). All getters are
+ * LVGL-task-safe (RAM-cached; no stack I/O); the setters post to the worker. */
+#define NOCSIF_BLE_PHONE_MAX 5      /* saved hosts we track metadata for (an iPhone + an Android phone +
+                                     * computers; the bond store itself holds BT_NIMBLE_MAX_BONDS = 8) */
+
+/* What the live link (or a saved host) is. Decides the per-link HID Report Map: a phone (iPhone or Android)
+ * reads a map WITHOUT the keyboard collection unless keyboard mode (Controllers) is on, so the phone keeps
+ * its own on-screen keyboard; anything else always reads the full map, exactly as before. */
+typedef enum {
+    NOCSIF_BLE_HOST_NONE = 0,   /* nothing linked                                                     */
+    NOCSIF_BLE_HOST_OTHER,      /* a computer or an unrecognised host: always gets the keyboard        */
+    NOCSIF_BLE_HOST_IPHONE,     /* an Apple handset (ANCS found on it)                                  */
+    NOCSIF_BLE_HOST_ANDROID,    /* an Android phone/tablet (name/appearance match, or set by the user)  */
+} nocsif_ble_host_kind_t;
+
+/* Kind of the live link (NONE if nothing is linked). LVGL-task-safe. */
+nocsif_ble_host_kind_t nocsif_ble_link_host_kind(void);
+/* "iPhone" / "Android phone" / "computer" / "" — a short label for a kind. */
+const char *nocsif_ble_host_kind_str(nocsif_ble_host_kind_t k);
+/* User override from Saved devices for a non-Apple host: true = treat it as a phone (Android rule: keyboard
+ * only in Controllers), false = a computer (always the keyboard). Applies live if it is the linked host.
+ * Non-blocking (the NVS write runs on the BLE worker). */
+void nocsif_ble_host_set_phone(const uint8_t addr[6], bool phone);
+/* True while the linked phone is re-reading the HID map after a keyboard-mode change (controllers wait). */
+bool nocsif_ble_hid_map_switching(void);
+/* One-line JSON fragment (no braces) describing the phone link + remembered handsets, for the USB bridge
+ * `ble` command. Returns the length written. LVGL/bridge-task-safe (RAM only). */
+int  nocsif_ble_diag_json(char *buf, size_t n);
+
+/* Bluetooth master (persisted, default ON). OFF releases the phone link + hands the radio back to WiFi
+ * and disarms auto-connect; ON arms it (advertise + reconnect + boot-connect). */
 bool nocsif_ble_bt_enabled(void);
 void nocsif_ble_bt_set_enabled(bool on);
 
@@ -469,6 +500,7 @@ typedef struct {
     char     name[32];     /* friendly label (phone GAP name, best-effort) or "Phone …" */
     uint32_t seq;          /* recency rank (higher = more recently connected)           */
     bool     connected;    /* this peer is the live link right now                      */
+    uint8_t  kind;         /* nocsif_ble_host_kind_t (OTHER unless known as a phone)      */
 } nocsif_ble_phone_t;
 
 /* Count of remembered phones (0..NOCSIF_BLE_PHONE_MAX). Doesn't need the radio stack up (reads
@@ -689,6 +721,8 @@ void nocsif_ble_hid_consumer(uint16_t usage);
  * HID and ANCS are up on an Apple host), so this is the FALLBACK re-trigger for the rare drift — there is
  * no persisted on/off state. Sent whenever a HID link is up (the control lives on the phone-companion
  * screen); it also cancels a pending auto-nudge for this link. Returns true if the toggle was sent.
+ * An Android phone has no such toggle: there the same "Show phone keyboard" action re-sends the HID-map
+ * switch (and re-tries it on a phone that earlier kept its pairing-time map). A computer: no-op, false.
  * UI-task safe (NimBLE's API is internally locked). */
 bool nocsif_ble_ios_kbd_toggle(void);
 

@@ -22,7 +22,8 @@ void nocsif_radio_state(nocsif_radio_state_t *out)
      * rather than needing to re-claim controller memory. */
     out->ble_controller_resident = nocsif_ble_boot_reserve_ran() && !nocsif_reliability_safe_mode();
     nocsif_ble_ancs_state_t as   = nocsif_ble_ancs_state();
-    out->ble_link_live           = (as == NOCSIF_ANCS_CONNECTED || as == NOCSIF_ANCS_READY);
+    out->ble_link_live           = (as == NOCSIF_ANCS_CONNECTED || as == NOCSIF_ANCS_READY ||
+                                    as == NOCSIF_ANCS_LINKED);   /* LINKED: an Android phone / computer */
     out->wifi_sta_on             = nocsif_wifi_enabled();
     out->wifi_link_live          = nocsif_wifi_connected();
     out->wifi_parked             = nocsif_gov_wifi_parked();
