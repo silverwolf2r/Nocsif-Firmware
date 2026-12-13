@@ -18,6 +18,8 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "freertos/idf_additions.h"   /* xTaskCreateWithCaps — the worker's PSRAM stack */
+#include "esp_heap_caps.h"
 
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -27,6 +29,7 @@
 #include "wifi.h"
 #include "settings.h"
 #include "reliability.h"
+#include "flash_safe.h"               /* NOCSIF_WX_STACK_PSRAM (RAM-BUDGET 4a) */
 
 static const char *TAG = "nocsif_wx";
 
@@ -45,6 +48,13 @@ static const char *TAG = "nocsif_wx";
 #define GF_RADIUS_M     150.0f        /* geofence: "home area" radius                        */
 #define GF_FETCH_MIN_US 300000000LL   /* geofence: ≤ one enter-triggered fetch per 5 min     */
 #define WX_IPGEO_MIN_US 600000000LL   /* IP-geo (no-GPS) TZ/location bootstrap: ≤ 1 / 10 min */
+#define WX_IPGEO_RECHECK_US 1800000000LL /* IP-geo re-check on a fresh Wi-Fi link: ≤ 1 / 30 min */
+#define WX_ZONE_MOVE_KM   250.0       /* a network / fix this far from the stored location may sit in
+                                       * another zone (IP geolocation is city-level, tens of km off) */
+#define WX_MAX_TRAVEL_KMH 1000.0      /* faster than an airliner since the last GPS fix = not a real
+                                       * move (VPN exit, mis-geolocated IP)                   */
+#define WX_SOLAR_MIN_DIFF 120         /* a zone this many minutes off a fix's solar time is not
+                                       * that fix's zone (real zones sit within ~1.5 h of it)  */
 #define DEG2RAD         0.017453292519943295
 
 /* NVS keys, all under the "nocsif" namespace and 15 characters or fewer. Lat/lon are stored as signed micro-degrees. */
@@ -81,6 +91,12 @@ static bool               s_tz_valid;
 static char               s_tz_name[40];       /* IANA zone ("America/Denver"); display only */
 static volatile uint32_t  s_tz_gen;            /* bumps when the offset CHANGES (ui.c watches it) */
 static int64_t            s_ipgeo_us;          /* last IP-geo lookup (rate-limit)                 */
+static bool               s_ipgeo_due;         /* a fresh Wi-Fi link: re-check the network's zone */
+
+/* The last GNSS position the worker adopted this boot (0 = none): the yardstick that vetoes an IP-geo
+ * jump no real trip could have made since (weather task only). */
+static int64_t            s_gps_us;
+static int32_t            s_gps_lat_ud, s_gps_lon_ud;
 
 /* Geofence: an auto-learned "last-connected" anchor (persisted) + live inside/outside state (RAM). */
 static int32_t            s_gf_lat_ud, s_gf_lon_ud;
@@ -226,7 +242,34 @@ static float gf_dist_m(int32_t alat_ud, int32_t alon_ud, int32_t blat_ud, int32_
     return (float)sqrt(x * x + y * y);
 }
 
-/* ---- HTTP fetch and parse ---- */
+/* Great-circle distance in km (haversine) for the zone-scale checks — hundreds to thousands of km,
+ * where the equirectangular gf_dist_m above breaks down; antimeridian-safe. */
+static double geo_dist_km(int32_t alat_ud, int32_t alon_ud, int32_t blat_ud, int32_t blon_ud)
+{
+    double la1 = alat_ud / 1e6 * DEG2RAD, la2 = blat_ud / 1e6 * DEG2RAD;
+    double dla = la2 - la1, dlo = ((double)blon_ud - (double)alon_ud) / 1e6 * DEG2RAD;
+    double h = sin(dla / 2) * sin(dla / 2) + cos(la1) * cos(la2) * sin(dlo / 2) * sin(dlo / 2);
+    if (h > 1.0) h = 1.0;
+    return 2.0 * 6371.0 * asin(sqrt(h));
+}
+
+/* Queue a (non-forced) fetch from the worker itself; leaves a pending UI request — forced or not — alone. */
+static void request_fetch_internal(void)
+{
+    if (!s_req) { s_req_force = false; s_req = true; }
+}
+
+/* True when the GPS position adopted this boot makes a jump to (lat, lon) faster than any real trip
+ * since (plus the IP's own coarseness as slack). No fix this boot = no veto. */
+static bool gps_vetoes(int32_t lat_ud, int32_t lon_ud, double *km, double *hours)
+{
+    if (!s_gps_us) return false;
+    *hours = (double)(esp_timer_get_time() - s_gps_us) / 3.6e9;
+    *km    = geo_dist_km(lat_ud, lon_ud, s_gps_lat_ud, s_gps_lon_ud);
+    return *km > WX_MAX_TRAVEL_KMH * *hours + WX_ZONE_MOVE_KM;
+}
+
+/* ---- HTTP fetch + parse ------------------------------------------------------------ */
 
 /* Performs one blocking HTTP GET into `buf`, which is left NUL-terminated.
  * Returns ESP_OK plus *out_len on a 200 response. This intentionally uses plain
@@ -349,20 +392,24 @@ static void publish(const nocsif_weather_t *w)
     format_peek(w->temp);
 }
 
-/* IP-geolocation bootstrap (no GPS needed): one plain-HTTP GET to ip-api.com resolves the watch's
- * public IP to a coarse lat/lon + IANA zone + exact UTC offset. Sets the timezone immediately and, if
- * no location is known yet, seeds the weather location so the normal Open-Meteo flow can run (a real
- * GPS fix later overrides it with precise coordinates via auto-follow). Rate-limited; gated on the
- * "auto timezone" setting (so turning it off stops the IP lookup). Runs on the weather worker. */
-static void ipgeo_bootstrap(void)
+/* IP-geolocation (no GPS needed): one plain-HTTP GET to ip-api.com resolves the watch's public IP to a
+ * coarse lat/lon + IANA zone + exact UTC offset. Two jobs:
+ *  - bootstrap: no location or zone yet -> take the zone, and the location if none (a GPS fix later
+ *    refines it via auto-follow);
+ *  - re-check, once per fresh Wi-Fi link: the stored location otherwise only moves on a GPS fix, and
+ *    every Open-Meteo fetch re-derives the zone FROM it — so after a trip with no fix since (owner,
+ *    2026-11: Chiang Rai on Sunday, then home in Denver indoors) the zone stayed Asia/Bangkok and the
+ *    clock ran 14 h off on a perfectly good NTP time. If this network puts the watch in another zone AND
+ *    > WX_ZONE_MOVE_KM from the stored location, the location + zone follow it (and weather refetches),
+ *    unless a GPS fix this boot makes that jump faster than any real trip (a VPN exit / odd IP). Same zone
+ *    or nearby -> nothing changes: the stored (possibly GPS-precise) location and Open-Meteo stay exact.
+ * The caller rate-limits and gates on "auto timezone" (privacy — off means no IP call). Weather worker.
+ * Returns true when the service answered (whatever it said), false on a failed lookup. */
+static bool ipgeo_lookup(void)
 {
-    if (!tz_auto_on()) return;
-    int64_t now = esp_timer_get_time();
-    if (s_ipgeo_us && (now - s_ipgeo_us) < WX_IPGEO_MIN_US) return;
-    s_ipgeo_us = now;
-
+    bool answered = false;
     char *buf = malloc(1024);
-    if (!buf) return;
+    if (!buf) return false;
     int len = 0;
     esp_err_t err = http_get("http://ip-api.com/json/?fields=status,lat,lon,timezone,offset",
                              buf, 1024, &len);
@@ -371,24 +418,50 @@ static void ipgeo_bootstrap(void)
         if (root) {
             const cJSON *st = cJSON_GetObjectItemCaseSensitive(root, "status");
             if (cJSON_IsString(st) && strcmp(st->valuestring, "success") == 0) {
+                answered = true;
                 const cJSON *off = cJSON_GetObjectItemCaseSensitive(root, "offset");
                 const cJSON *tzn = cJSON_GetObjectItemCaseSensitive(root, "timezone");
-                if (cJSON_IsNumber(off))
-                    apply_tz(off->valueint, cJSON_IsString(tzn) ? tzn->valuestring : NULL);
+                const cJSON *la  = cJSON_GetObjectItemCaseSensitive(root, "lat");
+                const cJSON *lo  = cJSON_GetObjectItemCaseSensitive(root, "lon");
+                const char *zone = cJSON_IsString(tzn) ? tzn->valuestring : NULL;
+                const bool have_off = cJSON_IsNumber(off);
+                const bool have_ll  = cJSON_IsNumber(la) && cJSON_IsNumber(lo);
+                const int32_t ilat = have_ll ? (int32_t)lround(la->valuedouble * 1e6) : 0;
+                const int32_t ilon = have_ll ? (int32_t)lround(lo->valuedouble * 1e6) : 0;
 
-                /* Bootstrap the weather location only when none exists — GPS auto-follow wins later. */
-                if (!s_has_loc) {
-                    const cJSON *la = cJSON_GetObjectItemCaseSensitive(root, "lat");
-                    const cJSON *lo = cJSON_GetObjectItemCaseSensitive(root, "lon");
-                    if (cJSON_IsNumber(la) && cJSON_IsNumber(lo)) {
-                        s_lat_ud = (int32_t)lround(la->valuedouble * 1e6);
-                        s_lon_ud = (int32_t)lround(lo->valuedouble * 1e6);
+                if (!s_has_loc || !s_tz_valid) {
+                    /* Bootstrap: take the zone; seed the location only when none exists. */
+                    if (have_off) apply_tz(off->valueint, zone);
+                    if (!s_has_loc && have_ll) {
+                        s_lat_ud = ilat;
+                        s_lon_ud = ilon;
                         s_has_loc = true;
                         nocsif_settings_set_i32(K_WX_LAT, s_lat_ud);
                         nocsif_settings_set_i32(K_WX_LON, s_lon_ud);
                         nocsif_settings_set_i32(K_WX_HASLOC, 1);
                         ESP_LOGI(TAG, "ip-geo: bootstrap location %.4f, %.4f",
                                  s_lat_ud / 1e6, s_lon_ud / 1e6);
+                    }
+                } else if (have_off && have_ll) {
+                    const int    m  = (int)lround(off->valueint / 60.0);
+                    const double km = geo_dist_km(ilat, ilon, s_lat_ud, s_lon_ud);
+                    double gkm = 0, gh = 0;
+                    if (m == s_tz_off_min || km <= WX_ZONE_MOVE_KM) {
+                        ESP_LOGI(TAG, "ip-geo: re-check — network in the stored zone / area (%s, %.0f km), "
+                                      "no change", zone ? zone : "?", km);
+                    } else if (gps_vetoes(ilat, ilon, &gkm, &gh)) {
+                        ESP_LOGW(TAG, "ip-geo: network says %s, %.0f km from a GPS fix %.1f h ago — "
+                                      "faster than travel, ignored (VPN / mis-geolocated IP?)",
+                                 zone ? zone : "?", gkm, gh);
+                    } else {
+                        ESP_LOGI(TAG, "ip-geo: re-check — network is %.0f km away in another zone (%s); "
+                                      "location + zone follow", km, zone ? zone : "?");
+                        s_lat_ud = ilat;
+                        s_lon_ud = ilon;
+                        nocsif_settings_set_i32(K_WX_LAT, s_lat_ud);
+                        nocsif_settings_set_i32(K_WX_LON, s_lon_ud);
+                        apply_tz(off->valueint, zone);
+                        request_fetch_internal();       /* weather for the new place + Open-Meteo's exact zone */
                     }
                 }
             }
@@ -398,6 +471,7 @@ static void ipgeo_bootstrap(void)
         ESP_LOGW(TAG, "ip-geo lookup failed: %s", esp_err_to_name(err));
     }
     free(buf);
+    return answered;
 }
 
 /* The actual fetch: gate on location + WiFi, GET, parse, publish. */
@@ -472,14 +546,36 @@ static bool cache_stale(void)
     return age >= WX_STALE_S;
 }
 
-/* Handles a position stashed by the GNSS worker. Runs on the weather task, so
- * NVS/flash access never touches the GPS hot path. Does two things: (1) geofence
- * entry, which triggers one forced fetch, evaluated precisely on every single fix;
- * (2) auto-follow, which persists the fetch location on a meaningful move, subject
- * to rate limiting. */
+/* Handle a GNSS-stashed position. Runs on the WEATHER task, so NVS/flash never touches the GPS hot
+ * path. Jobs: (0) a fix far from the stored location (a trip) — rule out a zone that cannot be this
+ * place's; (1) geofence enter → one forced fetch (evaluated on EVERY fix, precise);
+ * (2) auto-follow — persist the fetch location on a meaningful move (rate-limited, except a far jump). */
 static void adopt_fix(int32_t lat_ud, int32_t lon_ud)
 {
-    /* (1) geofence: re-entering the last-connected area wakes WiFi for one forced refresh */
+    s_gps_us     = esp_timer_get_time();          /* the IP-geo re-check's travel-speed yardstick */
+    s_gps_lat_ud = lat_ud;
+    s_gps_lon_ud = lon_ud;
+
+    /* (0) far jump. The zone was learned for the stored location; with no network to ask (GPS first,
+     * Wi-Fi off), a zone >= 2 h off this fix's mean solar time (longitude / 15°) belongs somewhere else —
+     * switch to that whole-hour estimate so the GPS-set clock is close (DST / odd zones aside) until the
+     * next Open-Meteo fetch for this fix replaces it with the exact zone. A zone within 2 h of solar is
+     * left alone (half-hour zones, wide zones like China / Spain, DST). */
+    const double jump_km = s_has_loc ? geo_dist_km(lat_ud, lon_ud, s_lat_ud, s_lon_ud) : 0.0;
+    const bool   far     = jump_km > WX_ZONE_MOVE_KM;
+    if (far) {
+        if (s_tz_valid && tz_auto_on()) {
+            int solar = (int)lround(lon_ud / 1e6 / 15.0) * 60;
+            if (abs(solar - s_tz_off_min) >= WX_SOLAR_MIN_DIFF) {
+                ESP_LOGI(TAG, "GPS fix %.0f km from the stored location, zone %+d min off its solar time — "
+                              "estimate UTC%+d until a fetch", jump_km, s_tz_off_min - solar, solar / 60);
+                apply_tz(solar * 60, "GPS estimate");
+            }
+        }
+        if (nocsif_wifi_connected()) request_fetch_internal();   /* exact zone + weather for here, now */
+    }
+
+    /* (1) geofence — re-entering the last-connected area wakes WiFi for one forced refresh. */
     if (s_gf_set) {
         bool inside = gf_dist_m(lat_ud, lon_ud, s_gf_lat_ud, s_gf_lon_ud) <= GF_RADIUS_M;
         if (inside && !s_gf_inside) {
@@ -494,8 +590,9 @@ static void adopt_fix(int32_t lat_ud, int32_t lon_ud)
         s_gf_inside = inside;
     }
 
-    /* (2) auto-follow: only persist the fetch location on a meaningful move, and rate-limited */
-    bool first = !s_has_loc;
+    /* (2) auto-follow — persist the weather fetch location only on a meaningful move (rate-limited). A far
+     * jump skips the rate limit: the next fetch must ask about HERE, or it would hand back the old zone. */
+    bool first = !s_has_loc || far;
     bool moved = first ||
                  labs((long)(lat_ud - s_lat_ud)) > WX_MOVE_UD ||
                  labs((long)(lon_ud - s_lon_ud)) > WX_MOVE_UD;
@@ -526,16 +623,27 @@ static void wx_task(void *arg)
             adopt_fix(s_pending_lat_ud, s_pending_lon_ud);
         }
 
-        /* No-GPS bootstrap: once WiFi is up, if we still lack a timezone or a location, resolve both
-         * from the IP. Cheap + rate-limited; a GPS fix (if any) refines the location afterwards. This
-         * is what makes "correct time on WiFi alone" work with no location ever captured. */
+        /* IP-geo (ipgeo_lookup): the no-GPS bootstrap while we still lack a timezone or a location — what
+         * makes "correct time on WiFi alone" work with no location ever captured — plus one re-check per
+         * fresh Wi-Fi link (boot's first link included), so the zone follows a trip even with no GPS fix.
+         * A link that drops + returns between two polls is missed; a trip's link gap is never that short.
+         * Gated on "auto timezone" (privacy); a re-check stays pending while it is off or rate-limited. */
         /* A phone viewing the web remote depends on a thin internal-DMA pool (~7.7 KB free with the hotspot + surface
          * up): an HTTPS fetch dips it to ~180 B for a moment, and the Wi-Fi driver then fails small allocations
          * ("wifi:mem fail" burst) — at 10+ fps that has been followed within seconds by the radio's TX path wedging
          * (2026-10-12 soaks). Opportunistic work waits until nobody is watching; a manual refresh still goes. */
+        static bool was_linked;
+        const bool linked = nocsif_wifi_connected();
+        if (linked && !was_linked) s_ipgeo_due = true;
+        was_linked = linked;
         const bool viewed = nocsif_wifi_companion_ws_clients() > 0;
-        if ((!s_tz_valid || !s_has_loc) && nocsif_wifi_connected() && !viewed) {
-            ipgeo_bootstrap();
+        const bool boot   = !s_tz_valid || !s_has_loc;
+        if ((boot || s_ipgeo_due) && linked && !viewed && tz_auto_on()) {
+            int64_t now = esp_timer_get_time();
+            if (!s_ipgeo_us || (now - s_ipgeo_us) >= (boot ? WX_IPGEO_MIN_US : WX_IPGEO_RECHECK_US)) {
+                s_ipgeo_us  = now;
+                s_ipgeo_due = !ipgeo_lookup();          /* a failed lookup retries after the window */
+            }
         }
 
         if (s_req) {
@@ -557,7 +665,16 @@ esp_err_t nocsif_weather_init(void)
     }
     load_config();
     s_wx.state = s_has_loc ? NOCSIF_WX_IDLE : NOCSIF_WX_NOLOC;
+#if NOCSIF_WX_STACK_PSRAM
+    /* PSRAM stack (RAM-BUDGET row 4a): the worker's only flash ops are its settings get/set, which the
+     * flash-safe shim runs on the shared internal stack; the rest is sockets (plain HTTP, no TLS) + cJSON
+     * + wifi/reliability RAM getters + a posted Wi-Fi enable — no DMA from this stack. Never deleted, so
+     * the WithCaps create needs no matching delete. Revert: -DNOCSIF_WX_STACK_PSRAM=0. */
+    if (xTaskCreateWithCaps(wx_task, "nocsif_wx", WX_TASK_STACK, NULL, WX_TASK_PRIO, &s_task,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+#else
     if (xTaskCreate(wx_task, "nocsif_wx", WX_TASK_STACK, NULL, WX_TASK_PRIO, &s_task) != pdPASS) {
+#endif
         ESP_LOGE(TAG, "task create failed");
         s_task = NULL;
         return ESP_FAIL;

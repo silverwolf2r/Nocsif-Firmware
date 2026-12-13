@@ -71,6 +71,9 @@ void nocsif_wifi_request_disconnect(void);
  * not linked → the same as nocsif_wifi_request_reconnect. Non-blocking. */
 void nocsif_wifi_request_rejoin(void);
 
+/* Re-poll NTP now (the internet just opened after a sign-in page blocked the first sync). Any task. */
+void nocsif_wifi_request_time_resync(void);
+
 /* Forget the saved network (clear NVS creds) and drop the link. Non-blocking. */
 void nocsif_wifi_request_forget(void);
 
@@ -327,13 +330,16 @@ typedef enum {
 /* One passively observed access point — a snapshot copy handed to the UI. */
 typedef struct {
     uint8_t  bssid[6];
-    char     ssid[33];   /* NUL-terminated; empty means hidden (a zero-length or all-null SSID) */
-    uint8_t  channel;    /* the home channel, taken from the DS-parameter IE, or the rx channel if absent */
-    int8_t   rssi;       /* last-seen signal strength, in dBm */
-    uint8_t  security;   /* a nocsif_wifi_sec_t value */
-    uint16_t frames;     /* count of beacon/probe-response frames seen from this BSSID */
-    uint32_t age_ms;     /* time since last seen, used for staleness */
-    char     vendor[12]; /* a short vendor guess from the OUI, or "" when unknown */
+    char     ssid[33];   /* NUL-terminated; "" = hidden (zero-length / all-null SSID)      */
+    uint8_t  channel;    /* home channel from the DS-parameter IE, else the rx channel     */
+    int8_t   rssi;       /* last seen, dBm                                                 */
+    uint8_t  security;   /* nocsif_wifi_sec_t                                              */
+    uint16_t frames;     /* beacon / probe-response frames seen from this BSSID            */
+    uint32_t age_ms;     /* since last seen (staleness)                                    */
+    char     vendor[12]; /* short vendor from the OUI, or "" when unknown                  */
+    uint16_t seq;        /* WRAPPING frame sequence — Signal Hunt's new-reading detector    *
+                          * (`frames` saturates at 65535 for display; the table lives all   *
+                          * boot, so a nearby AP's `frames` pins there and froze the hunt)  */
 } nocsif_wifi_mon_ap_t;
 
 /* Turns the passive parser on or off. Turning it on implies capture is
@@ -401,14 +407,17 @@ bool nocsif_wifi_omit_get(int i, nocsif_wifi_omit_t *out);
 
 /* One passively-seen station / client device (a snapshot copy for the UI). */
 typedef struct {
-    uint8_t  mac[6];      /* the client/station's own address */
-    uint8_t  bssid[6];    /* the access point it's talking to, all-zero if that couldn't be resolved */
-    char     ssid[33];    /* the AP's SSID, if that BSSID is present in the AP table, else "" */
-    uint8_t  channel;     /* the rx channel it was last seen on */
-    int8_t   rssi;        /* last-seen signal strength, in dBm */
-    uint16_t frames;      /* count of data frames seen to/from this station */
-    uint32_t age_ms;      /* time since last seen, used for staleness */
-    char     vendor[12];  /* a short vendor guess from the OUI, or "random" for a locally-administered MAC */
+    uint8_t  mac[6];      /* the client / station address                                  */
+    uint8_t  bssid[6];    /* the access point it is talking to (all-zero if not resolved)   */
+    char     ssid[33];    /* the AP's SSID if that BSSID is in the AP table, else ""        */
+    uint8_t  channel;     /* rx channel it was last seen on                                 */
+    int8_t   rssi;        /* the STATION's own signal, dBm — from frames it transmitted; until
+                           * its first uplink frame, a placeholder from AP->station traffic  */
+    uint16_t frames;      /* data frames seen from/to this station                          */
+    uint32_t age_ms;      /* since last seen in EITHER direction (staleness / list liveness) */
+    char     vendor[12];  /* short vendor from the OUI, "random" for a locally-admin MAC    */
+    uint16_t seq;         /* WRAPPING count of frames the STATION transmitted (hunt detect)  */
+    uint32_t tx_age_ms;   /* since the station itself last transmitted; UINT32_MAX = never   */
 } nocsif_wifi_mon_sta_t;
 
 int  nocsif_wifi_mon_sta_count(void);
@@ -432,6 +441,7 @@ typedef struct {
     uint32_t age_ms;      /* since last seen (staleness)                                    */
     char     vendor[12];  /* short vendor from the OUI, "random" for a locally-admin MAC    */
     uint8_t  channel;     /* rx channel it was last seen on (for channel-lock when hunting)  */
+    uint16_t seq;         /* WRAPPING probe sequence for this entry (hunt new-reading detect) */
 } nocsif_wifi_mon_probe_t;
 
 int  nocsif_wifi_mon_probe_count(void);

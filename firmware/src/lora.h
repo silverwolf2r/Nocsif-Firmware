@@ -181,8 +181,13 @@ bool nocsif_lora_surveying(void);
 /* Clears the max-hold + detections + hit counts and keeps surveying (re-arm the survey). */
 void nocsif_lora_survey_reset(void);
 
-/* Copies out the latest survey snapshot. Returns false until the first
- * sweep completes. Spinlock-guarded — no hardware access, LVGL-safe. */
+/* Idle pause between survey sweeps: base_ms plus a random 0..jitter_ms each sweep (default 200 + 0, the
+ * foreground Band Survey pace). The background Signal-Alerts watch sets a short jittered pause while it owns
+ * the survey and restores 200 + 0 when it releases it. Takes effect from the next sweep. LVGL-safe. */
+void nocsif_lora_survey_set_pause_ms(int base_ms, int jitter_ms);
+
+/* Copy out the latest survey snapshot. Returns false until the first sweep completes. Spinlock-guarded
+ * — no hardware access, LVGL-safe. */
 bool nocsif_lora_survey_snapshot(nocsif_lora_survey_t *out);
 
 /* Returns the centre frequency (MHz) of survey bin i
@@ -243,10 +248,21 @@ typedef struct {
     float    freq_mhz;    /* the parked hunt frequency */
 } nocsif_lora_hunt_t;
 
-/* Starts energy-hunting the given frequency (MHz). The first call triggers the lazy bring-up. */
+/* Start energy-hunting the given frequency (MHz) at 125 kHz. The first call triggers the lazy bring-up. */
 void nocsif_lora_set_hunt(float mhz);
 
-/* Stops hunting (radio back to standby). */
+/* Same, at an explicit RX bandwidth (kHz; a SX126x LoRa BW 7.8..500). Signal Hunt parks at the bandwidth the
+ * band survey DETECTED the signal with (nocsif_lora_survey_rx_bw_khz), so the hunt hears what the survey saw. */
+void  nocsif_lora_set_hunt_ex(float mhz, float bw_khz);
+float nocsif_lora_hunt_bw_khz(void);         /* the parked hunt RX bandwidth, kHz */
+float nocsif_lora_survey_rx_bw_khz(void);    /* the survey's current RX bandwidth, kHz (read-only) */
+
+/* Every hunt RSSI read (one per ~10 ms), as dBm x2 (0.5 dB steps), oldest first, since *cursor (advanced).
+ * Returns the count (<= max). A cursor more than the ring (64 reads) behind skips to the oldest still held.
+ * Spinlock-guarded copy-out, LVGL-safe. Lets the dial see every read, not just the latest. */
+int nocsif_lora_hunt_drain(uint32_t *cursor, int16_t *out_x2, int max);
+
+/* Stop hunting (radio back to standby). */
 void nocsif_lora_hunt_stop(void);
 
 /* True while the energy hunt is running. No hardware access. */

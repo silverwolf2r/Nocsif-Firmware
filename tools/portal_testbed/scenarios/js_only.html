@@ -1,0 +1,11 @@
+<!doctype html>
+<html><head><title>Free Wi-Fi</title></head>
+<body>
+<div class="card"><h2>Free Wi-Fi</h2><p>Tap below to get online.</p>
+<a href="#" id="go" class="btn" onclick="connect();return false;">Connect</a></div>
+<script>
+function connect(){
+  fetch('/api/authorize', {method: 'POST'}).then(function(){ location.reload(); });
+}
+</script>
+</body></html>

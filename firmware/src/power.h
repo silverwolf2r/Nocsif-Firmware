@@ -67,9 +67,23 @@ esp_err_t nocsif_power_pwrkey_poll(uint8_t *events);
  * cable unplugged). Requires nocsif_power_init(). */
 esp_err_t nocsif_power_off(void);
 
-/* ---- Battery fuel gauge + charge state --------------------------------------------- *
- * The AXP2101 has an on-chip gauge reporting state-of-charge directly as 0-100%, plus
- * status registers for charge direction and USB presence.
+/* Command a PMU-level RESTART: AXP2101 REG 0x10 b1 (same RMW discipline as the soft power-off) — the
+ * PMU runs its power-off then its power-on sequence, so EVERY rail including VDD3V3 really drops and
+ * comes back, its own registers return to their defaults, and the SoC boots with reset reason POWERON.
+ * This is the only firmware-reachable way to power-cycle parts that hang off the always-on 3.3 V rail
+ * (see haptic.c: a DRV2605 that has stopped acknowledging). Not a reboot substitute — esp_restart()
+ * keeps the rails up and is what the UI "Restart" uses. The caller must flush anything important
+ * first; this does not return on success. Requires nocsif_power_init(). */
+esp_err_t nocsif_power_pmu_restart(void);
+
+/* ---- AXP2101 battery fuel gauge + charge state — UI-shell P4.3 ------------- *
+ * The AXP2101 carries an on-chip E-Gauge that reports battery state-of-charge as a
+ * direct 0..100 percent (reg 0xA4); the charge state (current direction + charger
+ * FSM) is in STATUS2 (0x01), and battery-present + USB-input in STATUS1 (0x00). This
+ * is register-direct like the rails/PWRKEY (no XPowersLib) and READ-ONLY except three
+ * POR-default-on enables verified/set once at init. Registers verified against the
+ * AXP2101 datasheet V1.0 (6.11 E-Gauge + 6.13.2 register tables), XPowersLib, and
+ * LilyGoLib usage (2026-08-10).
  *
  * As with rtc.c: the getters below (batt_pct/_str/_charging/_vbus_present) just read a
  * cache and touch no hardware, so they're safe to call from the LVGL task. Only

@@ -19,7 +19,8 @@ idf_component_register(
          "arduino_compat/arduino_compat.cpp"
     INCLUDE_DIRS "rfal_core" "st25r3916" "arduino_compat"
     REQUIRES      esp_driver_spi          # SPI.h exposes spi_device_handle_t to nfc.cpp
-    PRIV_REQUIRES esp_driver_gpio esp_timer
+    # W5-E2b: hal (spi_ll.h — bare-metal GPSPI3 transport) + esp_hw_support (esp_cpu cycle count)
+    PRIV_REQUIRES esp_driver_gpio esp_timer hal esp_hw_support
 )
 
 # Force the fork's HARDWARE-SPI path (its ESP32-S3 default is a bit-banged soft-SPI on

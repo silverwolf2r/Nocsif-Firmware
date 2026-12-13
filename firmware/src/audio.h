@@ -24,9 +24,9 @@
 extern "C" {
 #endif
 
-/* Named sound cues. Each is one or more tone segments played back-to-back with the amp rail held
- * up for the whole cue. Cues respect the mute flag (nocsif_audio_set_muted); the raw
- * nocsif_audio_tone() call below does not, since it's the hardware test path. */
+/* Named sound cues. Each expands to one or more back-to-back tone segments played with the amp rail
+ * up for the whole cue (so a multi-tone chime is one clean power cycle). Cues are gated by the mute
+ * flag (nocsif_audio_set_muted), as is nocsif_audio_tone; only nocsif_audio_test_tone ignores it. */
 typedef enum {
     NOCSIF_AUDIO_BOOT = 0,   /* rising two-tone chime heard right after boot        */
     NOCSIF_AUDIO_WAKE,       /* short high blip when the panel wakes                */
@@ -65,24 +65,32 @@ bool nocsif_audio_tx_ready(void);
 void nocsif_audio_feed_stats(uint32_t *dry_total, uint32_t *worst_gap_ms_last);
 
 /* Queue a single synthesized tone: sine at freq_hz for ms milliseconds at volume_pct (0..100).
- * Non-blocking (played on the worker). NOT gated by mute — this is the on-demand hardware test.
- * Duration is clamped to a sane ceiling; a zero freq/ms/volume is dropped. */
+ * Non-blocking (played on the worker). volume_pct is relative: it is SCALED by the master volume
+ * (like a cue) and GATED by the master Sounds switch (mute), so every feature tone — alert chimes, NFC
+ * read tones, Probe / Signal Hunt beeps, the tuner reference — follows System > Sound / the Control
+ * Center slider. Duration is clamped to a sane ceiling; a zero freq/ms/volume is dropped. */
 void nocsif_audio_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct);
+/* The same tone IGNORING the mute and the master volume (plays at exactly volume_pct) — the on-demand
+ * hardware test only (Diagnostics "Test tone", the bridge `tone` tool, compile-gated self-tests).
+ * Nothing user-facing should call this. */
+void nocsif_audio_test_tone(uint32_t freq_hz, uint32_t ms, uint8_t volume_pct);
 
 /* Queues a named cue. Non-blocking; a no-op while muted. */
 void nocsif_audio_cue(nocsif_audio_cue_t cue);
 
-/* Mutes/unmutes cue playback and persists the setting. Doesn't stop a sound already queued, and
- * doesn't affect nocsif_audio_tone(). */
+/* Mute/unmute the cue layer AND nocsif_audio_tone (persists to the "sound_en" NVS setting) — the
+ * user's master Sounds switch. Does not affect an already-queued sound, file playback (Audio Player /
+ * voice memos: media you start yourself) or the nocsif_audio_test_tone hardware test. */
 void nocsif_audio_set_muted(bool muted);
 
 /* Current mute state, read from a cached flag. */
 bool nocsif_audio_muted(void);
 
 /* ---- master speaker volume (E1·2) ----------------------------------------- *
- * A 0..255 scale applied to cues and file playback (not to the raw nocsif_audio_tone test, which
- * always plays at its requested level). Persisted as "spk_vol". This is the watch's own volume,
- * separate from the phone-facing Control-Center media slider. Defaults to full. */
+ * A 0..255 scalar applied to CUES, nocsif_audio_tone (alert chimes, tool tones) and voice-memo
+ * playback (NOT to nocsif_audio_test_tone, the hardware test, which plays at its requested level). Persisted to the "spk_vol" setting.
+ * This is the watch's own speaker level; the Control-Center media slider is a SEPARATE, phone-facing
+ * control. Default is full (no change to the shipped cue loudness). */
 void    nocsif_audio_set_volume(uint8_t vol_0_255);
 uint8_t nocsif_audio_volume(void);
 

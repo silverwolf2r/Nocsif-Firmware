@@ -79,13 +79,14 @@ void        nocsif_typescale_set(int idx);    /* applies the change immediately 
  * pointer route through here so their own callers don't need to change. */
 void nocsif_label_font_scaled(lv_obj_t *label, const lv_font_t *font);
 
-/* ---- UTF-8 literals for the spec's non-ASCII glyphs (present in the embedded fonts) ---- *
- * Always concatenate these as adjacent string literals, since a \x escape would otherwise
- * swallow the following hex/ASCII character — e.g. "802.11 " NOCSIF_DOT " 2.4 GHz" and
- * NOCSIF_NDASH "41". */
-#define NOCSIF_DOT   "\xC2\xB7"       /* U+00B7 middle dot */
-#define NOCSIF_DEG   "\xC2\xB0"       /* U+00B0 degree sign */
-#define NOCSIF_NDASH "\xE2\x80\x93"   /* U+2013 en dash */
+/* ---- UTF-8 helper literals for the spec's non-ASCII glyphs (in the fonts) ---- *
+ * Use as ADJACENT string literals so a \x escape never over-consumes the next
+ * hex/ASCII char: e.g.  "802.11 " NOCSIF_DOT " 2.4 GHz"  and  NOCSIF_NDASH "41".
+ * Text fonts = printable ASCII + ° · – ± µ — … − (all cuts) + → ◉ ⚠ (mono cuts only); any other
+ * codepoint draws a blank box. Full table: fonts/README.md "Text glyph set". */
+#define NOCSIF_DOT   "\xC2\xB7"       /* U+00B7 middle dot ·  */
+#define NOCSIF_DEG   "\xC2\xB0"       /* U+00B0 degree °      */
+#define NOCSIF_NDASH "\xE2\x80\x93"   /* U+2013 en dash –     */
 
 /* ---- section 3 embedded fonts (generated 4bpp bitmaps, defined in fonts/*.c) ---- *
  * P3.2 added the larger cuts (serif 23/26, mono 12/16/18) to reach the bigger, more

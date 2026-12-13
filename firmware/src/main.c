@@ -43,9 +43,11 @@
 #include "gnss.h"             /* M8: optional boot GNSS (u-blox/LS550G) proof-of-life (compile-gated, default off) */
 #include "wifi.h"             /* M5-P1: WiFi station worker (lazy radio bring-up) */
 #include "gateway.h"          /* network gateway (travel-router): idle worker, rides the STA driver */
+#include "signin.h"           /* Wi-Fi sign-in pages (captive portals): checked on every join       */
 #include "ble.h"              /* M7: phone companion — boot auto-connect to the last saved phone */
 #include "imu.h"              /* M11-A1: BHI260AP inertial sensor hub worker */
 #include "audio.h"            /* M11-E1: MAX98357A I2S speaker worker (tones / cues) */
+#include "haptic.h"           /* M11-A2: DRV2605L ERM haptic motor (on-wrist touch feedback) */
 #include "mic.h"              /* M11-E1·2: PDM microphone worker (level meter) */
 #include "weather.h"          /* Weather worker (Open-Meteo over WiFi) */
 #include "pm.h"               /* M11 power: CPU dynamic frequency scaling (DFS) */
@@ -312,6 +314,16 @@ void app_main(void)
         }
     }
 
+    /* M11-A2 — haptic motor (DRV2605L on I2C 0x5A; enable line XL9555 IO6 asserted above). Cheap:
+     * registers the I2C device, checks the chip answers and reads the "haptic_en" switch (the chip's own
+     * register config is lazy, on the first buzz). It sits HERE — after the charge-first decision, before
+     * any radio or UI init — because of the one recovery it may need: a DRV2605 that has stopped
+     * acknowledging stays silent across every reset until VDD3V3 is power-cycled, so if it is silent now
+     * nocsif_haptic_boot_recover() spends ONE PMU rail restart on it (the screen is still dark here, so
+     * all the owner sees is a slightly longer boot). Never in safe mode / a charge-first boot. */
+    nocsif_haptic_init();
+    nocsif_haptic_boot_recover(!safe);
+
     /* M7 — claim the BLE controller's memory FIRST, before ANYTHING brings WiFi up.
      *
      * This ordering is load-bearing. The BT controller needs ~30 KB of
@@ -371,7 +383,10 @@ void app_main(void)
          * esp_wifi_init caps the hole. Claimed lazily on first Read it fails under steady-state
          * fragmentation (largest int-DMA measured 92 B on the owner's unit) → stale chip-ID read →
          * rfalNfcInitialize ERR_HW_MISMATCH(36) every retry. Tiny + unconditional (no gate): it just
-         * reserves the transfer-staging buffer, no rail/chip access. See nfc.c / docs/RAM-BUDGET.md. */
+         * reserves the transfer-staging buffer, no rail/chip access. See nfc.c / docs/RAM-BUDGET.md.
+         * (The worker's 6144 B stack needs no claim here: it is a file-scope static buffer in nfc.cpp,
+         * reserved at link time — earlier than this block — and handed to xTaskCreateStatic, so the
+         * lazy worker spawn can no longer fail under fragmentation. See nfc.cpp s_task_stack.) */
         nocsif_nfc_boot_reserve();
         COEXV_SNAP("post-nfc-reserve");
         /* RAM Phase A3 follow-up — claim the USB File-Share entry block HERE, from the same pristine
@@ -382,14 +397,13 @@ void app_main(void)
         COEXV_SNAP("post-usb-reserve");
     }
 
-    /* Weather worker — created here, before nocsif_ui_init()'s esp_wifi_init,
-     * for the same reason as the reserves above: its 8 KB stack must stay
-     * internal (it writes NVS on-task) and, created after WiFi, it carved
-     * the post-WiFi tail (measured post-imu 30,720 -> 22,528 = exactly this
-     * stack once the USB reserve had taken the holes it used to fit in).
-     * Creating it is cheap (settings + a task; the first fetch is lazy and
-     * gates on a station link at fetch time, so the WiFi worker need not
-     * exist yet). Safe-mode-gated inside. */
+    /* §4.1 Weather worker — created HERE, before nocsif_ui_init()'s esp_wifi_init. With
+     * NOCSIF_WX_STACK_PSRAM (default, RAM-BUDGET 4a) its 8 KB stack is in PSRAM — its NVS ops run on the
+     * flash-safe shim's shared stack — so placement no longer matters. With the flag at 0 the stack is
+     * internal again and must be created here, with the reserves: created after WiFi it carved the
+     * post-WiFi tail (measured post-imu 30,720 -> 22,528 = exactly this stack). Creating it is cheap
+     * (settings + a task; the first fetch is lazy and gates on a station link at fetch time, so the WiFi
+     * worker need not exist yet). Safe-mode-gated inside. */
     nocsif_weather_init();
     COEXV_SNAP("post-weather-init");
 
@@ -486,6 +500,10 @@ void app_main(void)
      * stays false). */
     nocsif_wifi_init();
 
+    /* Wi-Fi sign-in pages (captive portals), both modes: settings + three idle esp_timers; the work runs on a
+     * transient PSRAM-stacked task only after a join. Before the gateway, which relays its state to a phone. */
+    nocsif_signin_init();
+
     /* Network gateway (travel-router) worker, idle until a capability is toggled. Creating it is
      * cheap (a task + a command queue + a 1 s tick; NO radio, NO card). It RIDES the WiFi STA driver
      * above (single radio -> APSTA) and owns the SoftAP while sharing, so it must init AFTER
@@ -517,12 +535,11 @@ void app_main(void)
     nocsif_imu_init();
     COEXV_SNAP("post-imu");           /* weather (8 KB) + IMU (6 KB + FIFO) internal stacks */
 
-    /* M11-E1 — audio output worker (MAX98357A speaker on BLDO2). Cheap to
-     * create (a task + queue; the I2S channel is allocated lazily on the
-     * first sound), independent of the radio (its own I2S port + rail).
-     * With the DRV2605 haptic hardware-dead on this unit, this is the
-     * alerting channel. A boot chime is queued below once the UI is up so
-     * it lands after the noisy init settles. */
+    /* M11-E1 — audio output worker (MAX98357A speaker on BLDO2). Cheap to create (a task + queue;
+     * the I2S channel is allocated lazily on the first sound), independent of the radio (its own I2S
+     * port + rail). Pairs with the DRV2605 haptic (brought up early, right after the charge-first check)
+     * as the watch's on-wrist feedback / alerting channels. A boot chime is queued below once the UI is
+     * up so it lands after the noisy init settles. */
     nocsif_audio_init();
 
     /* M11-E1·2 — PDM microphone worker: created lazily by the screens that
@@ -716,12 +733,14 @@ void app_main(void)
     }
 #endif
 
-    /* M11-E1 — boot chime: the watch says "up". Queued (non-blocking) after
-     * the heavy init has settled; the audio worker powers the amp, plays
-     * the rising two-tone, and drops the rail. No-op when sound is muted
-     * (Settings > Display > Sounds) or in safe mode (keep boot silent). */
-    if (!safe) {
+    /* M11-E1 — boot chime: the watch says "up". Queued (non-blocking) after the heavy init has
+     * settled; the audio worker powers the amp, plays the rising two-tone, and drops the rail.
+     * No-op when sound is muted (Settings > Display > Sounds), in safe mode (keep boot silent), or
+     * with Do Not Disturb on (a crash / update reboot at night stays quiet; the UI loaded the flag). */
+    if (!safe && !nocsif_ui_quiet()) {
         nocsif_audio_boot_cue();   /* gated by the "Boot sound" setting + the master mute */
+    } else if (!safe) {
+        ESP_LOGI(TAG, "boot chime skipped: Do Not Disturb");
     }
 
     /* RAM remediation Phase 0 — coexistence-config echo (the runtime half of
@@ -864,8 +883,8 @@ void app_main(void)
             ESP_LOGW(TAG, "AUDIO-CUE VERDICT: %s  tx_ready=%d int-dma largest=%u (a fresh open needs ~5760)",
                      nocsif_audio_tx_ready() ? "PASS" : "FAIL", (int)nocsif_audio_tx_ready(),
                      (unsigned)nocsif_int_dma_largest());
-            nocsif_audio_tone(880, 60, 70);      /* audible confirmation the pre-claimed channel plays */
-            nocsif_audio_tone(1319, 90, 70);
+            nocsif_audio_test_tone(880, 60, 70);      /* audible confirmation the pre-claimed channel plays */
+            nocsif_audio_test_tone(1319, 90, 70);
         }
 #endif
 #if NOCSIF_HID_CYCLE_SELFTEST

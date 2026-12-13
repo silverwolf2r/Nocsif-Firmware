@@ -97,7 +97,7 @@ static nocsif_nt_fp_t    s_fp;                        /* last deep-dive fingerpr
 static bool              s_have_fp;
 static char            (*s_dns)[NOCSIF_NT_DNS_REC];   /* PSRAM: NOCSIF_NT_DNS_MAX record lines */
 static int               s_dns_cnt;
-static nocsif_nt_hop_t   s_hops[NOCSIF_NT_HOP_MAX];   /* traceroute hops                 */
+static nocsif_nt_hop_t  *s_hops;                      /* PSRAM: NOCSIF_NT_HOP_MAX traceroute hops */
 static int               s_hop_cnt;
 static char            (*s_disc)[NOCSIF_NT_DISC_REC]; /* PSRAM: service-discovery lines  */
 static int               s_disc_cnt;
@@ -115,7 +115,9 @@ static char                  s_nc_status[48];
 static char                 *s_nc_rx;               /* PSRAM transcript ring */
 static int                   s_nc_rx_len;
 static uint32_t              s_nc_rx_gen;
-static char                  s_nc_tx[540];          /* pending line to send */
+#define NT_NC_TX_MAX 540
+static char                 *s_nc_tx;               /* PSRAM [NT_NC_TX_MAX]: pending line to send (CPU copy;
+                                                       nc_task memcpy's it into its own txbuf) */
 static volatile int          s_nc_tx_len;           /* >0 = a line is pending */
 
 #define NT_LOCK()   xSemaphoreTake(s_mtx, portMAX_DELAY)
@@ -994,7 +996,7 @@ static void job_dns(const nt_job_t *j)
 static void hop_add(uint8_t hop, uint32_t ip, int rtt, bool reached)
 {
     NT_LOCK();
-    if (s_hop_cnt < NOCSIF_NT_HOP_MAX) {
+    if (s_hops && s_hop_cnt < NOCSIF_NT_HOP_MAX) {
         nocsif_nt_hop_t *h = &s_hops[s_hop_cnt++];
         h->hop = hop; h->ip = ip; h->rtt_ms = (int16_t)rtt; h->reached = reached;
     }
@@ -1748,7 +1750,8 @@ esp_err_t nocsif_nettools_init(void)
     if (!s_dns)   s_dns   = heap_caps_calloc(NOCSIF_NT_DNS_MAX, NOCSIF_NT_DNS_REC, MALLOC_CAP_SPIRAM);
     if (!s_disc)  s_disc  = heap_caps_calloc(NOCSIF_NT_DISC_MAX, NOCSIF_NT_DISC_REC, MALLOC_CAP_SPIRAM);
     if (!s_rep)   s_rep   = heap_caps_calloc(NOCSIF_NT_REP_MAX, NOCSIF_NT_REP_REC, MALLOC_CAP_SPIRAM);
-    if (!s_hosts || !s_ports || !s_dns || !s_disc || !s_rep) return ESP_ERR_NO_MEM;
+    if (!s_hops)  s_hops  = heap_caps_calloc(NOCSIF_NT_HOP_MAX, sizeof *s_hops, MALLOC_CAP_SPIRAM);
+    if (!s_hosts || !s_ports || !s_dns || !s_disc || !s_rep || !s_hops) return ESP_ERR_NO_MEM;
     if (!s_q) s_q = xQueueCreate(NT_QLEN, sizeof(nt_job_t));
     if (!s_q) return ESP_ERR_NO_MEM;
     if (xTaskCreateWithCaps(nt_task, "nettools", NT_STACK, NULL, 3, &s_task, MALLOC_CAP_SPIRAM) != pdPASS) {
@@ -1844,6 +1847,7 @@ void nocsif_nettools_nc_open(uint32_t ip, uint16_t port, bool udp)
     if (!nocsif_wifi_connected()) { s_nc_state = NC_ERR; snprintf(s_nc_status, sizeof s_nc_status, "no network link"); return; }
     if (s_nc_task) return;                                  /* a session is already open */
     if (!s_nc_rx) { s_nc_rx = heap_caps_malloc(NOCSIF_NT_NC_RX, MALLOC_CAP_SPIRAM); if (!s_nc_rx) return; }
+    if (!s_nc_tx) { s_nc_tx = heap_caps_malloc(NT_NC_TX_MAX, MALLOC_CAP_SPIRAM); if (!s_nc_tx) return; }
     NT_LOCK(); s_nc_rx_len = 0; s_nc_rx_gen++; NT_UNLOCK();
     s_nc_ip = ip; s_nc_port = port; s_nc_udp = udp;
     s_nc_stop = false; s_nc_tx_len = 0; s_nc_state = NC_CONNECTING;
@@ -1854,8 +1858,8 @@ void nocsif_nettools_nc_open(uint32_t ip, uint16_t port, bool udp)
 
 void nocsif_nettools_nc_send(const char *text)
 {
-    if (!text || s_nc_state != NC_CONNECTED) return;
-    char line[540];
+    if (!text || !s_nc_tx || s_nc_state != NC_CONNECTED) return;
+    char line[NT_NC_TX_MAX];
     int n = snprintf(line, sizeof line, "%s\r\n", text);
     if (n < 0) return;
     if (n > (int)sizeof line) n = sizeof line;
@@ -1985,7 +1989,7 @@ bool nocsif_nettools_hop_get(int idx, nocsif_nt_hop_t *out)
     if (!s_mtx || !out) return false;
     bool ok = false;
     NT_LOCK();
-    if (idx >= 0 && idx < s_hop_cnt) { *out = s_hops[idx]; ok = true; }
+    if (s_hops && idx >= 0 && idx < s_hop_cnt) { *out = s_hops[idx]; ok = true; }
     NT_UNLOCK();
     return ok;
 }

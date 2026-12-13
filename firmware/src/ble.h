@@ -80,7 +80,8 @@ void nocsif_ble_request_scan(bool on);
  * hold starts; a scan a foreground screen asked for is never touched. */
 void nocsif_ble_request_scan_bg(void);
 /* Hold the background scan off (true: a phone is using the web remote — the scan makes the Wi-Fi driver doze the station
- * every beacon) / allow it again (false). Idempotent; callable from any task. */
+ * every beacon — or Signal Hunt is on WiFi, where it costs the monitor beacons) / allow it again (false). Idempotent;
+ * callable from any task. */
 void nocsif_ble_bg_hold(bool hold);
 bool nocsif_ble_bg_held(void);
 
@@ -265,6 +266,17 @@ bool nocsif_ble_hunt_active(void);
 
 /* Copies the live hunt snapshot. Returns false (and zeroes *out) if no target is pinned. */
 bool nocsif_ble_hunt_snapshot(nocsif_ble_hunt_t *out);
+
+/* One received advert from the pinned target: raw RSSI (dBm) + arrival time (esp_timer ms). */
+typedef struct {
+    int16_t  rssi;
+    uint32_t ms;
+} nocsif_ble_hunt_sample_t;
+
+/* Copy out every advert from the pinned target received since *cursor (oldest first, at most `max` — the
+ * newest that fit) and advance *cursor. Never returns adverts from before the current target was pinned.
+ * Backed by a 16-entry ring: drain at least every ~16 adverts or the oldest are dropped. */
+int nocsif_ble_hunt_drain(uint32_t *cursor, nocsif_ble_hunt_sample_t *out, int max);
 
 /* Label of the pinned target (name or address), and the BLE-menu row tag. */
 const char *nocsif_ble_hunt_target_str(void);

@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 12 px
  * Bpp: 4
- * Opts: --font D:\NocSif_Firmware\nocsif-ui-shell-p3-2-69f236\firmware\src\fonts\.fontwork\JetBrainsMono.ttf --size 12 --bpp 4 --format lvgl --no-compress -r 0x20-0x7F -r 0xB0 -r 0xB7 -r 0x2013 --lv-font-name nocsif_mono_12 -o D:\NocSif_Firmware\nocsif-ui-shell-p3-2-69f236\firmware\src\fonts\nocsif_mono_12.c
+ * Opts: --font .fontwork/JetBrainsMono.ttf --size 12 --bpp 4 --format lvgl --no-compress -r 0x20-0x7F -r 0xB0 -r 0xB7 -r 0x2013 -r 0xB1 -r 0xB5 -r 0x2014 -r 0x2026 -r 0x2212 -r 0x2192 -r 0x25C9 -r 0x26A0 --lv-font-name nocsif_mono_12 -o nocsif_mono_12.c
  ******************************************************************************/
 
 #include "lvgl.h"
@@ -553,11 +553,53 @@ static LV_ATTRIBUTE_LARGE_CONST const uint8_t glyph_bitmap[] = {
     0x6, 0xb9, 0x1, 0xb0, 0x84, 0x1b, 0x8, 0x40,
     0x6b, 0x90,
 
+    /* U+00B1 "±" */
+    0x0, 0xe, 0x20, 0x0, 0x0, 0xe2, 0x0, 0x3f,
+    0xff, 0xff, 0x60, 0x0, 0xe2, 0x0, 0x0, 0xe,
+    0x20, 0x0, 0x0, 0xe2, 0x0, 0x2e, 0xef, 0xee,
+    0x50,
+
+    /* U+00B5 "µ" */
+    0xe3, 0x0, 0xf1, 0xe3, 0x0, 0xf1, 0xe3, 0x0,
+    0xf1, 0xe3, 0x0, 0xf1, 0xe3, 0x0, 0xf1, 0xe7,
+    0x4, 0xf1, 0xea, 0xd9, 0xf1, 0xe3, 0x0, 0x0,
+    0xe3, 0x0, 0x0,
+
     /* U+00B7 "·" */
     0x0, 0x3, 0xf6, 0x3f, 0x60,
 
     /* U+2013 "–" */
-    0xf, 0xff, 0xff, 0x30
+    0xf, 0xff, 0xff, 0x30,
+
+    /* U+2014 "—" */
+    0xff, 0xff, 0xff, 0xf3,
+
+    /* U+2026 "…" */
+    0x2, 0x2, 0x1, 0x3, 0xe0, 0xf2, 0xb7, 0x3c,
+    0xd, 0x19, 0x50,
+
+    /* U+2192 "→" */
+    0x0, 0x1, 0x0, 0x0, 0x0, 0x5, 0xd0, 0x0,
+    0x0, 0x0, 0x8b, 0x0, 0x23, 0x33, 0x3d, 0x70,
+    0x8b, 0xbb, 0xbe, 0xd0, 0x0, 0x0, 0x2e, 0x20,
+    0x0, 0x1, 0xd5, 0x0, 0x0, 0x5, 0x60, 0x0,
+
+    /* U+2212 "−" */
+    0x3, 0x33, 0x21, 0xbb, 0xb8,
+
+    /* U+25C9 "◉" */
+    0x3, 0xa9, 0x99, 0x0, 0x39, 0x38, 0x73, 0xa0,
+    0xa3, 0xff, 0xfc, 0x45, 0x98, 0xff, 0xff, 0x38,
+    0x97, 0xff, 0xff, 0x38, 0x82, 0xcf, 0xf6, 0x73,
+    0xa, 0x43, 0x37, 0x70, 0x0, 0x59, 0x83, 0x0,
+
+    /* U+26A0 "⚠" */
+    0x0, 0x0, 0xd2, 0x0, 0x0, 0x0, 0x6f, 0x90,
+    0x0, 0x0, 0xd, 0x7f, 0x0, 0x0, 0x3, 0xf3,
+    0xf6, 0x0, 0x0, 0xaf, 0x4f, 0xd0, 0x0, 0x1f,
+    0xf5, 0xff, 0x40, 0x7, 0xff, 0xcf, 0xfa, 0x0,
+    0xef, 0xf3, 0xff, 0xf1, 0xe, 0xff, 0xdf, 0xff,
+    0x30
 };
 
 
@@ -663,8 +705,16 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
     {.bitmap_index = 2381, .adv_w = 115, .box_w = 6, .box_h = 12, .ofs_x = 1, .ofs_y = -1},
     {.bitmap_index = 2417, .adv_w = 115, .box_w = 7, .box_h = 3, .ofs_x = 0, .ofs_y = 3},
     {.bitmap_index = 2428, .adv_w = 115, .box_w = 5, .box_h = 4, .ofs_x = 1, .ofs_y = 5},
-    {.bitmap_index = 2438, .adv_w = 115, .box_w = 3, .box_h = 3, .ofs_x = 2, .ofs_y = 3},
-    {.bitmap_index = 2443, .adv_w = 115, .box_w = 7, .box_h = 1, .ofs_x = 0, .ofs_y = 4}
+    {.bitmap_index = 2438, .adv_w = 115, .box_w = 7, .box_h = 7, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 2463, .adv_w = 115, .box_w = 6, .box_h = 9, .ofs_x = 1, .ofs_y = -2},
+    {.bitmap_index = 2490, .adv_w = 115, .box_w = 3, .box_h = 3, .ofs_x = 2, .ofs_y = 3},
+    {.bitmap_index = 2495, .adv_w = 115, .box_w = 7, .box_h = 1, .ofs_x = 0, .ofs_y = 4},
+    {.bitmap_index = 2499, .adv_w = 115, .box_w = 8, .box_h = 1, .ofs_x = 0, .ofs_y = 4},
+    {.bitmap_index = 2503, .adv_w = 115, .box_w = 7, .box_h = 3, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 2514, .adv_w = 115, .box_w = 8, .box_h = 8, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 2546, .adv_w = 115, .box_w = 5, .box_h = 2, .ofs_x = 1, .ofs_y = 3},
+    {.bitmap_index = 2551, .adv_w = 115, .box_w = 8, .box_h = 8, .ofs_x = 0, .ofs_y = 0},
+    {.bitmap_index = 2583, .adv_w = 115, .box_w = 9, .box_h = 9, .ofs_x = -1, .ofs_y = 0}
 };
 
 /*---------------------
@@ -672,7 +722,8 @@ static const lv_font_fmt_txt_glyph_dsc_t glyph_dsc[] = {
  *--------------------*/
 
 static const uint16_t unicode_list_1[] = {
-    0x0, 0x7, 0x1f63
+    0x0, 0x1, 0x5, 0x7, 0x1f63, 0x1f64, 0x1f76, 0x20e2,
+    0x2162, 0x2519, 0x25f0
 };
 
 /* Maps Unicode code point ranges to glyph_dsc indices */
@@ -683,8 +734,8 @@ static const lv_font_fmt_txt_cmap_t cmaps[] =
         .unicode_list = NULL, .glyph_id_ofs_list = NULL, .list_length = 0, .type = LV_FONT_FMT_TXT_CMAP_FORMAT0_TINY
     },
     {
-        .range_start = 176, .range_length = 8036, .glyph_id_start = 96,
-        .unicode_list = unicode_list_1, .glyph_id_ofs_list = NULL, .list_length = 3, .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY
+        .range_start = 176, .range_length = 9713, .glyph_id_start = 96,
+        .unicode_list = unicode_list_1, .glyph_id_ofs_list = NULL, .list_length = 11, .type = LV_FONT_FMT_TXT_CMAP_SPARSE_TINY
     }
 };
 

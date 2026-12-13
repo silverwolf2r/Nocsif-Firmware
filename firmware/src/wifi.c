@@ -75,6 +75,7 @@
 #include <errno.h>
 #include <unistd.h>         /* close — the link check's raw ICMP socket */
 #include "memdiag.h"        /* nocsif_memdiag_extmem_* — web surface bring-up allocates PSRAM-first */
+#include "signin.h"         /* sign-in page check on every join (captive portals, both modes)   */
 void nocsif_jpeg_mem_internal(bool on);    /* jpeg_mem.c: encoder working set internal-first (Travel Router mode) */
 bool nocsif_jpeg_mem_internal_on(void);
 
@@ -139,6 +140,7 @@ typedef enum {
     CMD_GOT_IP,                                                 /* IP_EVENT_STA_GOT_IP, deferred off the sys_evt task */
     CMD_LINK_LOST,                                              /* WIFI_EVENT_STA_DISCONNECTED (reason in arg), same */
     CMD_REJOIN,                                                 /* drop + re-join the current network (bridge `wifi a=rejoin`) */
+    CMD_TIME_RESYNC,                                            /* re-poll NTP (a sign-in page was blocking it) */
 } wifi_cmd_type_t;
 
 typedef struct {
@@ -176,12 +178,18 @@ static void clear_netinfo(void)
     n = s_gw_i ^ 1;      s_gw[n][0] = '\0';      s_gw_i = n;
 }
 
-/* ---- the published scan snapshot: lock-free, a whole buffer is published atomically ---- */
-static nocsif_wifi_ap_t  s_ap[2][WIFI_MAX_AP];
+/* ---- published scan snapshot (lock-free; a whole buffer is published atomically) ---
+ * s_ap / s_recs (and s_bcn_snap, s_portal_log below) live in PSRAM, not internal .bss: on the S3 every
+ * static byte comes out of the contiguous int-DMA run the radios need (docs/RAM-BUDGET.md "Static DRAM is
+ * the contiguous pool"). All are CPU-only, task-context tables — no DMA target, not on the promiscuous rx
+ * path (s_bcn / s_omit, which are, stay internal), not an NVS destination. wifi_tables_alloc() runs once
+ * in nocsif_wifi_init, before the worker / esp_timer / httpd users exist; kept for the session. A NULL
+ * table (PSRAM exhausted at boot) degrades to an empty list at each site. */
+static nocsif_wifi_ap_t (*s_ap)[WIFI_MAX_AP];   /* PSRAM [2][WIFI_MAX_AP] */
 static int               s_ap_cnt[2];
 static volatile int      s_ap_i;
 static volatile uint32_t s_scan_gen;
-static wifi_ap_record_t  s_recs[WIFI_MAX_AP];   /* worker-side scratch space used while retrieving scan records */
+static wifi_ap_record_t *s_recs;                /* PSRAM [WIFI_MAX_AP]: worker scratch for record retrieval */
 
 /* ---- module state ---- */
 static TaskHandle_t   s_task;
@@ -409,8 +417,8 @@ static char               s_portal_logpath[64];         /* resolved on the httpd
 static volatile uint32_t  s_portal_hits;
 static volatile uint32_t  s_portal_gen;
 static portMUX_TYPE       s_portal_mux = portMUX_INITIALIZER_UNLOCKED;
-static char               s_portal_log[PORTAL_LOG_MAX][PORTAL_LOG_LINE];
-static int                s_portal_log_head;            /* the ring's write index */
+static char             (*s_portal_log)[PORTAL_LOG_LINE];  /* PSRAM [PORTAL_LOG_MAX] (wifi_tables_alloc) */
+static int                s_portal_log_head;            /* ring write index                     */
 static int                s_portal_log_cnt;
 
 /* §4.8a Web remote (the "companion" surface): mDNS `nocsif.local` + a routed esp_http_server (its OWN
@@ -630,6 +638,7 @@ typedef struct {
     int8_t   rssi;
     uint8_t  sec;                   /* a nocsif_wifi_sec_t value */
     uint16_t frames;
+    uint16_t seq;                   /* wrapping per-frame sequence (Signal Hunt change-detect) */
     int64_t  last_us;
     char     vendor[12];
 } mon_ap_t;
@@ -652,8 +661,10 @@ typedef struct {
     uint8_t  mac[6];
     uint8_t  bssid[6];              /* the AP this station is talking to; all-zero if none */
     uint8_t  channel;
-    int8_t   rssi;
-    uint16_t frames;
+    int8_t   rssi;                  /* the station's OWN signal (frames it sent) once heard */
+    uint16_t frames;                /* either direction, saturating (display)              */
+    uint16_t seq;                   /* wrapping count of frames the STATION transmitted     */
+    int64_t  tx_last_us;            /* when the station itself last transmitted (0 = never) */
     int64_t  last_us;
     char     vendor[12];
 } mon_sta_t;
@@ -668,6 +679,7 @@ typedef struct {
     char     ssid[WIFI_SSID_MAX];   /* "" means a broadcast/wildcard probe */
     int8_t   rssi;
     uint16_t count;
+    uint16_t seq;                   /* wrapping per-probe sequence (Signal Hunt change-detect) */
     int64_t  last_us;
     char     vendor[12];
     uint8_t  channel;               /* rx channel last seen on (channel-lock when hunting) */
@@ -789,8 +801,8 @@ int         nocsif_wifi_ap_count(void)    { return s_ap_cnt[s_ap_i]; }
 
 bool nocsif_wifi_ap_get(int idx, nocsif_wifi_ap_t *out)
 {
-    int i = s_ap_i;                       /* sample once, so the buffer and its count agree */
-    if (out == NULL || idx < 0 || idx >= s_ap_cnt[i]) {
+    int i = s_ap_i;                       /* sample once: the buffer + its count agree */
+    if (out == NULL || s_ap == NULL || idx < 0 || idx >= s_ap_cnt[i]) {
         return false;
     }
     *out = s_ap[i][idx];
@@ -1255,6 +1267,7 @@ static bool post_from_event(const wifi_cmd_t *c)
 static int64_t s_lh_last_heal_us;          /* link check: when it last re-joined the station (defined with the check below) */
 static void do_link_lost(uint8_t reason)
 {
+    nocsif_signin_link_down();             /* this link's sign-in state is over (cheap) */
     if (!s_want_connect) {                 /* a deliberate disconnect — don't retry */
         refresh_strings();
         return;
@@ -1700,6 +1713,7 @@ static void do_got_ip(const esp_netif_ip_info_t *info)
     start_time_sync();                      /* NTP: set the system clock (WireGuard/TLS) + feed the RTC */
     refresh_strings();
     s_join_state = NOCSIF_WIFI_JOIN_CONNECTED;   /* last: "Done" only once the address + detail line are readable */
+    nocsif_signin_link_up();                /* is there a sign-in page in the way? (arms a timer; cheap) */
 }
 
 /* IP_EVENT_STA_GOT_IP runs on the esp_event default-loop task ("sys_evt"), whose stack is
@@ -2071,10 +2085,15 @@ static void do_scan_done(void)
     uint16_t num = 0;
     esp_wifi_scan_get_ap_num(&num);
     uint16_t want = (num > WIFI_MAX_AP) ? WIFI_MAX_AP : num;
-    esp_err_t e = esp_wifi_scan_get_ap_records(&want, s_recs);   /* frees the internal record list */
-    if (e != ESP_OK) {
-        ESP_LOGW(TAG, "scan_get_ap_records: %s", esp_err_to_name(e));
+    if (s_recs == NULL || s_ap == NULL) {     /* PSRAM tables missing (boot alloc failed): empty list */
+        esp_wifi_clear_ap_list();             /* still free the driver's internal list */
         want = 0;
+    } else {
+        esp_err_t e = esp_wifi_scan_get_ap_records(&want, s_recs);   /* frees the internal list */
+        if (e != ESP_OK) {
+            ESP_LOGW(TAG, "scan_get_ap_records: %s", esp_err_to_name(e));
+            want = 0;
+        }
     }
 
     /* Sorts by RSSI descending, then dedups by SSID keeping the strongest entry, writing into the back buffer. */
@@ -2742,6 +2761,7 @@ static void ap_upsert(const uint8_t bssid[6], const char *ssid, bool hidden,
     a->rssi    = rssi;
     a->sec     = sec;
     if (a->frames < 0xFFFF) a->frames++;
+    a->seq++;                                       /* wraps — never freezes the hunt's change-detect */
     a->last_us = ts;
     memcpy(a->vendor, vendor, sizeof a->vendor);
     if (s_mon_ap_ie && ie && ie_len > 0) {          /* keep the raw IE bytes for the detail decoder */
@@ -2755,7 +2775,7 @@ static void ap_upsert(const uint8_t bssid[6], const char *ssid, bool hidden,
 
 /* Inserts or updates one station in the table; runs on the parser task. Same first-seen/stalest-evict pattern as ap_upsert; the short spinlock only touches the table. */
 static void sta_upsert(const uint8_t mac[6], const uint8_t bssid[6],
-                       uint8_t channel, int8_t rssi, int64_t ts)
+                       uint8_t channel, int8_t rssi, int64_t ts, bool tx)
 {
     if (!s_mon_sta) return;                         /* PSRAM table not allocated (parser not armed) */
     if (nocsif_wifi_omit_contains(mac)) return;     /* omitted — never enters the station table */
@@ -2783,12 +2803,24 @@ static void sta_upsert(const uint8_t mac[6], const uint8_t bssid[6],
         n->used = true;
         memcpy(n->mac, mac, 6);
         n->frames = 0;
+        n->seq = 0; n->tx_last_us = 0;
         structural = true;
     }
     mon_sta_t *st = &s_mon_sta[idx];
     if (bssid) memcpy(st->bssid, bssid, 6);
     st->channel = channel;
-    st->rssi    = rssi;
+    /* RSSI belongs to the TRANSMITTER of the frame. A station->AP frame (tx) measures the station; an
+     * AP->station frame measures the AP. Recording both here made a pinned client's "signal" mostly the
+     * router's (downlink usually outnumbers uplink), so Signal Hunt pointed at the router. Only the
+     * station's own frames set its RSSI + seq + tx time; downlink keeps it listed/alive and seeds a
+     * placeholder RSSI for the Clients list only, until the first uplink frame is heard. */
+    if (tx) {
+        st->rssi = rssi;
+        st->seq++;                                  /* wraps — Signal Hunt's new-reading detector */
+        st->tx_last_us = ts;
+    } else if (st->tx_last_us == 0) {
+        st->rssi = rssi;                            /* no uplink yet: list placeholder (AP's signal) */
+    }
     if (st->frames < 0xFFFF) st->frames++;
     st->last_us = ts;
     memcpy(st->vendor, vendor, sizeof st->vendor);
@@ -2832,6 +2864,7 @@ static void probe_upsert(const uint8_t mac[6], const char *ssid, int8_t rssi, in
     mon_probe_t *pr = &s_mon_probe[idx];
     pr->rssi = rssi;
     if (pr->count < 0xFFFF) pr->count++;
+    pr->seq++;                                      /* wraps — never freezes the hunt's change-detect */
     pr->last_us = ts;
     pr->channel = channel;
     memcpy(pr->vendor, vendor, sizeof pr->vendor);
@@ -2863,7 +2896,7 @@ static void parse_data_frame(const cap_slot_t *s, const uint8_t *d)
     if (allzero)                   return;
     if (memcmp(sta, bssid, 6) == 0) return;         /* the AP itself is never recorded as a station */
 
-    sta_upsert(sta, bssid, s->channel, s->rssi, s->ts_us);
+    sta_upsert(sta, bssid, s->channel, s->rssi, s->ts_us, tods);   /* tods here == the station transmitted */
 }
 
 /* Decodes a probe request (management subtype 4): addr2 is the
@@ -4414,15 +4447,14 @@ static int beacon_enabled_count(void)
     return c;
 }
 
-/* Emits one beacon for each enabled SSID, on the esp_timer task, off the
- * LVGL task. Snapshots the enabled entries under the lock into a static
- * scratch buffer (the esp_timer task is single-threaded), then transmits
- * outside the lock — the spinlock is never held across an
- * esp_wifi_80211_tx call. */
-static bcn_entry_t s_bcn_snap[BCN_MAX];
+/* Emit one beacon for each ENABLED SSID (esp_timer task, off the LVGL task). Snapshots the enabled
+ * entries under the lock into a scratch (esp_timer task is single-threaded), then transmits
+ * off-lock — never holding the spinlock across esp_wifi_80211_tx. The scratch is PSRAM (wifi_tables_alloc;
+ * a CPU copy only — the frame itself is built in the internal stack buffer f[]). */
+static bcn_entry_t *s_bcn_snap;                 /* PSRAM [BCN_MAX] */
 static void beacon_tx_fire(void)
 {
-    if (!s_bcn_active || !s_mon_active) {
+    if (!s_bcn_active || !s_mon_active || s_bcn_snap == NULL) {
         return;
     }
     int m = 0;
@@ -6960,9 +6992,11 @@ static void portal_log_request(httpd_req_t *req, const char *method, const char 
              (extra && extra[0]) ? " " : "", (extra && extra[0]) ? extra : "");
 
     portENTER_CRITICAL(&s_portal_mux);
-    snprintf(s_portal_log[s_portal_log_head], PORTAL_LOG_LINE, "%s", line);
-    s_portal_log_head = (s_portal_log_head + 1) % PORTAL_LOG_MAX;
-    if (s_portal_log_cnt < PORTAL_LOG_MAX) s_portal_log_cnt++;
+    if (s_portal_log) {                                 /* PSRAM ring; NULL = UI list stays empty */
+        snprintf(s_portal_log[s_portal_log_head], PORTAL_LOG_LINE, "%s", line);
+        s_portal_log_head = (s_portal_log_head + 1) % PORTAL_LOG_MAX;
+        if (s_portal_log_cnt < PORTAL_LOG_MAX) s_portal_log_cnt++;
+    }
     portEXIT_CRITICAL(&s_portal_mux);
     s_portal_hits++;
     s_portal_gen++;
@@ -7183,6 +7217,7 @@ bool nocsif_wifi_mon_ap_get(int idx, nocsif_wifi_mon_ap_t *out)
     out->rssi     = tmp.rssi;
     out->security = tmp.sec;
     out->frames   = tmp.frames;
+    out->seq      = tmp.seq;
     memcpy(out->vendor, tmp.vendor, sizeof out->vendor);
     int64_t age = esp_timer_get_time() - tmp.last_us;
     out->age_ms = age > 0 ? (uint32_t)(age / 1000) : 0;
@@ -7430,9 +7465,17 @@ bool nocsif_wifi_mon_sta_get(int idx, nocsif_wifi_mon_sta_t *out)
     out->channel = tmp.channel;
     out->rssi    = tmp.rssi;
     out->frames  = tmp.frames;
+    out->seq     = tmp.seq;
     memcpy(out->vendor, tmp.vendor, sizeof out->vendor);
-    int64_t age = esp_timer_get_time() - tmp.last_us;
+    int64_t now_us = esp_timer_get_time();
+    int64_t age = now_us - tmp.last_us;
     out->age_ms = age > 0 ? (uint32_t)(age / 1000) : 0;
+    if (tmp.tx_last_us == 0) {
+        out->tx_age_ms = UINT32_MAX;                  /* only ever heard as a receiver (AP->station) */
+    } else {
+        int64_t ta = now_us - tmp.tx_last_us;
+        out->tx_age_ms = ta > 0 ? (uint32_t)(ta / 1000) : 0;
+    }
     return true;
 }
 
@@ -7470,6 +7513,7 @@ bool nocsif_wifi_mon_probe_get(int idx, nocsif_wifi_mon_probe_t *out)
     memcpy(out->ssid, tmp.ssid, sizeof out->ssid);
     out->rssi  = tmp.rssi;
     out->count = tmp.count;
+    out->seq   = tmp.seq;
     memcpy(out->vendor, tmp.vendor, sizeof out->vendor);
     out->channel = tmp.channel;
     int64_t age = esp_timer_get_time() - tmp.last_us;
@@ -7718,6 +7762,9 @@ static void wifi_task(void *arg)
                 do_reconnect();
             }
             break;
+        case CMD_TIME_RESYNC:
+            if (s_connected) start_time_sync();
+            break;
         }
     }
 }
@@ -7847,6 +7894,19 @@ const char *nocsif_wifi_wep_tag_str(void)
     return b;
 }
 
+/* Cold CPU-only tables -> PSRAM, once, before any worker / timer / httpd user exists (see s_ap). */
+static void wifi_tables_alloc(void)
+{
+    if (s_ap == NULL)         s_ap         = heap_caps_calloc(2, sizeof *s_ap, MALLOC_CAP_SPIRAM);
+    if (s_recs == NULL)       s_recs       = heap_caps_calloc(WIFI_MAX_AP, sizeof *s_recs, MALLOC_CAP_SPIRAM);
+    if (s_bcn_snap == NULL)   s_bcn_snap   = heap_caps_calloc(BCN_MAX, sizeof *s_bcn_snap, MALLOC_CAP_SPIRAM);
+    if (s_portal_log == NULL) s_portal_log = heap_caps_calloc(PORTAL_LOG_MAX, sizeof *s_portal_log, MALLOC_CAP_SPIRAM);
+    if (!s_ap || !s_recs || !s_bcn_snap || !s_portal_log) {
+        ESP_LOGE(TAG, "PSRAM table alloc failed (ap %p recs %p bcn %p plog %p) - those lists stay empty",
+                 (void *)s_ap, (void *)s_recs, (void *)s_bcn_snap, (void *)s_portal_log);
+    }
+}
+
 esp_err_t nocsif_wifi_init(void)
 {
     if (s_task != NULL) {
@@ -7863,6 +7923,7 @@ esp_err_t nocsif_wifi_init(void)
     load_saved();               /* prime the saved-profile list (migrates the legacy slot) */
     ap_cfg_ensure_loaded();     /* prime the software-AP config (SSID/channel/hidden) */
     omit_load();                /* prime the omit list before any parsing feeds the tables */
+    wifi_tables_alloc();        /* scan snapshot / record scratch / beacon + portal-log tables -> PSRAM */
     if (s_mon_ap_ie == NULL) {  /* raw-IE store in PSRAM (off the scarce internal pool) */
         s_mon_ap_ie = heap_caps_calloc(MON_AP_MAX, sizeof(mon_ap_ie_t), MALLOC_CAP_SPIRAM);
         if (s_mon_ap_ie == NULL) ESP_LOGW(TAG, "raw-IE store alloc failed — detail shows no raw IEs");
@@ -7883,10 +7944,11 @@ esp_err_t nocsif_wifi_init(void)
         ESP_LOGE(TAG, "failed to create command queue");
         return ESP_ERR_NO_MEM;
     }
-    /* Priority is below the UI/system tasks; the event handlers do the
-     * reactive work, so the worker mostly just blocks on its queue. Not
-     * subscribed to the task watchdog, since there's no unbounded spin here. */
-    if (xTaskCreate(wifi_task, "wifi", 4096, NULL, 4, &s_task) != pdPASS) {
+    /* Priority below the UI/system tasks; the event handlers do the reactive work, so the
+     * worker mostly blocks on the queue. Not Task-WDT-subscribed (no unbounded spin).
+     * 5120, internal: on-task NVS (settings gets/sets) rules out a PSRAM stack, and at 4096 `mem a=stacks`
+     * measured a high-water mark of only 292 B free (2026-11-27) — one deeper call chain from overflow. */
+    if (xTaskCreate(wifi_task, "wifi", 5120, NULL, 4, &s_task) != pdPASS) {
         ESP_LOGE(TAG, "failed to create wifi worker task");
         vQueueDelete(s_q);
         s_q = NULL;
@@ -7934,6 +7996,7 @@ void nocsif_wifi_request_connect(const char *ssid, const char *pass)
 }
 void nocsif_wifi_request_disconnect(void)     { post(CMD_DISCONNECT, NULL, NULL); }
 void nocsif_wifi_request_rejoin(void)         { post(CMD_REJOIN, NULL, NULL); }
+void nocsif_wifi_request_time_resync(void)    { post(CMD_TIME_RESYNC, NULL, NULL); }
 void nocsif_wifi_request_forget(void)         { post(CMD_FORGET, NULL, NULL); }
 
 void nocsif_wifi_request_reconnect(void)
@@ -8161,7 +8224,7 @@ bool nocsif_wifi_portal_log_get(int idx, char *out, size_t len)
 {
     bool ok = false;
     portENTER_CRITICAL(&s_portal_mux);
-    if (idx >= 0 && idx < s_portal_log_cnt) {           /* idx 0 is the newest */
+    if (s_portal_log && idx >= 0 && idx < s_portal_log_cnt) {   /* idx 0 = newest */
         int slot = (s_portal_log_head - 1 - idx + PORTAL_LOG_MAX * 2) % PORTAL_LOG_MAX;
         if (out && len) { snprintf(out, len, "%s", s_portal_log[slot]); }
         ok = true;

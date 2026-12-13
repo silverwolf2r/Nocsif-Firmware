@@ -71,10 +71,16 @@ void nocsif_nav_back(void);
 typedef bool (*nocsif_back_hook_t)(void);
 void nocsif_nav_set_back_hook(lv_obj_t *scr, nocsif_back_hook_t hook);
 
-/* Marks a screen root as pinned, so nocsif_nav_back() will not free it when it's
- * popped. Use this for screens that own lv_timers or other live state (e.g. the USB
- * action screen) that needs to keep running after the user navigates away. Home
- * (stack index 0) is never popped anyway, so pinning it too is just extra safety. */
+/* Opt a scaffolded screen OUT of swipe-to-back: a swipe-right on it is ignored, so the ONLY way back
+ * is the corner arrow (a CLICK, unaffected). Used by the NFC read screens, where a tag pressed to the
+ * antenna can drag as a swipe and pop the screen mid-read. Call once at build time, after the scaffold.
+ * Idempotent; the flag dies with the screen. LVGL task only. */
+void nocsif_nav_disable_swipe_back(lv_obj_t *scr);
+
+/* Pin a screen root so nocsif_nav_back does NOT free it when popped. Use for
+ * screens that own lv_timers or live state (e.g. the USB action screen), which
+ * must survive being navigated away from. Home (stack index 0) is never popped,
+ * so pinning it is belt-and-suspenders. */
 void nocsif_nav_pin(lv_obj_t *root);
 
 /* True when Home (stack index 0) is the currently active screen — i.e. the user

@@ -52,6 +52,19 @@ bool     nocsif_memdiag_fail_get(int i, nocsif_memdiag_fail_t *out);
 /* Used / free block histogram of the heaps matching `caps` (e.g. MALLOC_CAP_INTERNAL). No allocation. */
 void nocsif_memdiag_walk(uint32_t caps, nocsif_memdiag_walk_t *out);
 
+/* One heap block with its address — the int-DMA *map* (docs/RAM-BUDGET.md): which allocation sits
+ * where, so a task stack (bridge `mem a=stacks` prints each stack's start) or a boot reserve can be
+ * matched to the block holding the pool. */
+typedef struct {
+    uint32_t addr;
+    uint32_t size;
+} nocsif_memdiag_blk_t;
+
+/* The `max` largest blocks of at least `min_size` bytes in the heaps matching `caps` — used blocks when
+ * `used`, free blocks (the holes) otherwise — largest first. Returns how many were stored. No allocation
+ * (the heap lock is held while walking: `out` must already exist, e.g. a PSRAM buffer). */
+int nocsif_memdiag_blocks(uint32_t caps, bool used, uint32_t min_size, nocsif_memdiag_blk_t *out, int max);
+
 /* malloc() requests below `limit` bytes try internal RAM first (the rest PSRAM first). */
 void   nocsif_memdiag_extmem_set(size_t limit);
 size_t nocsif_memdiag_extmem_get(void);

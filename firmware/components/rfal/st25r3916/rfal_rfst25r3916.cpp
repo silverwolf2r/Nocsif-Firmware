@@ -37,6 +37,9 @@
 
 #include "rfal_rfst25r3916.h"
 
+#include "esp_timer.h"   /* W5-E2d: on-air turnaround timestamp for the bare-metal {at} reply */
+#include "esp_cpu.h"     /* W5-E2d: esp_cpu_get_cycle_count — FDT-window tight-spin budget      */
+
 /*******************************************************************************/
 RfalRfST25R3916Class::RfalRfST25R3916Class(SPIClass *spi, int cs_pin, int int_pin, uint32_t spi_speed)
   : dev_i2c(NULL), dev_spi(spi), cs_pin(cs_pin), int_pin(int_pin), spi_speed(spi_speed)
@@ -1117,14 +1120,23 @@ void RfalRfST25R3916Class::rfalErrorHandling(void)
 
 
 /*******************************************************************************/
+/* W5-E2d iter-4: while true, rfalCleanupTransceive() leaves the ISO14443A_NFC parity bits as the last
+ * prepare set them (manual, for the emu replies) instead of restoring auto — so the {at}/READ fast
+ * replies can skip the parity-RMW burst. Bracketed tightly around a Classic emu session. */
+static bool s_emuParityHold = false;
+
 void RfalRfST25R3916Class::rfalCleanupTransceive(void)
 {
   /*******************************************************************************/
   /* Transceive flags                                                            */
   /*******************************************************************************/
 
-  /* Restore default settings on NFCIP1 mode, Receiving parity + CRC bits and manual Tx Parity*/
-  st25r3916ClrRegisterBits(ST25R3916_REG_ISO14443A_NFC, (ST25R3916_REG_ISO14443A_NFC_no_tx_par | ST25R3916_REG_ISO14443A_NFC_no_rx_par | ST25R3916_REG_ISO14443A_NFC_nfc_f0));
+  /* Restore default settings on NFCIP1 mode, Receiving parity + CRC bits and manual Tx Parity.
+   * W5-E2d iter-4: during a Classic emu session the parity bits are HELD (s_emuParityHold) so the
+   * FDT-critical {at}/READ replies can skip re-applying them — see rfalEmuParityHold(). */
+  if (!s_emuParityHold) {
+    st25r3916ClrRegisterBits(ST25R3916_REG_ISO14443A_NFC, (ST25R3916_REG_ISO14443A_NFC_no_tx_par | ST25R3916_REG_ISO14443A_NFC_no_rx_par | ST25R3916_REG_ISO14443A_NFC_nfc_f0));
+  }
 
   /* Restore AGC enabled */
   st25r3916SetRegisterBits(ST25R3916_REG_RX_CONF2, ST25R3916_REG_RX_CONF2_agc_en);
@@ -1245,6 +1257,246 @@ void RfalRfST25R3916Class::rfalPrepareTransceive(void)
   /* Clear FIFO status local copy */
   rfalFIFOStatusClear();
 }
+
+/* W5-E2d: ST25R3916 SPI access-mode bits (local #defines in st25r3916_com.cpp, not exported). Mirrored
+ * here for the raw {at} arm below — kept in step with that file. */
+namespace {
+constexpr uint8_t kStWriteMode = (0U << 6);   /* 0x00 */
+constexpr uint8_t kStReadMode  = (1U << 6);   /* 0x40 */
+constexpr uint8_t kStCmdMode   = (3U << 6);   /* 0xC0 */
+constexpr uint8_t kStFifoLoad  = 0x80U;
+
+/* One bare-metal CS-framed SPI burst: addr/cmd byte(s) + payload in a SINGLE in-place full-duplex
+ * transfer (SPIClass::transfer -> nocsif_bm_xfer in fast mode). Versus the st25r3916 com helpers this
+ * drops (a) the second per-op transfer (they clock the address byte and the data in two bursts, each
+ * paying the GPSPI3 config overhead) and (b) the finish-lambda ProcessInterrupts tail. CS is caller-
+ * driven exactly as the com helpers drive it (digitalWrite around the transfer). Caller must already
+ * hold the bus in fast mode and must NOT use this for IRQ-status reads (that would desync the driver's
+ * interrupt cache — IRQ handling stays on st25r3916GetInterrupt). */
+inline void nocsifBmFramedXfer(SPIClass *spi, int cs, uint8_t *buf, size_t n)
+{
+  digitalWrite(cs, LOW);
+  spi->transfer((void *)buf, n);
+  digitalWrite(cs, HIGH);
+}
+} // namespace
+
+/* W5-E2d timing probe: raw CPU-cycle stamps at each arm-burst boundary of the last {at} fast reply.
+ * Written on the hot path (7 RSR reads, ~0.06 us total) and converted to per-segment us off the path
+ * by rfalMf1EmuLastArm(). Diagnostic only — no functional effect on the reply. */
+static uint32_t s_emuArmTs[7];
+
+/*******************************************************************************/
+/* W5-E2d — see rfal_rfst25r3916.h. Bare-metal minimal arm for the second FDT-critical card reply. */
+ReturnCode RfalRfST25R3916Class::rfalMf1EmuFastReply(const uint8_t *txBuf, uint16_t txBits,
+                                                     uint8_t *rxBuf, uint16_t rxBufBits,
+                                                     uint16_t *rxRcvdBits, uint32_t flags,
+                                                     uint32_t fwt, bool preArmed, int64_t *tTxIssuedUs)
+{
+  if ((txBuf == NULL) || (txBits == 0U)) {
+    return ERR_PARAM;
+  }
+  s_emuArmTs[0] = esp_cpu_get_cycle_count();
+
+  /* Same interrupt set rfalPrepareTransceive() enables for a 14443A transceive; the preceding nonce
+   * transceive already enabled it (plus the listen-mode EOF/WU_F extras) and nothing since disabled it,
+   * so we only CLEAR the stale TXE/RXE from that exchange — no EnableInterrupts op in the hot path. */
+  const uint32_t maskInterrupts = (ST25R3916_IRQ_MASK_FWL  | ST25R3916_IRQ_MASK_TXE  |
+                                   ST25R3916_IRQ_MASK_RXS  | ST25R3916_IRQ_MASK_RXE  |
+                                   ST25R3916_IRQ_MASK_PAR  | ST25R3916_IRQ_MASK_CRC  |
+                                   ST25R3916_IRQ_MASK_ERR1 | ST25R3916_IRQ_MASK_ERR2 |
+                                   ST25R3916_IRQ_MASK_NRE);
+
+  /* Stage the RX side of the transceive context so, once our TXE fires, the standard FSM receives the
+   * reader's follow-up frame exactly as a full transceive would (same rxBuf, flags, FWT). */
+  gRFAL.TxRx.ctx.txBuf     = (uint8_t *)txBuf;
+  gRFAL.TxRx.ctx.txBufLen  = txBits;
+  gRFAL.TxRx.ctx.rxBuf     = rxBuf;
+  gRFAL.TxRx.ctx.rxBufLen  = rxBufBits;
+  gRFAL.TxRx.ctx.rxRcvdLen = rxRcvdBits;
+  gRFAL.TxRx.ctx.flags     = flags;
+  gRFAL.TxRx.ctx.fwt       = fwt;
+  if (rxRcvdBits != NULL) {
+    *rxRcvdBits = 0U;
+  }
+
+  /* --- minimal arm: only the state the nonce transceive did NOT leave ready for this reply --- */
+
+  /* Clear stale IRQs (TXE/RXE of the finished {nr}{ar} exchange) so TX_WAIT_TXE waits for OUR TXE. */
+  (void)st25r3916GetInterrupt(maskInterrupts);
+  s_emuArmTs[1] = esp_cpu_get_cycle_count();
+
+  /* Passive listen: CLEAR_FIFO, never STOP (STOP would halt the FDT-listen timer). Mirrors the
+   * rfalPrepareTransceive() listen branch. Drops the {nr}{ar} bytes still in the shared FIFO.
+   * W5-E2d: issued raw (one CS-framed burst, no ProcessInterrupts tail). */
+  {
+    uint8_t c = (uint8_t)(ST25R3916_CMD_CLEAR_FIFO | kStCmdMode);
+    nocsifBmFramedXfer(dev_spi, cs_pin, &c, 1U);
+  }
+  s_emuArmTs[2] = esp_cpu_get_cycle_count();
+
+  /* Re-apply manual (encrypted) parity ONLY when not pre-armed. W5-E2d iter-4: in a Classic emu session
+   * the parity bits are held across the whole exchange (rfalEmuParityHold keeps rfalCleanupTransceive from
+   * restoring auto parity), and the nonce reply is sent in the same manual-parity framing, so for the {at}
+   * reply the register is already correct — skipping this read+write (the fattest ~16 us of the arm) drops
+   * the {at} turnaround under the 86.4 us FDT grid. The READ replies (different length) pass preArmed=false
+   * and still set it; with the hold active that is a cheap confirm, but kept for the length/flag generality. */
+  if (!preArmed) {
+    uint8_t nfcReg = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par_off |
+                               ST25R3916_REG_ISO14443A_NFC_no_rx_par_off |
+                               ST25R3916_REG_ISO14443A_NFC_nfc_f0_off);
+    if ((flags & (uint32_t)RFAL_TXRX_FLAGS_NFCIP1_ON) != 0U) {
+      nfcReg |= ST25R3916_REG_ISO14443A_NFC_nfc_f0;
+    }
+    if ((flags & (uint32_t)RFAL_TXRX_FLAGS_PAR_RX_KEEP) != 0U) {
+      nfcReg |= ST25R3916_REG_ISO14443A_NFC_no_rx_par;
+    }
+    if ((flags & (uint32_t)RFAL_TXRX_FLAGS_PAR_TX_NONE) != 0U) {
+      nfcReg |= ST25R3916_REG_ISO14443A_NFC_no_tx_par;
+    }
+    const uint8_t mask = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par |
+                                   ST25R3916_REG_ISO14443A_NFC_no_rx_par |
+                                   ST25R3916_REG_ISO14443A_NFC_nfc_f0);
+    uint8_t rd[2] = { (uint8_t)(ST25R3916_REG_ISO14443A_NFC | kStReadMode), 0x00U };
+    nocsifBmFramedXfer(dev_spi, cs_pin, rd, 2U);            /* rd[1] = current register value */
+    uint8_t wr[2] = { (uint8_t)(ST25R3916_REG_ISO14443A_NFC | kStWriteMode),
+                      (uint8_t)((rd[1] & (uint8_t)~mask) | (nfcReg & mask)) };
+    nocsifBmFramedXfer(dev_spi, cs_pin, wr, 2U);
+  }
+  s_emuArmTs[3] = esp_cpu_get_cycle_count();
+
+  rfalFIFOStatusClear();
+
+  /* The {at} reply (<= a few bytes) fits the 512-byte FIFO in one load, so bytesWritten == bytesTotal
+   * and the FSM goes straight to TX_WAIT_TXE (no FIFO-reload / WL handling). */
+  gRFAL.fifo.expWL        = RFAL_FIFO_OUT_WL;
+  gRFAL.fifo.bytesTotal   = (uint16_t)rfalCalcNumBytes(txBits);
+  gRFAL.fifo.bytesWritten = gRFAL.fifo.bytesTotal;
+
+  /* Set bit count raw: NUM_TX_BYTES1@0x22=hi, NUM_TX_BYTES2@0x23=lo as one auto-increment write —
+   * byte-identical to st25r3916SetNumTxBits(txBits). W5-E2d iter-4: when pre-armed the preceding nonce
+   * reply (same kPackedShortBits framing) already left NUM_TX_BYTES at exactly this value, so skip the
+   * write — one fewer FDT-critical burst. (bytesTotal/bytesWritten above are software and always set.) */
+  if (!preArmed) {
+    uint8_t nb[3] = { (uint8_t)(ST25R3916_REG_NUM_TX_BYTES1 | kStWriteMode),
+                      (uint8_t)((txBits >> 8) & 0xFFU),
+                      (uint8_t)(txBits & 0xFFU) };
+    nocsifBmFramedXfer(dev_spi, cs_pin, nb, 3U);
+  }
+  s_emuArmTs[4] = esp_cpu_get_cycle_count();
+
+  /* Load FIFO raw: [FIFO_LOAD, payload...] in one burst. The two emulation replies ({at}=5B, READ=21B)
+   * fit one 64-byte GPSPI3 chunk; a longer frame (never on this path) falls back to the com helper. */
+  if (gRFAL.fifo.bytesWritten <= 63U) {
+    uint8_t ff[64];
+    ff[0] = kStFifoLoad;
+    (void)memcpy(&ff[1], txBuf, gRFAL.fifo.bytesWritten);
+    nocsifBmFramedXfer(dev_spi, cs_pin, ff, (size_t)gRFAL.fifo.bytesWritten + 1U);
+  } else {
+    st25r3916WriteFifo(txBuf, gRFAL.fifo.bytesWritten);
+  }
+  s_emuArmTs[5] = esp_cpu_get_cycle_count();
+
+  /* --- fire (manual CRC: the frame carries no CRC, matching CRC_TX_MANUAL). Raw, then timestamp the
+   * instant the TRANSMIT command byte has clocked out — the true {at} on-air turnaround point. --- */
+  {
+    uint8_t t = (uint8_t)(ST25R3916_CMD_TRANSMIT_WITHOUT_CRC | kStCmdMode);
+    nocsifBmFramedXfer(dev_spi, cs_pin, &t, 1U);
+  }
+  s_emuArmTs[6] = esp_cpu_get_cycle_count();
+  if (tTxIssuedUs != NULL) {
+    *tTxIssuedUs = esp_timer_get_time();
+  }
+
+  /* Hand to the proven RX FSM: wait our TXE, then RX the reader's follow-up and clean up. */
+  gRFAL.state       = RFAL_STATE_TXRX;
+  gRFAL.TxRx.state  = RFAL_TXRX_STATE_TX_WAIT_TXE;
+  gRFAL.TxRx.status = ERR_BUSY;
+
+  /* Tight, no-yield spin for the FDT window — same budget as the responder's fast-mode transceiveBits
+   * poll (rfal_mf1.cpp): a reader that walks away can't hang the worker while it owns the bus. */
+  const uint32_t t0     = esp_cpu_get_cycle_count();
+  const uint32_t budget = 240U * 12000U;   /* ~12 ms @ 240 MHz */
+  ReturnCode     err    = ERR_BUSY;
+  do {
+    rfalWorker();
+    err = rfalGetTransceiveStatus();
+    if (err != ERR_BUSY) {
+      return err;
+    }
+  } while ((esp_cpu_get_cycle_count() - t0) < budget);
+  return ERR_TIMEOUT;
+}
+
+/*******************************************************************************/
+/* W5-E2d probe: convert the last arm's cycle stamps into 6 per-burst microsecond deltas. Off the hot
+ * path. CPU runs at 240 MHz on this target (esp_cpu_get_cycle_count ticks at the core clock). */
+void RfalRfST25R3916Class::rfalMf1EmuLastArm(uint16_t out[6])
+{
+  if (out == NULL) {
+    return;
+  }
+  for (int i = 0; i < 6; i++) {
+    const uint32_t d  = s_emuArmTs[i + 1] - s_emuArmTs[i];   /* wrap-safe unsigned delta */
+    const uint32_t us = d / 240U;
+    out[i] = (uint16_t)(us > 65535U ? 65535U : us);
+  }
+}
+
+/*******************************************************************************/
+/* W5-E2d iter-4 — hold / release the manual-parity register state across a Classic emu session. On
+ * release, restore auto parity once so the listen-mode hardware anticollision answers with standard
+ * parity. See rfal_rfst25r3916.h. */
+void RfalRfST25R3916Class::rfalEmuParityHold(bool on)
+{
+  s_emuParityHold = on;
+  if (!on) {
+    st25r3916ClrRegisterBits(ST25R3916_REG_ISO14443A_NFC,
+                             (ST25R3916_REG_ISO14443A_NFC_no_tx_par |
+                              ST25R3916_REG_ISO14443A_NFC_no_rx_par |
+                              ST25R3916_REG_ISO14443A_NFC_nfc_f0));
+  }
+}
+
+/*******************************************************************************/
+/* W5-E2d iter-5 — pre-arm the {at} reply DURING the nonce's {nr}{ar} RX wait. The two register writes
+ * the {at} fast path would otherwise do on the FDT-critical path (the ~16 us parity read-modify-write
+ * and the NUM_TX_BYTES write) are moved here, into the ~hundreds-of-us idle gap after our nonce TX has
+ * clocked out and before the reader's {nr}{ar} arrives. Byte-identical to rfalMf1EmuFastReply()'s
+ * non-preArmed parity+numTx bursts, so with rfalEmuParityHold() keeping these from being restored, the
+ * {at} reply (preArmed) can skip both. txBits/flags are the {at} reply's (kPackedShortBits/kFlagsEncTx).
+ * Bare-metal (fast mode held); called serially between rfalWorker() passes, never during our own TX. */
+void RfalRfST25R3916Class::rfalEmuPreArmAtReply(uint16_t txBits, uint32_t flags)
+{
+  /* (a) manual (encrypted) parity per the {at} flags — mirrors rfalMf1EmuFastReply()'s parity block. */
+  uint8_t nfcReg = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par_off |
+                             ST25R3916_REG_ISO14443A_NFC_no_rx_par_off |
+                             ST25R3916_REG_ISO14443A_NFC_nfc_f0_off);
+  if ((flags & (uint32_t)RFAL_TXRX_FLAGS_NFCIP1_ON) != 0U) {
+    nfcReg |= ST25R3916_REG_ISO14443A_NFC_nfc_f0;
+  }
+  if ((flags & (uint32_t)RFAL_TXRX_FLAGS_PAR_RX_KEEP) != 0U) {
+    nfcReg |= ST25R3916_REG_ISO14443A_NFC_no_rx_par;
+  }
+  if ((flags & (uint32_t)RFAL_TXRX_FLAGS_PAR_TX_NONE) != 0U) {
+    nfcReg |= ST25R3916_REG_ISO14443A_NFC_no_tx_par;
+  }
+  const uint8_t mask = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par |
+                                 ST25R3916_REG_ISO14443A_NFC_no_rx_par |
+                                 ST25R3916_REG_ISO14443A_NFC_nfc_f0);
+  uint8_t rd[2] = { (uint8_t)(ST25R3916_REG_ISO14443A_NFC | kStReadMode), 0x00U };
+  nocsifBmFramedXfer(dev_spi, cs_pin, rd, 2U);                /* rd[1] = current register value */
+  uint8_t wr[2] = { (uint8_t)(ST25R3916_REG_ISO14443A_NFC | kStWriteMode),
+                    (uint8_t)((rd[1] & (uint8_t)~mask) | (nfcReg & mask)) };
+  nocsifBmFramedXfer(dev_spi, cs_pin, wr, 2U);
+
+  /* (b) NUM_TX_BYTES = txBits — mirrors rfalMf1EmuFastReply()'s numTx write (NUM_TX_BYTES1@hi,2@lo). */
+  uint8_t nb[3] = { (uint8_t)(ST25R3916_REG_NUM_TX_BYTES1 | kStWriteMode),
+                    (uint8_t)((txBits >> 8) & 0xFFU),
+                    (uint8_t)(txBits & 0xFFU) };
+  nocsifBmFramedXfer(dev_spi, cs_pin, nb, 3U);
+}
+
 
 /*******************************************************************************/
 void RfalRfST25R3916Class::rfalTransceiveTx(void)

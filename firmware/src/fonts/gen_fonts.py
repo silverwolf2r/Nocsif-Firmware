@@ -2,10 +2,16 @@
 """
 Regenerates the committed fonts/*.c LVGL bitmap fonts from their OFL source faces.
 
-Downloads the source TTFs into a gitignored work dir if missing, instances the
-variable Fraunces serif into static display cuts, converts each cut with
-`npx lv_font_conv` (4bpp, uncompressed, ASCII + deg/middot/en-dash), then rewrites
-the generated include guard to a plain `#include "lvgl.h"`.
+Serif = Fraunces (OFL); mono = JetBrains Mono Regular (OFL). Fraunces is variable —
+its default instance is Black/9pt, so the display cuts MUST be instanced (axes pinned)
+before conversion. Everything is 4bpp, --no-compress (no LV_USE_FONT_COMPRESSED dep),
+glyph range ASCII 0x20-0x7F plus the spec glyphs `deg 0xB0 / middot 0xB7 / en-dash 0x2013`
+and the label glyphs `± µ — … −` (both faces) / `→ ◉ ⚠` (mono only) — see RANGES below.
+
+This is the single reproducible source for the fonts/*.c committed next to it: it fetches
+the OFL sources if absent (into a gitignored work dir), instances the serif cuts, runs
+`npx lv_font_conv`, and normalizes the generated `#ifdef LV_LVGL_H_INCLUDE_SIMPLE` block
+to a plain `#include "lvgl.h"` (matches ui.c; avoids the managed-component path guard).
 
     python gen_fonts.py            # regenerate every cut in FONTS
     python gen_fonts.py serif_23   # regenerate just the named cut(s)
@@ -40,7 +46,20 @@ INSTANCES = {
     "Fraunces-Ital40":  ("Fraunces-Italic", {"opsz": 40,  "wght": 400, "SOFT": 0, "WONK": 0}),
 }
 
-RANGES = ["0x20-0x7F", "0xB0", "0xB7", "0x2013"]   # default glyph set for text cuts
+RANGES = ["0x20-0x7F", "0xB0", "0xB7", "0x2013",   # ASCII + deg + middot + en-dash
+          # Non-ASCII glyphs the UI's label strings actually use (both faces have them). Before these
+          # were added each one drew as a blank box on the watch. APPEND new codepoints at the end.
+          "0xB1",     # ± plus-minus   (LoRa omit list "±25 kHz")
+          "0xB5",     # µ micro sign   (Sub-GHz "TE (µs)")
+          "0x2014",   # — em dash      ("ready — tap Sync now", help text)
+          "0x2026",   # … ellipsis     ("Writing…", "waiting for GNSS time…")
+          "0x2212"]   # − minus sign   (LoRa alert threshold "stored as −dBm")
+# Label glyphs only the MONO face has (Fraunces has no arrows / geometric shapes / dingbats). They
+# appear only in mono captions and status lines, never in a serif title, so serif cuts skip them.
+MONO_EXTRA = ["0x2192",   # → arrow        ("track → microSD", portal "log → /sd/…")
+              "0x25C9",   # ◉ fisheye      (CW / sweep "◉ EMITTING" banner)
+              "0x26A0"]   # ⚠ warning sign (Wi-Fi twin, omit list, out-of-band notes)
+MONO_FACE = "JetBrainsMono"
 
 # Font cuts to generate: symbol -> (pixel size, source face/instance, [glyph range override])
 FONTS = {
@@ -117,16 +136,21 @@ def normalize_include(path):
 
 def build(sym):
     px, face = FONTS[sym][0], FONTS[sym][1]
-    ranges = FONTS[sym][2] if len(FONTS[sym]) > 2 else RANGES
+    if len(FONTS[sym]) > 2:
+        ranges = FONTS[sym][2]
+    else:
+        ranges = RANGES + (MONO_EXTRA if face == MONO_FACE else [])
     src = face_path(face)
+    # Relative paths (run from HERE) so the generated "Opts:" header carries no local checkout path.
+    rel = lambda p: os.path.relpath(p, HERE).replace("\\", "/")
     out = os.path.join(HERE, sym + ".c")
-    cmd = ["npx", "-y", "lv_font_conv@1.5.3", "--font", src, "--size", str(px),
+    cmd = ["npx", "-y", "lv_font_conv@1.5.3", "--font", rel(src), "--size", str(px),
            "--bpp", "4", "--format", "lvgl", "--no-compress"]
     for r in ranges:
         cmd += ["-r", r]
-    cmd += ["--lv-font-name", sym, "-o", out]
+    cmd += ["--lv-font-name", sym, "-o", rel(out)]
     print("conv", sym, f"({px}px, {os.path.basename(src)})")
-    subprocess.run(cmd, check=True, shell=(os.name == "nt"))
+    subprocess.run(cmd, check=True, shell=(os.name == "nt"), cwd=HERE)
     normalize_include(out)
 
 

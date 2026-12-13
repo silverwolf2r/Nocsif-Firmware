@@ -40,6 +40,7 @@
 #include "governor.h"        /* nocsif_gov_wifi_wake — a parked STA is woken for a pull */
 #include "power.h"           /* nocsif_power_batt_pct / vbus_present — the install battery gate */
 #include "coex.h"            /* nocsif_int_dma_largest + nocsif_log_dma_free — the shared int-DMA gauge */
+#include "flash_safe.h"      /* otadata reads (mmap) from a PSRAM-stacked caller (taskLVGL's OTA screen) */
 
 static const char *TAG = "nocsif_ota";
 
@@ -685,13 +686,37 @@ esp_err_t nocsif_ota_init(void)
     return web_task_ensure() ? ESP_OK : ESP_ERR_NO_MEM;   /* starts the scan/check/download worker */
 }
 
+/* otadata is memory-mapped to read the image state (read_otadata -> esp_partition_mmap = a cache freeze)
+ * and rewritten to confirm it, so both run through the flash-safe shim (direct on an internal stack). */
+typedef struct { esp_ota_img_states_t st; bool have; bool marked; } ota_state_op_t;
+
+static esp_err_t op_read_state(void *a)
+{
+    ota_state_op_t *o = a;
+    const esp_partition_t *run = esp_ota_get_running_partition();   /* cached after boot: RAM only */
+    o->have = run != NULL && esp_ota_get_state_partition(run, &o->st) == ESP_OK;
+    return o->have ? ESP_OK : ESP_FAIL;
+}
+
+static esp_err_t op_confirm(void *a)
+{
+    ota_state_op_t *o = a;
+    op_read_state(o);
+    if (o->have && o->st == ESP_OTA_IMG_PENDING_VERIFY) {
+        o->marked = true;
+        return esp_ota_mark_app_valid_cancel_rollback();
+    }
+    return ESP_OK;
+}
+
 void nocsif_ota_confirm(void)
 {
     const esp_partition_t *run = esp_ota_get_running_partition();
     if (!run) return;
-    esp_ota_img_states_t st;
-    if (esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY) {
-        if (esp_ota_mark_app_valid_cancel_rollback() == ESP_OK) {
+    ota_state_op_t o = { 0 };
+    esp_err_t e = nocsif_flash_safe_call(op_confirm, &o);
+    if (o.marked) {
+        if (e == ESP_OK) {
             ESP_LOGI(TAG, "OTA image on %s confirmed valid — rollback cancelled", run->label);
         } else {
             ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback failed");
@@ -753,8 +778,6 @@ const char *nocsif_ota_running_label(void)
 
 bool nocsif_ota_pending_verify(void)
 {
-    const esp_partition_t *run = esp_ota_get_running_partition();
-    if (!run) return false;
-    esp_ota_img_states_t st;
-    return esp_ota_get_state_partition(run, &st) == ESP_OK && st == ESP_OTA_IMG_PENDING_VERIFY;
+    ota_state_op_t o = { 0 };
+    return nocsif_flash_safe_call(op_read_state, &o) == ESP_OK && o.st == ESP_OTA_IMG_PENDING_VERIFY;
 }

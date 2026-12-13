@@ -283,10 +283,12 @@ static void execute(char *buf)
     s_started = false;
     s_in_repeat = false;
 
-    /* Static, not stack: this is the worker's single run, and DUCKY_LAST_MAX is large. */
-    static char last[DUCKY_LAST_MAX];
+    /* Off the stack (DUCKY_LAST_MAX is large) and off internal .bss (docs/RAM-BUDGET.md "Static DRAM is
+     * the contiguous pool"): a per-run PSRAM scratch, CPU-only (process_line turns it into HID reports).
+     * NULL (PSRAM exhausted) = the script still runs, REPEAT just has nothing to replay. */
+    char *last = heap_caps_malloc(DUCKY_LAST_MAX, MALLOC_CAP_SPIRAM);
     bool have_last = false;
-    last[0] = '\0';
+    if (last) last[0] = '\0';
 
     char *p = buf;
     while (*p) {
@@ -313,12 +315,13 @@ static void execute(char *buf)
                 }
                 s_in_repeat = false;
             }
-        } else if (r == LINE_EMIT && !s_in_repeat) {
-            strncpy(last, line, sizeof(last) - 1);
-            last[sizeof(last) - 1] = '\0';
+        } else if (r == LINE_EMIT && !s_in_repeat && last) {
+            strncpy(last, line, DUCKY_LAST_MAX - 1);
+            last[DUCKY_LAST_MAX - 1] = '\0';
             have_last = true;
         }
     }
+    heap_caps_free(last);
 }
 
 /* Reads the whole macro file into a NUL-terminated RAM buffer (caller frees).
