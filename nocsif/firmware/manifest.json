@@ -1,17 +1,17 @@
 {
-  "version": "19d0b32",
-  "build": "2026-12-13T00:41:38Z",
+  "version": "ae6e1b7",
+  "build": "2026-12-13T07:25:30Z",
   "file": "firmware.bin",
-  "size": 3447168,
-  "sha256": "0f6933f1ea4f1444046e9951ac75f01ff9f08c52d2d0a3991fb01f8b95c30ec0",
-  "notes": "NFC MIFARE Classic card emulation + Signal Hunt per-radio pinpointing + reliable LoRa alerts; Wi-Fi captive-portal sign-in; reliable iPhone pairing + keyboard; Sounds/Haptics/DND + per-alert controls; lower-RAM UI apps framework",
-  "source": "19d0b32",
+  "size": 3453840,
+  "sha256": "2b781d40dff6a43f72f3f40ecda8d72af48cd0fbe436b4fc6143d43620a469d1",
+  "notes": "Android phones on the device link: detection, a keyboard-map rule so the on-screen keyboard behaves, and working media keys.",
+  "source": "ae6e1b7",
   "parts": [
     {
       "file": "bootloader.bin",
       "offset": "0x0",
       "size": 22368,
-      "sha256": "a8c861e0c6a334ac7953573ed9ab3f259982ebb34ace1aa39cbea61d3a7313a3"
+      "sha256": "627c6fc5ddc270d1abce9e08fbaf4a60d2cf2c83a893044b9661b85c74d82f30"
     },
     {
       "file": "partitions.bin",
@@ -28,8 +28,8 @@
     {
       "file": "firmware.bin",
       "offset": "0x20000",
-      "size": 3447168,
-      "sha256": "0f6933f1ea4f1444046e9951ac75f01ff9f08c52d2d0a3991fb01f8b95c30ec0"
+      "size": 3453840,
+      "sha256": "2b781d40dff6a43f72f3f40ecda8d72af48cd0fbe436b4fc6143d43620a469d1"
     }
   ]
 }
