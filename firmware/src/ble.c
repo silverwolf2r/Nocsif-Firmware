@@ -111,7 +111,8 @@ typedef enum {
     CMD_NOTIF_SET,         /* phone-notifications gate on/off (arg = 0/1): live CCCD write     */
     CMD_HIDBOND_META,      /* record a HID host (keyboard) bond into its metadata list (NVS)   */
     CMD_HIDBOND_FORGET,    /* delete one saved HID host's bond + drop its link if it's live    */
-    CMD_IOS_SAVE,          /* persist the remembered-iPhone list (NVS "ble_ios")               */
+    CMD_HS_SAVE,           /* persist the remembered-handset list (NVS "ble_hs")               */
+    CMD_HOST_SET_PHONE,    /* Saved devices: mark a host phone (arg 1) / computer (arg 0)      */
 } ble_cmd_type_t;
 
 typedef struct {
@@ -505,24 +506,40 @@ static void hidbond_cfg_load(void);      /* fwd */
  * registered PERMANENTLY at boot (gatt_server_register), so s_hid_mode no longer gates whether the
  * table exists — it just means "currently advertising/linked as a keyboard" (RAM Phase 2 #10). */
 static uint8_t            s_hid_mode;                        /* currently advertising/linked as a keyboard */
-/* iPhone keyboard gating (see "iOS on-screen-keyboard coexistence" below). */
-#define IOS_HOST_MAX        4           /* remembered iPhones (identity addresses, NVS "ble_ios")         */
-static uint8_t            s_ios_addr[IOS_HOST_MAX][6];  /* known iPhones (NimBLE byte order)               */
-static uint8_t            s_ios_kbd[IOS_HOST_MAX];      /* 1 = the last map that iPhone read had the keyboard */
-static int                s_ios_cnt;
-static volatile bool      s_link_ios;         /* the live link is an iPhone (remembered, or ANCS found on it) */
+/* Phone keyboard gating (see "phone on-screen-keyboard coexistence" below): the handsets we know, by identity
+ * address (NimBLE byte order), with what we learned about each. NVS "ble_hs"; migrated once from the iPhone-only
+ * "ble_ios" list of PR #359. */
+#define HANDSET_MAX         6           /* remembered phones + user "computer" marks                           */
+#define HS_F_KBD            0x01        /* the last HID map this host read had the keyboard collection          */
+#define HS_F_ANDROID        0x02        /* an Android phone (no ANCS); clear = an iPhone                        */
+#define HS_F_COMPUTER       0x04        /* the user marked it a computer: never a phone, no name match          */
+#define HS_F_MAPSW          0x08        /* Android re-read the map after Service Changed: switching works       */
+#define HS_F_NOMAPSW        0x10        /* Android kept its pairing-time map: no switching, keep the keyboard   */
+#define HS_F_MISS1          0x20        /* Android: one test went unanswered; a second on a later link = NOMAPSW */
+static uint8_t            s_hs_addr[HANDSET_MAX][6];
+static uint8_t            s_hs_flags[HANDSET_MAX];
+static int                s_hs_cnt;
+static volatile uint8_t   s_link_kind;        /* nocsif_ble_host_kind_t of the live link (NONE = not classified yet) */
+static volatile uint8_t   s_kind_guess;       /* host_classify's "Android" verdict, applied once ANCS is absent */
 static volatile bool      s_map_read;         /* the host read the Report Map on this link                    */
 static volatile bool      s_map_kbd;          /* ...and the map it read had the keyboard collection           */
 static volatile bool      s_map_resync_pending; /* Service Changed sent, waiting for the re-read             */
 static volatile int       s_map_resyncs;      /* switches tried for the current intent (loop guard)          */
+static volatile bool      s_map_probe;        /* Android: answering the keyboard-less map to learn if it re-reads */
+static volatile bool      s_map_link_synced;  /* Android: this link already had its one map check / re-send    */
+static volatile bool      s_sc_subscribed;    /* the host on the link takes Service Changed indications         */
+static uint16_t           s_sc_val_handle;    /* our GATT Service Changed value handle (0 = not looked up yet) */
 static esp_timer_handle_t s_map_timer;
-static void ios_remember(const uint8_t a[6], bool kbd);
-static void ios_forget(const uint8_t a[6]);
+static void handset_put(const uint8_t a[6], uint8_t flags);
+static void handset_update(const uint8_t a[6], uint8_t set, uint8_t clear);
+static void handset_forget(const uint8_t a[6]);
 static void phone_meta_remove(const uint8_t addr[6]);   /* fwd: "Forget phone" drops its metadata */
-static void ios_list_load(void);
-static void ios_list_save(void);
+static void handset_list_load(void);
+static void handset_list_save(void);
 static void hid_map_sync(const char *why);
-static int  ios_find(const uint8_t a[6]);
+static int  handset_find(const uint8_t a[6]);
+static void do_host_set_phone(int phone);       /* fwd: worker handler (Saved devices phone/computer mark) */
+static void host_android_confirm(void);         /* fwd: ANCS discovery found none → apply an Android verdict */
 static volatile int       s_hid_state;                      /* nocsif_ble_hid_state_t                   */
 static uint16_t           s_hid_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t           s_hid_input_val;                  /* keyboard input report handle (notify, ID1)*/
@@ -1637,9 +1654,12 @@ static void anc_set_ready(void)
 {
     s_anc_state = NOCSIF_ANCS_READY;
     ams_start_discovery();          /* ANCS's ATT work is done — now discover AMS on the same link */
-    if (!s_link_ios && s_phone_conn_valid) {        /* ANCS only exists on an iPhone/iPad: remember it */
-        s_link_ios = true;
-        ios_remember(s_phone_conn_addr, s_map_read ? s_map_kbd : true);
+    if (s_link_kind != NOCSIF_BLE_HOST_IPHONE && s_phone_conn_valid) {
+        /* ANCS only exists on an iPhone/iPad: remember it. ANCS is authoritative — it also corrects a
+         * name/appearance "Android" guess or a "computer" mark on this host. */
+        s_map_probe = false;
+        s_link_kind = NOCSIF_BLE_HOST_IPHONE;
+        handset_put(s_phone_conn_addr, (s_map_read ? s_map_kbd : true) ? HS_F_KBD : 0);
         ESP_LOGI(TAG, "hid: host is an iPhone — its link carries the keyboard only in keyboard mode");
     }
     hid_map_sync("iPhone linked");
@@ -1728,11 +1748,17 @@ static int anc_disc_svc_cb(uint16_t conn, const struct ble_gatt_error *error,
     }
     if (error && error->status != 0) {
         if (s_anc_svc_start) {
+            s_kind_guess = NOCSIF_BLE_HOST_NONE;        /* ANCS is there: an Apple device, whatever it is called */
             ESP_LOGI(TAG, "ancs: service %u-%u — discovering chars", s_anc_svc_start, s_anc_svc_end);
             ble_gattc_disc_all_chrs(conn, s_anc_svc_start, s_anc_svc_end, anc_disc_chr_cb, NULL);
         } else {
-            ESP_LOGW(TAG, "ancs: ANCS service not found (phone not sharing notifications?)");
-            s_anc_state = NOCSIF_ANCS_FAILED;
+            /* No ANCS: an Android phone, a computer, or an iPhone not sharing notifications. The link itself
+             * is bonded and fine (controllers + media keys work) — LINKED, not FAILED: FAILED made the BLE
+             * Connect screen say "couldn't connect · retry the pairing" for every non-Apple host. */
+            host_android_confirm();
+            ESP_LOGI(TAG, "ancs: no ANCS on this host (%s) — linked without notification mirroring",
+                     nocsif_ble_host_kind_str(nocsif_ble_link_host_kind()));
+            s_anc_state = NOCSIF_ANCS_LINKED;
             ams_start_discovery();      /* still try AMS — the phone may share media but not notifications */
         }
     }
@@ -1952,13 +1978,32 @@ static void do_ams_vol_set(int target_pct)
     ESP_LOGI(TAG, "ams: vol %d%% -> %d%% (%d %s)", cur, target_pct, n, steps > 0 ? "up" : "down");
 }
 
-/* Peer device-name read (0x2A00) — a real name for Saved devices */
+/* ---- Peer device-name (0x2A00) + appearance (0x2A01) reads ---------------------------- *
+ * The watch is the GATT server on these links, but it can still read the connected peer's GAP Device
+ * Name (0x2A00) as a client, giving "Tok's iPhone" / "DESKTOP-AB" instead of "Phone NN:NN" /
+ * "Keyboard host NN:NN". For the phone link the chain is name → appearance → host classification → ANCS
+ * discovery, each step started from the previous one's terminating callback, so two GATT procedures never
+ * run at once on one link (concurrent GATT procs are the host-stack crash class). Best-effort: any failure
+ * just falls back to the generic label / "no phone signal" and still starts ANCS. */
 static const ble_uuid16_t GAP_DEVNAME_UUID = BLE_UUID16_INIT(0x2A00);
+static const ble_uuid16_t GAP_APPEAR_UUID  = BLE_UUID16_INIT(0x2A01);
+static volatile int       s_meta_appear = -1;   /* the live peer's GAP Appearance, -1 = not read */
+static void host_classify(void);              /* fwd: defined with the phone keyboard code below */
+static int  peer_appear_read(uint16_t conn);
+
+/* Host task: the name + appearance reads finished (or could not run) — classify, commit, start ANCS. */
+static void phone_probe_done(void)
+{
+    host_classify();
+    s_meta_pending = true;
+    post(CMD_PHONE_META);
+    anc_start_discovery();
+}
 
 static int peer_name_read_cb(uint16_t conn, const struct ble_gatt_error *error,
                              struct ble_gatt_attr *attr, void *arg)
 {
-    (void)conn; (void)error;
+    (void)error;
     bool is_hid = (arg != NULL);
     if (attr && attr->om) {                          /* a value: copy the printable-ASCII name */
         char *dst = is_hid ? s_hidmeta_name : s_meta_name;
@@ -1971,9 +2016,9 @@ static int peer_name_read_cb(uint16_t conn, const struct ble_gatt_error *error,
         dst[k] = '\0';
         return 0;
     }
-    /* terminator (attr == NULL): commit the metadata with whatever name we captured, then continue */
+    /* terminator (attr == NULL): continue the chain with whatever name we captured */
     if (is_hid) { s_hidmeta_pending = true; post(CMD_HIDBOND_META); }
-    else        { s_meta_pending   = true; post(CMD_PHONE_META); anc_start_discovery(); }
+    else if (peer_appear_read(conn) != 0) phone_probe_done();
     return 0;
 }
 
@@ -1986,122 +2031,215 @@ static int peer_name_read(uint16_t conn, bool is_hid)
                                   peer_name_read_cb, is_hid ? (void *)1 : NULL);
 }
 
-/* ---- iOS on-screen-keyboard coexistence ------------------------------------------- *
- * iOS hides its software keyboard whenever a HID KEYBOARD is connected. The phone link is one bond that
- * carries ANCS + AMS + HID, so being paired used to take the iPhone's on-screen keyboard away.
+static int peer_appear_read_cb(uint16_t conn, const struct ble_gatt_error *error,
+                               struct ble_gatt_attr *attr, void *arg)
+{
+    (void)conn; (void)error; (void)arg;
+    if (attr && attr->om) {
+        uint8_t v[2] = {0};
+        uint16_t n = 0;
+        ble_hs_mbuf_to_flat(attr->om, v, sizeof v, &n);
+        if (n >= 2) s_meta_appear = v[0] | (v[1] << 8);
+        return 0;
+    }
+    phone_probe_done();                              /* terminator (also on "not found" / any error) */
+    return 0;
+}
+
+static int peer_appear_read(uint16_t conn)
+{
+    s_meta_appear = -1;
+    if (conn == BLE_HS_CONN_HANDLE_NONE) return -1;
+    return ble_gattc_read_by_uuid(conn, 1, 0xffff, &GAP_APPEAR_UUID.u, peer_appear_read_cb, NULL);
+}
+
+/* ---- Phone on-screen-keyboard coexistence (iPhone + Android) ------------------------- *
+ * A phone hides its software keyboard whenever a HID KEYBOARD is connected (iOS always; Android unless the
+ * user turns on Settings > System > Keyboard > Physical keyboard > "Use on-screen keyboard"). The phone
+ * link is one bond that carries ANCS + AMS + HID, so being paired used to take the phone's keyboard away.
  *
  * Structural fix (owner's call: ONE pairing, no second "keyboard" entry): the Report Map VALUE is chosen
- * per link. A host we know is an iPhone (ANCS found on it — persisted as "ble_ios") reads a map WITHOUT the
- * keyboard collection (mouse + consumer only) unless keyboard mode (Controllers) is on, so iOS never sees
- * a keyboard and never hides its own. Computers always read the full map, exactly as before.
- * When the wanted map changes on a live iPhone link (first pairing — we learn it is an iPhone only after
- * ANCS — or entering / leaving keyboard mode) we send Service Changed so iOS re-discovers; if it has not
- * re-read the map within HID_MAP_REREAD_US we drop the link and iOS reconnects (bonded HID) and reads it.
- * A loop guard stops after HID_MAP_RESYNC_MAX tries and falls back to the old AL-Keyboard-Layout nudge.
+ * per link. A host we know is a phone reads a map WITHOUT the keyboard collection (mouse + consumer only)
+ * unless keyboard mode (Controllers) is on, so the phone never sees a keyboard and never hides its own.
+ * Computers and unrecognised hosts always read the full map, exactly as before.
  *
- * The nudge (Consumer 0x01AE, a TOGGLE) is now only that fallback: an iPhone link that still carries the
- * keyboard outside keyboard mode. It goes out once per link, after HID + ANCS are both ready. The old
- * "reconnect within 20 s = blip, keep iOS's state" rule is gone: on-watch evidence (2026-12-11, phone
- * Bluetooth off/on, reconnect after 8.3 s) showed iOS had hidden the keyboard again and the rule left it
- * hidden. The manual "Show phone keyboard" row stays as a re-trigger. */
-#define IOS_KBD_SETTLE_US   1200000LL   /* let iOS finish its own post-connect keyboard handling first */
-#define HID_MAP_REREAD_US   1500000LL   /* Service Changed → wait this long for iOS to re-read the map   */
+ * iPhone (PR #359, owner-verified): known by ANCS (persisted in the handset list). When the wanted map
+ * changes on a live iPhone link (first pairing — we learn it is an iPhone only after ANCS — or entering /
+ * leaving keyboard mode) we send Service Changed so iOS re-discovers; if it has not re-read the map within
+ * HID_MAP_REREAD_US we drop the link and iOS reconnects (bonded HID) and reads it. A loop guard stops after
+ * HID_MAP_RESYNC_MAX tries and falls back to the old AL-Keyboard-Layout nudge.
+ *
+ * Android (no ANCS): known by its GAP appearance (phone / tablet) or its device name (host_classify) —
+ * applied only once ANCS discovery finds no ANCS, since an iPhone also reports the phone appearance — or
+ * set by the user in Saved devices. AOSP keeps the Report Map it read at pairing and reuses it on every
+ * reconnect; only Android 14+ re-reads it after Service Changed (bta_hh_le_service_changed re-creates the
+ * input device). So an Android phone keeps the keyboard until it has PROVEN it re-reads: once, outside
+ * keyboard mode, the watch answers the keyboard-less map and sends Service Changed (the probe). A re-read
+ * within HID_MAP_REREAD_ANDROID_US marks it HS_F_MAPSW (from then on the phone rule applies, like the
+ * iPhone); none marks it HS_F_NOMAPSW and it keeps the keyboard for good (today's behaviour — never left
+ * without one), with Android's "Use on-screen keyboard" setting as the remedy. No reconnect fallback on
+ * Android: a reconnect reuses the stored map, so a drop cannot make it re-read. Because a reconnect reuses
+ * a map we cannot see, a proven Android link that did not read the map is sent Service Changed once.
+ *
+ * The nudge (Consumer 0x01AE, a TOGGLE) is iPhone-only: an iPhone link that still carries the keyboard
+ * outside keyboard mode. It goes out once per link, after HID + ANCS are both ready. The manual "Show
+ * phone keyboard" row re-triggers it (iPhone) or re-sends the map switch (Android). */
+#define IOS_KBD_SETTLE_US          1200000LL   /* let iOS finish its own post-connect keyboard handling first */
+#define HID_MAP_REREAD_US          1500000LL   /* Service Changed → wait this long for iOS to re-read the map   */
+#define HID_MAP_REREAD_ANDROID_US  6000000LL   /* ...for Android (it re-discovers everything, then re-reads)    */
+#define HID_MAP_SETTLE_US          2500000LL   /* Android: let its own HID set-up finish before a map check      */
 #define HID_MAP_RESYNC_MAX  2           /* map switches tried per intent before falling back to the nudge */
 
 static esp_timer_handle_t s_ios_kbd_timer;
 static bool               s_ios_kbd_armed;    /* settle timer running for this link                          */
 static bool               s_ios_kbd_done;     /* this link's keyboard state is settled (nudged, or inherited) */
+static esp_timer_handle_t s_map_settle_timer; /* Android: map check after link-up / after a map read          */
 
-
-static int ios_find(const uint8_t a[6])
+static int handset_find(const uint8_t a[6])
 {
-    for (int i = 0; i < s_ios_cnt; i++) if (memcmp(s_ios_addr[i], a, 6) == 0) return i;
+    for (int i = 0; i < s_hs_cnt; i++) if (memcmp(s_hs_addr[i], a, 6) == 0) return i;
     return -1;
 }
 
-/* NVS "ble_ios" = "AABBCCDDEEFF:k,..." (k = last map had keyboard). Loaded with the phone config. */
-static void ios_list_load(void)
+static uint8_t handset_kind(uint8_t f)
 {
-    char v[IOS_HOST_MAX * 16 + 1];
-    if (nocsif_settings_get_str("ble_ios", v, sizeof v, "") != ESP_OK) v[0] = '\0';
-    int n = 0;
-    for (const char *p = v; *p && n < IOS_HOST_MAX; ) {
-        if (strlen(p) < 14 || p[12] != ':') break;
-        for (int i = 0; i < 6; i++) {
-            char b[3] = { p[i * 2], p[i * 2 + 1], 0 };
-            s_ios_addr[n][i] = (uint8_t)strtol(b, NULL, 16);
-        }
-        s_ios_kbd[n++] = (p[13] == '1');
-        p += 14;
-        if (*p == ',') p++;
-    }
-    s_ios_cnt = n;
+    return (f & HS_F_COMPUTER) ? NOCSIF_BLE_HOST_OTHER
+         : (f & HS_F_ANDROID)  ? NOCSIF_BLE_HOST_ANDROID : NOCSIF_BLE_HOST_IPHONE;
 }
 
-static void ios_list_save(void)        /* worker task only (NVS) */
+/* Flags of the live link's host (0 if it is not in the list). */
+static uint8_t link_hs_flags(void)
 {
-    uint8_t addr[IOS_HOST_MAX][6], kbd[IOS_HOST_MAX];
+    int i = s_phone_conn_valid ? handset_find(s_phone_conn_addr) : -1;
+    return i >= 0 ? s_hs_flags[i] : 0;
+}
+
+/* Set the live link's kind from the list, if this host is in it (CONNECT / ENC_CHANGE). */
+static void link_kind_from_list(const uint8_t a[6])
+{
+    int i = handset_find(a);
+    if (i >= 0) s_link_kind = handset_kind(s_hs_flags[i]);
+}
+
+/* NVS "ble_hs" = "AABBCCDDEEFF:XX,..." (XX = HS_F_* flags, hex). The first save after PR #359's "ble_ios"
+ * ("AABBCCDDEEFF:k", iPhones only, k = keyboard) migrates it and clears the old key. Loaded with the phone
+ * config. */
+static void handset_list_load(void)
+{
+    char v[HANDSET_MAX * 16 + 1];
+    bool v2 = nocsif_settings_get_str("ble_hs", v, sizeof v, "") == ESP_OK && v[0];
+    if (!v2 && nocsif_settings_get_str("ble_ios", v, sizeof v, "") != ESP_OK) v[0] = '\0';
+    int n = 0;
+    for (const char *p = v; *p && n < HANDSET_MAX; ) {
+        if (strlen(p) < (v2 ? 15u : 14u) || p[12] != ':') break;
+        for (int i = 0; i < 6; i++) {
+            char b[3] = { p[i * 2], p[i * 2 + 1], 0 };
+            s_hs_addr[n][i] = (uint8_t)strtol(b, NULL, 16);
+        }
+        if (v2) {
+            char b[3] = { p[13], p[14], 0 };
+            s_hs_flags[n++] = (uint8_t)strtol(b, NULL, 16);
+            p += 15;
+        } else {
+            s_hs_flags[n++] = (p[13] == '1') ? HS_F_KBD : 0;     /* an iPhone */
+            p += 14;
+        }
+        if (*p == ',') p++;
+    }
+    s_hs_cnt = n;
+}
+
+static void handset_list_save(void)        /* worker task only (NVS) */
+{
+    static bool s_old_key_cleared;
+    uint8_t addr[HANDSET_MAX][6], fl[HANDSET_MAX];
     portENTER_CRITICAL(&s_phone_mux);                  /* snapshot: the host task may update the list */
-    int n = s_ios_cnt;
-    memcpy(addr, s_ios_addr, sizeof addr);
-    memcpy(kbd, s_ios_kbd, sizeof kbd);
+    int n = s_hs_cnt;
+    memcpy(addr, s_hs_addr, sizeof addr);
+    memcpy(fl, s_hs_flags, sizeof fl);
     portEXIT_CRITICAL(&s_phone_mux);
-    char v[IOS_HOST_MAX * 16 + 1];
+    char v[HANDSET_MAX * 16 + 1];
     size_t o = 0;
     v[0] = '\0';
     for (int i = 0; i < n && o + 16 < sizeof v; i++) {
         for (int k = 0; k < 6; k++) o += (size_t)snprintf(v + o, sizeof v - o, "%02X", addr[i][k]);
-        o += (size_t)snprintf(v + o, sizeof v - o, ":%d%s", kbd[i] ? 1 : 0, i + 1 < n ? "," : "");
+        o += (size_t)snprintf(v + o, sizeof v - o, ":%02X%s", fl[i], i + 1 < n ? "," : "");
     }
-    nocsif_settings_set_str("ble_ios", v);
+    nocsif_settings_set_str("ble_hs", v);
+    if (!s_old_key_cleared) {                          /* migrated: an emptied list must not reload "ble_ios" */
+        nocsif_settings_set_str("ble_ios", "");
+        s_old_key_cleared = true;
+    }
 }
 
-/* Remember `a` as an iPhone (newest first; the oldest drops off a full list). Host task: RAM + post. */
-static void ios_remember(const uint8_t a[6], bool kbd)
+/* Remember `a` with exactly `flags` (newest first; the oldest drops off a full list). Any task: RAM + post. */
+static void handset_put(const uint8_t a[6], uint8_t flags)
 {
     portENTER_CRITICAL(&s_phone_mux);
-    int i = ios_find(a);
+    int i = handset_find(a);
     if (i < 0) {
-        if (s_ios_cnt < IOS_HOST_MAX) s_ios_cnt++;
-        i = s_ios_cnt - 1;
+        if (s_hs_cnt < HANDSET_MAX) s_hs_cnt++;
+        i = s_hs_cnt - 1;
     }
-    for (; i > 0; i--) { memcpy(s_ios_addr[i], s_ios_addr[i - 1], 6); s_ios_kbd[i] = s_ios_kbd[i - 1]; }
-    memcpy(s_ios_addr[0], a, 6);
-    s_ios_kbd[0] = kbd;
+    for (; i > 0; i--) { memcpy(s_hs_addr[i], s_hs_addr[i - 1], 6); s_hs_flags[i] = s_hs_flags[i - 1]; }
+    memcpy(s_hs_addr[0], a, 6);
+    s_hs_flags[0] = flags;
     portEXIT_CRITICAL(&s_phone_mux);
-    post(CMD_IOS_SAVE);
+    post(CMD_HS_SAVE);
 }
 
-static void ios_forget(const uint8_t a[6])   /* worker task (forget paths) */
+/* Set / clear flags on a host already in the list (no-op otherwise). Any task: RAM + post if changed. */
+static void handset_update(const uint8_t a[6], uint8_t set, uint8_t clear)
+{
+    bool changed = false;
+    portENTER_CRITICAL(&s_phone_mux);
+    int i = handset_find(a);
+    if (i >= 0) {
+        uint8_t f = (uint8_t)((s_hs_flags[i] & ~clear) | set);
+        changed = f != s_hs_flags[i];
+        s_hs_flags[i] = f;
+    }
+    portEXIT_CRITICAL(&s_phone_mux);
+    if (changed) post(CMD_HS_SAVE);
+}
+
+static void handset_forget(const uint8_t a[6])   /* worker task (forget paths) */
 {
     portENTER_CRITICAL(&s_phone_mux);
-    int i = ios_find(a);
+    int i = handset_find(a);
     if (i >= 0) {
-        for (; i < s_ios_cnt - 1; i++) { memcpy(s_ios_addr[i], s_ios_addr[i + 1], 6); s_ios_kbd[i] = s_ios_kbd[i + 1]; }
-        s_ios_cnt--;
+        for (int k = i; k < s_hs_cnt - 1; k++) { memcpy(s_hs_addr[k], s_hs_addr[k + 1], 6); s_hs_flags[k] = s_hs_flags[k + 1]; }
+        s_hs_cnt--;
     }
     portEXIT_CRITICAL(&s_phone_mux);
-    if (i >= 0) ios_list_save();
+    if (i >= 0) handset_list_save();
 }
 
-/* Report Map choice for a read on `conn`: the keyboard collection unless the host is a known iPhone and
- * keyboard mode is off. Host task (GATT access callback) — RAM only. */
+/* Report Map choice for a read on `conn`: the keyboard collection unless the host is a known phone and
+ * keyboard mode is off (an Android phone only once it is known to re-read the map, or while that is being
+ * tested). Host task (GATT access callback) — RAM only. */
 static bool hid_map_want_kbd(uint16_t conn)
 {
     if (s_hid_mode) return true;
-    if (s_link_ios && conn == s_anc_conn) return false;
+    uint8_t kind = NOCSIF_BLE_HOST_NONE, f = 0;
     struct ble_gap_conn_desc d;
-    if (ble_gap_conn_find(conn, &d) == 0 && ios_find(d.peer_id_addr.val) >= 0) return false;
+    if (ble_gap_conn_find(conn, &d) == 0) {
+        int i = handset_find(d.peer_id_addr.val);
+        if (i >= 0) { f = s_hs_flags[i]; kind = handset_kind(f); }
+    }
+    if (conn == s_anc_conn && s_link_kind != NOCSIF_BLE_HOST_NONE) kind = s_link_kind;
+    if (kind == NOCSIF_BLE_HOST_IPHONE)  return false;
+    if (kind == NOCSIF_BLE_HOST_ANDROID) return !((f & HS_F_MAPSW) || (conn == s_anc_conn && s_map_probe));
     return true;
 }
 
-/* Does the iPhone on the live link currently have the keyboard? The map it read on this link if it read
- * one, else what it read last time (iOS may reuse a cached map), else assume yes. */
+/* Does the phone on the live link currently have the keyboard? The map it read on this link if it read
+ * one, else what it read last time (a reconnect may reuse a stored map), else assume yes. */
 static bool hid_map_effective_kbd(void)
 {
     if (s_map_read) return s_map_kbd;
-    int i = s_phone_conn_valid ? ios_find(s_phone_conn_addr) : -1;
-    return i >= 0 ? s_ios_kbd[i] != 0 : true;
+    int i = s_phone_conn_valid ? handset_find(s_phone_conn_addr) : -1;
+    return i >= 0 ? (s_hs_flags[i] & HS_F_KBD) != 0 : true;
 }
 
 static void ios_kbd_check(void);
@@ -2110,32 +2248,88 @@ static void hid_map_timer_cb(void *arg)
 {
     (void)arg;
     s_map_resync_pending = false;
+    bool probe = s_map_probe;
+    s_map_probe = false;
     if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE) return;
+    uint8_t kind = s_link_kind;
     if (s_map_read) {
-        ESP_LOGI(TAG, "hid: iPhone re-read the HID map in place (keyboard %s)", s_map_kbd ? "on" : "off");
+        ESP_LOGI(TAG, "hid: %s re-read the HID map in place (keyboard %s)",
+                 nocsif_ble_host_kind_str((nocsif_ble_host_kind_t)kind), s_map_kbd ? "on" : "off");
+        /* It holds the wanted map: the switch worked, so the loop guard starts over (an Android phone gets a
+         * forced re-send on every reconnect — without this the third reconnect would hit the guard). */
+        if (s_map_kbd == hid_map_want_kbd(s_anc_conn)) s_map_resyncs = 0;
+        if (kind == NOCSIF_BLE_HOST_ANDROID && probe && s_phone_conn_valid) {
+            handset_update(s_phone_conn_addr, HS_F_MAPSW, HS_F_NOMAPSW | HS_F_MISS1);
+            ESP_LOGI(TAG, "hid: this Android phone switches HID maps — keyboard only in keyboard mode from now on");
+        }
         ios_kbd_check();
+        return;
+    }
+    if (kind == NOCSIF_BLE_HOST_ANDROID) {
+        if (probe && s_phone_conn_valid && !(link_hs_flags() & HS_F_MISS1)) {
+            /* First miss: could be a slow first link (bonding, its own discovery). Test again next link. */
+            handset_update(s_phone_conn_addr, HS_F_MISS1, 0);
+            ESP_LOGW(TAG, "hid: Android phone did not re-read the HID map yet — it keeps the keyboard; testing again "
+                          "on its next link");
+        } else if (probe && s_phone_conn_valid) {
+            handset_update(s_phone_conn_addr, HS_F_NOMAPSW, HS_F_MAPSW | HS_F_MISS1);
+            ESP_LOGW(TAG, "hid: this Android phone kept the HID map from pairing (older than Android 14?) — it keeps "
+                          "the keyboard; its on-screen keyboard: Settings > System > Keyboard > Physical keyboard > "
+                          "Use on-screen keyboard");
+        } else {
+            ESP_LOGW(TAG, "hid: Android phone did not re-read the HID map");
+        }
+        return;      /* no reconnect: Android reuses the map it stored, so a drop would not make it re-read */
+    }
+    if (kind != NOCSIF_BLE_HOST_IPHONE) {
+        ESP_LOGW(TAG, "hid: host did not re-read the HID map");
         return;
     }
     ESP_LOGI(TAG, "hid: iPhone did not re-read the HID map — reconnecting so it does");
     ble_gap_terminate(s_anc_conn, BLE_ERR_REM_USER_CONN_TERM);   /* DISCONNECT re-advertises */
 }
 
-/* Make the live iPhone link's keyboard match keyboard mode. Any task (NimBLE API is locked). */
+/* Make the live phone link's keyboard match keyboard mode (and run the Android re-read probe). Any task
+ * (NimBLE API is locked). */
 static void hid_map_sync(const char *why)
 {
-    if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE || !s_link_ios || s_map_resync_pending) return;
-    bool want = s_hid_mode != 0;
-    if (hid_map_effective_kbd() == want) { s_map_resyncs = 0; return; }
+    if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE || s_map_resync_pending) return;
+    uint8_t kind = s_link_kind;
+    if (kind == NOCSIF_BLE_HOST_NONE) return;                 /* not classified yet */
+    bool android = kind == NOCSIF_BLE_HOST_ANDROID, force = false;
+    if (android) {
+        uint8_t f = link_hs_flags();
+        if (f & HS_F_NOMAPSW) return;                         /* keeps its pairing-time map: leave it the keyboard */
+        if (!(f & HS_F_MAPSW)) {
+            /* Unproven: test once, outside keyboard mode, while it is believed to hold the keyboard — and
+             * only once it takes Service Changed indications (the SUBSCRIBE re-arms this), or an
+             * indication that never went out would read as "does not re-read". */
+            if (s_hid_mode || !hid_map_effective_kbd()) return;
+            if (!s_sc_subscribed) {
+                ESP_LOGI(TAG, "hid: Android phone not subscribed to Service Changed yet — map test waits");
+                return;
+            }
+            s_map_probe = true;                               /* the next map read answers "no keyboard" */
+        } else if (!s_map_read && !s_map_link_synced) {
+            force = true;     /* reconnect: it reused a stored map we cannot see — send it once so it matches */
+        }
+    }
+    bool want = hid_map_want_kbd(s_anc_conn);
+    if (!force && hid_map_effective_kbd() == want) { s_map_resyncs = 0; s_map_probe = false; return; }
     if (s_map_resyncs >= HID_MAP_RESYNC_MAX) {
-        ESP_LOGW(TAG, "hid: iPhone kept its old HID map after %d tries — falling back to the keyboard nudge",
-                 HID_MAP_RESYNC_MAX);
+        s_map_probe = false;
+        ESP_LOGW(TAG, "hid: %s kept its old HID map after %d tries%s",
+                 nocsif_ble_host_kind_str((nocsif_ble_host_kind_t)kind), HID_MAP_RESYNC_MAX,
+                 kind == NOCSIF_BLE_HOST_IPHONE ? " — falling back to the keyboard nudge" : "");
         return;
     }
     s_map_resyncs++;
+    s_map_link_synced = true;
     s_map_read = false;                       /* watch for the re-read */
     s_map_resync_pending = true;
-    ESP_LOGI(TAG, "hid: %s — telling the iPhone the HID map changed (keyboard %s, try %d)",
-             why, want ? "on" : "off", s_map_resyncs);
+    ESP_LOGI(TAG, "hid: %s — telling the %s the HID map changed (keyboard %s, try %d%s)",
+             why, nocsif_ble_host_kind_str((nocsif_ble_host_kind_t)kind), want ? "on" : "off", s_map_resyncs,
+             s_map_probe ? ", testing whether it re-reads" : "");
     ble_svc_gatt_changed(0x0001, 0xFFFF);
     if (s_map_timer == NULL) {
         const esp_timer_create_args_t a = { .callback = hid_map_timer_cb, .name = "hidmap" };
@@ -2143,8 +2337,111 @@ static void hid_map_sync(const char *why)
     }
     if (s_map_timer) {
         esp_timer_stop(s_map_timer);
-        esp_timer_start_once(s_map_timer, HID_MAP_REREAD_US);
+        esp_timer_start_once(s_map_timer, android ? HID_MAP_REREAD_ANDROID_US : HID_MAP_REREAD_US);
     }
+}
+
+/* Android: check the map a moment after link-up or after the phone read the map (its own HID set-up runs
+ * first). Restarted by every trigger, so it fires once things go quiet. */
+static void hid_map_settle_cb(void *arg)
+{
+    (void)arg;
+    if (s_link_kind == NOCSIF_BLE_HOST_ANDROID) hid_map_sync("Android phone linked");
+}
+
+static void hid_map_settle_arm(void)
+{
+    if (s_map_settle_timer == NULL) {
+        const esp_timer_create_args_t a = { .callback = hid_map_settle_cb, .name = "hidsettle" };
+        esp_timer_create(&a, &s_map_settle_timer);
+    }
+    if (s_map_settle_timer) {
+        esp_timer_stop(s_map_settle_timer);
+        esp_timer_start_once(s_map_settle_timer, HID_MAP_SETTLE_US);
+    }
+}
+
+/* ---- Is the new host a phone? (no ANCS needed) ------------------------------------------ *
+ * Runs once the name + appearance reads finish, for a host not already in the handset list. iPhones are
+ * left to ANCS (authoritative, as in PR #359). Android: the GAP appearance says phone/tablet (AOSP itself
+ * reports 0x0000, some vendors set it), else the device name matches a stock Android name. Anything else
+ * stays a computer (keyboard kept) — the safe side: a phone mistaken for a computer only loses its on-screen
+ * keyboard (the old behaviour); a computer mistaken for a phone would have to switch maps to type. Wrong
+ * either way? Saved devices > the host > "Set as phone" / "Set as computer". */
+static bool name_has(const char *n, const char *sub)        /* ASCII case-insensitive substring */
+{
+    size_t ls = strlen(sub);
+    for (const char *p = n; *p; p++) {
+        size_t k = 0;
+        while (k < ls && p[k] && tolower((unsigned char)p[k]) == sub[k]) k++;
+        if (k == ls) return true;
+    }
+    return false;
+}
+
+static bool name_looks_apple(const char *n)
+{
+    return name_has(n, "iphone") || name_has(n, "ipad") || name_has(n, "ipod");
+}
+
+static bool name_looks_android(const char *n)
+{
+    static const char *const no[]  = { "book", "desktop", "laptop", "chrome", "windows", "imac", "mac mini",
+                                       "mac pro", "mac studio", "-pc", "pc-" };
+    static const char *const yes[] = { "android", "pixel", "galaxy", "oneplus", "moto", "redmi", "xiaomi", "poco",
+                                       "oppo", "vivo", "realme", "nokia", "xperia", "huawei", "honor", "zenfone",
+                                       "fairphone", "phone", "sm-" };
+    if (!n[0]) return false;
+    for (size_t i = 0; i < sizeof no / sizeof no[0]; i++)  if (name_has(n, no[i]))  return false;
+    for (size_t i = 0; i < sizeof yes / sizeof yes[0]; i++) if (name_has(n, yes[i])) return true;
+    return false;
+}
+
+static void host_classify(void)        /* host task (end of the name/appearance chain) */
+{
+    if (!s_phone_conn_valid) return;
+    const char *nm = s_meta_name;
+    int ap = s_meta_appear;
+    int cat = ap > 0 ? (ap >> 6) : -1;                    /* appearance category: 1 phone, 2 computer */
+    uint8_t kind = s_link_kind;
+    const char *why;
+    if (kind != NOCSIF_BLE_HOST_NONE)        why = "remembered";
+    else if (name_looks_apple(nm))           why = "Apple name — ANCS decides";
+    else if (cat == 1 || ap == 0x0087)       { kind = NOCSIF_BLE_HOST_ANDROID; why = "phone/tablet appearance"; }
+    else if (cat == 2)                       { kind = NOCSIF_BLE_HOST_OTHER;   why = "computer appearance"; }
+    else if (name_looks_android(nm))         { kind = NOCSIF_BLE_HOST_ANDROID; why = "Android device name"; }
+    else                                     { kind = NOCSIF_BLE_HOST_OTHER;   why = "no phone signal"; }
+    struct ble_gap_conn_desc d;
+    const char *ota = "?";
+    if (ble_gap_conn_find(s_anc_conn, &d) == 0) {
+        if (d.peer_ota_addr.type == BLE_ADDR_PUBLIC)               ota = "public";
+        else if ((d.peer_ota_addr.val[5] & 0xC0) == 0x40)          ota = "resolvable-private";
+        else if ((d.peer_ota_addr.val[5] & 0xC0) == 0xC0)          ota = "random-static";
+        else                                                       ota = "non-resolvable";
+    }
+    ESP_LOGI(TAG, "ble: host profile %02X:%02X \"%s\" appearance %s0x%04X, %s address -> %s (%s)",
+             s_phone_conn_addr[1], s_phone_conn_addr[0], nm, ap < 0 ? "unread " : "", ap < 0 ? 0 : ap, ota,
+             kind == NOCSIF_BLE_HOST_NONE ? "unknown" : nocsif_ble_host_kind_str((nocsif_ble_host_kind_t)kind), why);
+    if (s_link_kind != NOCSIF_BLE_HOST_NONE) return;
+    if (kind == NOCSIF_BLE_HOST_ANDROID) {
+        /* Not yet: an iPhone reports the phone appearance too (0x0040, seen on-watch) and its name need not
+         * say "iPhone". Applied by host_android_confirm() once ANCS discovery finds no ANCS. */
+        s_kind_guess = NOCSIF_BLE_HOST_ANDROID;
+    } else if (kind == NOCSIF_BLE_HOST_OTHER) {
+        s_link_kind = NOCSIF_BLE_HOST_OTHER;
+    }
+}
+
+/* ANCS discovery found no ANCS: a pending "Android" verdict becomes the link's kind. Host task. */
+static void host_android_confirm(void)
+{
+    uint8_t g = s_kind_guess;
+    s_kind_guess = NOCSIF_BLE_HOST_NONE;
+    if (g != NOCSIF_BLE_HOST_ANDROID || s_link_kind != NOCSIF_BLE_HOST_NONE || !s_phone_conn_valid) return;
+    s_link_kind = NOCSIF_BLE_HOST_ANDROID;
+    handset_put(s_phone_conn_addr, HS_F_ANDROID | ((s_map_read ? s_map_kbd : true) ? HS_F_KBD : 0));
+    ESP_LOGI(TAG, "ble: no ANCS — host %02X:%02X is an Android phone", s_phone_conn_addr[1], s_phone_conn_addr[0]);
+    hid_map_settle_arm();
 }
 
 /* The nudge applies only when the iPhone still has the keyboard outside keyboard mode (map switch not
@@ -2186,18 +2483,24 @@ static void ios_kbd_check(void)
     }
 }
 
-/* Disconnect: reset the per-link latches (nudge + map state). s_map_resyncs survives so a reconnect that
- * still has the wrong map counts against the loop guard. */
+/* Disconnect: reset the per-link latches (nudge + map state + host kind). s_map_resyncs survives so a
+ * reconnect that still has the wrong map counts against the loop guard. */
 static void ios_kbd_link_dropped(void)
 {
     s_ios_kbd_done  = false;
     s_ios_kbd_armed = false;
     if (s_ios_kbd_timer) esp_timer_stop(s_ios_kbd_timer);
-    s_link_ios = false;
+    s_link_kind = NOCSIF_BLE_HOST_NONE;
+    s_kind_guess = NOCSIF_BLE_HOST_NONE;
+    s_meta_appear = -1;
     s_map_read = false;
     s_map_kbd  = false;
     s_map_resync_pending = false;
+    s_map_probe = false;
+    s_map_link_synced = false;
+    s_sc_subscribed = false;
     if (s_map_timer) esp_timer_stop(s_map_timer);
+    if (s_map_settle_timer) esp_timer_stop(s_map_settle_timer);
 }
 
 /* ---- ANCS GAP events (our connectable advertising) --------------------------------- */
@@ -2223,7 +2526,8 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
             s_hid_conn  = event->connect.conn_handle;
             s_anc_state = NOCSIF_ANCS_CONNECTED;
             s_hid_state = NOCSIF_HID_CONNECTED;
-            s_want_ancs = true;                              /* the Resilience-Test "Connect to watch" path
+            if (live) link_kind_from_list(cd.peer_id_addr.val);   /* a remembered phone: map choice from now */
+            s_want_ancs = true;                            /* the Resilience-Test "Connect to watch" path
                                                               * relies on this so its bond persists */
             if (s_hid_encrypted && s_hid_subscribed) s_hid_state = NOCSIF_HID_READY;   /* ENC may come first */
             /* Ask a new host to pair — but NOT when the link is already encrypted. A bonded iPhone restores
@@ -2283,7 +2587,8 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
                 s_phone_conn_valid = true;
                 memcpy(s_meta_addr, desc.peer_id_addr.val, 6);
                 s_meta_atype = desc.peer_id_addr.type;
-                if (ios_find(desc.peer_id_addr.val) >= 0) s_link_ios = true;   /* known iPhone */
+                link_kind_from_list(desc.peer_id_addr.val);                    /* known phone / computer */
+                if (s_link_kind == NOCSIF_BLE_HOST_ANDROID) hid_map_settle_arm();  /* reconnect: map check */
             }
             /* Read the phone's GAP name first (friendly label), then start ANCS discovery from the read's completion callback. */
             if (peer_name_read(s_anc_conn, false) != 0) {
@@ -2313,6 +2618,16 @@ static int ancs_gap_event(struct ble_gap_event *event, void *arg)
             ESP_LOGI(TAG, "hid: input-report subscribe=%d", (int)s_hid_subscribed);
             if (s_hid_subscribed && s_hid_encrypted) s_hid_state = NOCSIF_HID_READY;
             ios_kbd_check();          /* arm the iOS on-screen-keyboard nudge if this completed the pair */
+        } else {
+            if (s_sc_val_handle == 0)
+                ble_gatts_find_chr(BLE_UUID16_DECLARE(0x1801), BLE_UUID16_DECLARE(0x2A05), NULL, &s_sc_val_handle);
+            if (s_sc_val_handle != 0 && event->subscribe.attr_handle == s_sc_val_handle &&
+                event->subscribe.conn_handle == s_anc_conn) {
+                s_sc_subscribed = event->subscribe.cur_indicate;
+                ESP_LOGI(TAG, "ble: Service Changed indications %s (reason %d)",
+                         s_sc_subscribed ? "on" : "off", (int)event->subscribe.reason);
+                if (s_sc_subscribed && s_link_kind == NOCSIF_BLE_HOST_ANDROID) hid_map_settle_arm();
+            }
         }
         return 0;
     case BLE_GAP_EVENT_NOTIFY_RX: {
@@ -2482,6 +2797,7 @@ static void on_reset(int reason)
     s_hid_subscribed = false;
     s_hid_encrypted = false;
     s_hid_state = NOCSIF_HID_IDLE;
+    s_link_kind = NOCSIF_BLE_HOST_NONE;
     ESP_LOGW(TAG, "NimBLE reset; reason=%d", reason);
 }
 
@@ -3128,7 +3444,7 @@ static void do_ancs_forget(void)
     if (have) {
         ble_store_util_delete_peer(&tgt);
         phone_meta_remove(tgt.val);
-        ios_forget(tgt.val);
+        handset_forget(tgt.val);
         ESP_LOGI(TAG, "ancs: forgot the phone %02X:%02X (other saved hosts kept) — forget NocSif on the phone too",
                  tgt.val[1], tgt.val[0]);
     } else {
@@ -3211,7 +3527,7 @@ static void phone_cfg_load(void)
         }
     }
     s_phone_cnt = cnt;
-    ios_list_load();
+    handset_list_load();
 }
 
 static void phone_slots_save(void)
@@ -3463,7 +3779,7 @@ static void do_phone_forget(void)
     ble_addr_t tgt = s_forget_target;
     /* Metadata was already dropped optimistically by the request fn; delete the pairing keys + drop the
      * live link if this is the connected peer. Needs the host up. */
-    ios_forget(tgt.val);
+    handset_forget(tgt.val);
     if (s_host_up) {
         ble_store_util_delete_peer(&tgt);
         if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE && s_phone_conn_valid &&
@@ -3583,7 +3899,7 @@ static int hid_access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ct
     (void)conn; (void)attr;
     switch ((int)(intptr_t)arg) {
     case HID_A_REPORT_MAP: {
-        /* Per-link map: no keyboard collection for an iPhone outside keyboard mode, so iOS keeps its own
+        /* Per-link map: no keyboard collection for a phone outside keyboard mode, so the phone keeps its own
          * on-screen keyboard. A long map is read in pieces (Read Blob); every piece gets the same answer. */
         bool kbd = hid_map_want_kbd(conn);
         if (conn == s_anc_conn) {
@@ -3591,10 +3907,11 @@ static int hid_access_cb(uint16_t conn, uint16_t attr, struct ble_gatt_access_ct
                 ESP_LOGI(TAG, "hid: host read the HID map (%s)", kbd ? "with keyboard" : "no keyboard");
             s_map_read = true;
             s_map_kbd  = kbd;
-            if (s_link_ios && s_phone_conn_valid) {
-                int i = ios_find(s_phone_conn_addr);
-                if (i >= 0 && (s_ios_kbd[i] != 0) != kbd) { s_ios_kbd[i] = kbd; post(CMD_IOS_SAVE); }
-            }
+            uint8_t lk = s_link_kind;
+            if ((lk == NOCSIF_BLE_HOST_IPHONE || lk == NOCSIF_BLE_HOST_ANDROID) && s_phone_conn_valid)
+                handset_update(s_phone_conn_addr, kbd ? HS_F_KBD : 0, kbd ? 0 : HS_F_KBD);   /* what it holds now */
+            if (lk == NOCSIF_BLE_HOST_ANDROID && !s_map_resync_pending)
+                hid_map_settle_arm();        /* map check once Android's own HID set-up goes quiet */
         }
         int rc = kbd ? hid_chr_read(ctxt->om, HID_MAP_KBD, sizeof HID_MAP_KBD) : 0;
         return rc ? rc : hid_chr_read(ctxt->om, HID_MAP_REST, sizeof HID_MAP_REST);
@@ -3761,7 +4078,7 @@ static void hid_teardown(void)
      * phone companion). Just clear controller mode, which un-mutes alerts. */
     if (!s_hid_mode) return;
     s_hid_mode = 0;
-    s_map_resyncs = 0;                            /* new intent: the iPhone should lose the keyboard */
+    s_map_resyncs = 0;                            /* new intent: a phone should lose the keyboard */
     hid_map_sync("keyboard mode off");
 }
 
@@ -3781,7 +4098,7 @@ static void do_hid_start(void)
     bool was = s_hid_mode != 0;
     s_hid_mode = 1;                 /* controllers active → alerts muted (ui gates the phone ingest on this) */
     phone_cfg_load();
-    if (!was) {                     /* an iPhone link gets its keyboard back for typing */
+    if (!was) {                     /* a phone link gets its keyboard back for typing */
         s_map_resyncs = 0;
         hid_map_sync("keyboard mode on");
     }
@@ -4106,7 +4423,8 @@ static void ble_task(void *arg)
             case CMD_HIDBOND_FORGET:  do_hidbond_forget();   break;
             case CMD_BT_ENABLE:       do_bt_enable(c.arg);   break;
             case CMD_NOTIF_SET:       do_notif_set(c.arg);   break;
-            case CMD_IOS_SAVE:        ios_list_save();       break;
+            case CMD_HS_SAVE:         handset_list_save();   break;
+            case CMD_HOST_SET_PHONE:  do_host_set_phone(c.arg); break;
             }
         }
         if (s_pcap_want) {
@@ -4324,7 +4642,7 @@ nocsif_ble_hid_state_t nocsif_ble_hid_state(void) { return (nocsif_ble_hid_state
 
 bool nocsif_ble_hid_ready(void)
 {
-    /* Not while an iPhone is switching HID maps: reports would hit the old map (or a link about to drop). */
+    /* Not while a phone is switching HID maps: reports would hit the old map (or a link about to drop). */
     return s_hid_conn != BLE_HS_CONN_HANDLE_NONE && s_hid_subscribed && s_hid_encrypted && !s_map_resync_pending;
 }
 
@@ -4392,6 +4710,17 @@ void nocsif_ble_hid_consumer(uint16_t usage)
  * it also settles this link: a pending auto-nudge is cancelled rather than allowed to flip it back. */
 bool nocsif_ble_ios_kbd_toggle(void)
 {
+    if (s_link_kind == NOCSIF_BLE_HOST_ANDROID && s_anc_conn != BLE_HS_CONN_HANDLE_NONE) {
+        /* Android: no keyboard-toggle usage — re-send the map switch instead. Clearing "kept its map" lets a
+         * phone that failed the re-read test (e.g. before an Android update) take it again. */
+        if (s_phone_conn_valid) handset_update(s_phone_conn_addr, 0, HS_F_NOMAPSW | HS_F_MISS1);
+        s_map_resyncs = 0;
+        s_map_link_synced = false;
+        s_map_read = false;                 /* we cannot see which map it holds: re-send it */
+        ESP_LOGI(TAG, "hid: Show phone keyboard on an Android phone — re-sending the HID map");
+        hid_map_sync("Show phone keyboard");
+        return true;
+    }
     if (!nocsif_ble_hid_ready()) {
         ESP_LOGW(TAG, "hid: iOS keyboard toggle ignored — no HID link");
         return false;
@@ -4530,6 +4859,8 @@ bool nocsif_ble_phone_get(int i, nocsif_ble_phone_t *out)
         int sidx = order[i];
         *out = s_phone[sidx];
         out->connected = s_phone_conn_valid && memcmp(s_phone_conn_addr, s_phone[sidx].addr, 6) == 0;
+        int h = handset_find(s_phone[sidx].addr);
+        out->kind = h >= 0 ? handset_kind(s_hs_flags[h]) : NOCSIF_BLE_HOST_OTHER;
         ok = true;
     }
     portEXIT_CRITICAL(&s_phone_mux);
@@ -4572,6 +4903,7 @@ bool nocsif_ble_hid_saved_get(int i, nocsif_ble_phone_t *out)
         int sidx = order[i];
         *out = s_hidbond[sidx];
         out->connected = s_hid_conn_valid && memcmp(s_hid_conn_addr, s_hidbond[sidx].addr, 6) == 0;
+        out->kind = NOCSIF_BLE_HOST_OTHER;
         ok = true;
     }
     portEXIT_CRITICAL(&s_phone_mux);
@@ -4627,6 +4959,9 @@ const char *nocsif_ble_ancs_status_str(void)
         case NOCSIF_ANCS_CONNECTED:   return "connected " BLE_DOT " pairing" BLE_ELL;
         case NOCSIF_ANCS_READY:       return "connected " BLE_DOT " mirroring notifications";
         case NOCSIF_ANCS_FAILED:      return "failed " BLE_DOT " tap Forget phone + retry";
+        case NOCSIF_ANCS_LINKED:      return s_link_kind == NOCSIF_BLE_HOST_ANDROID
+                                             ? "connected " BLE_DOT " Android phone"
+                                             : "connected " BLE_DOT " no notifications on this device";
         default:                      return "off";
     }
 }
@@ -4662,6 +4997,7 @@ const char *nocsif_ble_ancs_tag_str(void)
     if (s_anc_state == NOCSIF_ANCS_ADVERTISING) return "pair";
     if (s_anc_state == NOCSIF_ANCS_CONNECTED)   return "pairing";
     if (s_anc_state == NOCSIF_ANCS_FAILED)      return "failed";
+    if (s_anc_state == NOCSIF_ANCS_LINKED)      return "linked";
     return "phone";
 }
 
@@ -4688,6 +5024,115 @@ const char *nocsif_ble_ams_tag_str(void)
 {
     if (!s_ams_ready) return "—";
     return s_ams_playing ? "playing" : "paused";
+}
+
+void nocsif_ble_media_cmd(int cmd_id)
+{
+    /* iPhone: Apple Media Service only (it ignores most consumer keys) — also while AMS is still coming up
+     * (the PR #359 behaviour), so an iPhone never gets a consumer-key volume step. */
+    if (s_ams_ready || s_link_kind == NOCSIF_BLE_HOST_IPHONE ||
+        s_anc_state == NOCSIF_ANCS_CONNECTED || s_anc_state == NOCSIF_ANCS_READY) {
+        nocsif_ble_ams_cmd(cmd_id);
+        return;
+    }
+    uint16_t usage = 0;                     /* Android / computer: standard HID Consumer media keys */
+    switch (cmd_id) {
+        case NOCSIF_AMS_CMD_PLAY:           /* one toggle usage: Play (0xB0) / Pause (0xB1) map unevenly */
+        case NOCSIF_AMS_CMD_PAUSE:
+        case NOCSIF_AMS_CMD_TOGGLE: usage = NOCSIF_HID_CC_PLAY_PAUSE; break;
+        case NOCSIF_AMS_CMD_NEXT:   usage = NOCSIF_HID_CC_SCAN_NEXT;  break;
+        case NOCSIF_AMS_CMD_PREV:   usage = NOCSIF_HID_CC_SCAN_PREV;  break;
+        case NOCSIF_AMS_CMD_VOL_UP: usage = NOCSIF_HID_CC_VOL_UP;     break;
+        case NOCSIF_AMS_CMD_VOL_DN: usage = NOCSIF_HID_CC_VOL_DOWN;   break;
+        default: break;
+    }
+    if (usage) nocsif_ble_hid_consumer(usage);
+}
+
+/* ---- Host kind (phone vs computer) — public API ---------------------------------------- */
+nocsif_ble_host_kind_t nocsif_ble_link_host_kind(void)
+{
+    if (s_anc_conn == BLE_HS_CONN_HANDLE_NONE) return NOCSIF_BLE_HOST_NONE;
+    uint8_t k = s_link_kind;
+    return k == NOCSIF_BLE_HOST_NONE ? NOCSIF_BLE_HOST_OTHER : (nocsif_ble_host_kind_t)k;
+}
+
+const char *nocsif_ble_host_kind_str(nocsif_ble_host_kind_t k)
+{
+    switch (k) {
+        case NOCSIF_BLE_HOST_IPHONE:  return "iPhone";
+        case NOCSIF_BLE_HOST_ANDROID: return "Android phone";
+        case NOCSIF_BLE_HOST_OTHER:   return "computer";
+        default:                      return "";
+    }
+}
+
+static uint8_t           s_hostset_addr[6];   /* LVGL-task request → worker applies (serialized user action) */
+static volatile bool     s_hostset_pending;
+
+void nocsif_ble_host_set_phone(const uint8_t addr[6], bool phone)
+{
+    if (!addr) return;
+    memcpy(s_hostset_addr, addr, 6);
+    s_hostset_pending = true;
+    post_arg(CMD_HOST_SET_PHONE, phone ? 1 : 0);
+}
+
+/* Worker: apply a Saved-devices "Set as phone / computer". An iPhone (ANCS-known) is left alone — the UI
+ * does not offer it there. A phone mark starts as "switching unknown", so the re-read test runs again. */
+static void do_host_set_phone(int phone)
+{
+    if (!s_hostset_pending) return;
+    s_hostset_pending = false;
+    uint8_t a[6];
+    memcpy(a, s_hostset_addr, 6);
+    phone_cfg_load();
+    int i = handset_find(a);
+    uint8_t f = i >= 0 ? s_hs_flags[i] : HS_F_KBD;
+    if (i >= 0 && handset_kind(f) == NOCSIF_BLE_HOST_IPHONE) {
+        ESP_LOGW(TAG, "ble: %02X:%02X is an iPhone (ANCS) — phone/computer mark ignored", a[1], a[0]);
+        return;
+    }
+    handset_put(a, (uint8_t)((f & HS_F_KBD) | (phone ? HS_F_ANDROID : HS_F_COMPUTER)));
+    ESP_LOGI(TAG, "ble: host %02X:%02X set to %s by the user", a[1], a[0], phone ? "phone" : "computer");
+    if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE && s_phone_conn_valid && memcmp(s_phone_conn_addr, a, 6) == 0) {
+        s_link_kind = phone ? NOCSIF_BLE_HOST_ANDROID : NOCSIF_BLE_HOST_OTHER;
+        s_map_resyncs = 0;
+        s_map_link_synced = false;
+        hid_map_sync(phone ? "marked as a phone" : "marked as a computer");
+    }
+}
+
+bool nocsif_ble_hid_map_switching(void) { return s_map_resync_pending; }
+
+int nocsif_ble_diag_json(char *buf, size_t n)
+{
+    if (!buf || n < 2) return 0;
+    char nm[BLE_NAME_MAX];
+    int k = 0;
+    for (const char *p = s_meta_name; *p && k < (int)sizeof nm - 1; p++) nm[k++] = (*p == '"' || *p == '\\') ? '_' : *p;
+    nm[k] = '\0';
+    int o = snprintf(buf, n, "\"link\":\"%s\",\"ancs\":%d,\"hid\":%d,\"hid_ready\":%s,\"kbd_mode\":%s,"
+                             "\"map_read\":%s,\"map_kbd\":%s,\"map_switching\":%s,\"probe\":%s,\"sc\":%s,"
+                             "\"name\":\"%s\",\"appear\":%d,\"ams\":%s,\"handsets\":[",
+                     nocsif_ble_host_kind_str(nocsif_ble_link_host_kind()), s_anc_state, s_hid_state,
+                     nocsif_ble_hid_ready() ? "true" : "false", s_hid_mode ? "true" : "false",
+                     s_map_read ? "true" : "false", s_map_kbd ? "true" : "false",
+                     s_map_resync_pending ? "true" : "false", s_map_probe ? "true" : "false",
+                     s_sc_subscribed ? "true" : "false",
+                     s_anc_conn != BLE_HS_CONN_HANDLE_NONE ? nm : "", (int)s_meta_appear,
+                     s_ams_ready ? "true" : "false");
+    uint8_t addr[HANDSET_MAX][6], fl[HANDSET_MAX];
+    portENTER_CRITICAL(&s_phone_mux);
+    int hn = s_hs_cnt;
+    memcpy(addr, s_hs_addr, sizeof addr);
+    memcpy(fl, s_hs_flags, sizeof fl);
+    portEXIT_CRITICAL(&s_phone_mux);
+    for (int i = 0; i < hn && o > 0 && o < (int)n; i++)
+        o += snprintf(buf + o, n - o, "%s{\"a\":\"%02X:%02X\",\"f\":%u,\"k\":\"%s\"}", i ? "," : "",
+                      addr[i][1], addr[i][0], fl[i], nocsif_ble_host_kind_str((nocsif_ble_host_kind_t)handset_kind(fl[i])));
+    if (o > 0 && o < (int)n) o += snprintf(buf + o, n - o, "]");
+    return o < (int)n ? o : (int)n - 1;
 }
 
 /* ---- published state (LVGL-task-safe) ---------------------------------------------- */

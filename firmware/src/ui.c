@@ -14265,13 +14265,17 @@ static void ble_notif_tick(lv_timer_t *t)
             break;
         case NOCSIF_ANCS_FAILED:
             msg = "pairing failed " NOCSIF_DOT " tap Forget phone, then re-pair"; break;
+        case NOCSIF_ANCS_LINKED:   /* bonded, but this host has no Apple notification service */
+            msg = nocsif_ble_link_host_kind() == NOCSIF_BLE_HOST_ANDROID
+                ? "Android phone connected " NOCSIF_DOT " it shares no notifications with the watch"
+                : "connected " NOCSIF_DOT " this device shares no notifications"; break;
         default:
             msg = "starting\xE2\x80\xA6"; break;
         }
     }
     wifi_set_label(s_ntf->status, msg);
     lv_obj_set_style_text_color(s_ntf->status,
-        st == NOCSIF_ANCS_READY ? NOCSIF_GOLD
+        st == NOCSIF_ANCS_READY || st == NOCSIF_ANCS_LINKED ? NOCSIF_GOLD
                                 : (st == NOCSIF_ANCS_FAILED ? NOCSIF_STEEL : NOCSIF_VIOLET), 0);
 
     for (int i = 0; i < NOTIF_ROWS; i++) {
@@ -14412,6 +14416,7 @@ static lv_obj_t *s_pp_overlay;
 static uint8_t   s_pp_addr[6];
 static uint8_t   s_pp_atype;
 static bool      s_pp_is_hid;            /* the popup is for a HID keyboard host, not a phone */
+static uint8_t   s_pp_kind;              /* nocsif_ble_host_kind_t of a saved phone-link entry */
 
 static void saved_phones_fill(lv_obj_t *list);   /* fwd */
 
@@ -14433,6 +14438,29 @@ static void phone_popup_forget_cb(lv_event_t *e)
     else             nocsif_ble_phone_forget(s_pp_addr, s_pp_atype);
     phone_popup_close();
     if (s_saved_list) saved_phones_fill(s_saved_list);   /* refresh the list in place */
+}
+/* Saved devices: the owner corrects the watch's guess for a host without ANCS. A phone loses the keyboard
+ * outside keyboard mode (so it keeps its on-screen keyboard); a computer keeps it. Never offered for an
+ * iPhone (ANCS identifies it). */
+static void phone_popup_kind_cb(lv_event_t *e)
+{
+    (void)e;
+    bool phone = s_pp_kind != NOCSIF_BLE_HOST_ANDROID;   /* the button flips the current mark */
+    nocsif_ble_host_set_phone(s_pp_addr, phone);
+    nocsif_toast(phone ? "Treated as a phone" : "Treated as a computer");
+    phone_popup_close();
+    if (s_saved_list) saved_phones_fill(s_saved_list);
+}
+
+/* Short kind tag for a saved phone-link entry ("" when unknown). */
+static const char *saved_kind_tag(uint8_t kind)
+{
+    switch (kind) {
+    case NOCSIF_BLE_HOST_IPHONE:  return "iPhone";
+    case NOCSIF_BLE_HOST_ANDROID: return "Android";
+    case NOCSIF_BLE_HOST_OTHER:   return "computer";
+    default:                      return "";
+    }
 }
 
 /* A chromeless (no-background) action button for the saved-device popup — outline only, width-sized so a
@@ -14468,6 +14496,7 @@ static void phone_popup_ex(const nocsif_ble_phone_t *p, bool is_hid)
     memcpy(s_pp_addr, p->addr, 6);
     s_pp_atype = p->addr_type;
     s_pp_is_hid = is_hid;
+    s_pp_kind = p->kind;
 
     lv_obj_t *ov = lv_obj_create(lv_layer_top());
     lv_obj_remove_style_all(ov);
@@ -14502,9 +14531,11 @@ static void phone_popup_ex(const nocsif_ble_phone_t *p, bool is_hid)
     lv_obj_set_style_text_align(title, LV_TEXT_ALIGN_CENTER, 0);
 
     lv_obj_t *sub = lv_label_create(card);
-    lv_label_set_text(sub, p->connected ? "connected"
-                          : is_hid       ? "keyboard " NOCSIF_DOT " saved"
-                                         : "saved");
+    const char *kt = is_hid ? "" : saved_kind_tag(p->kind);
+    if (kt[0]) lv_label_set_text_fmt(sub, "%s " NOCSIF_DOT " %s", kt, p->connected ? "connected" : "saved");
+    else lv_label_set_text(sub, p->connected ? "connected"
+                               : is_hid       ? "keyboard " NOCSIF_DOT " saved"
+                                              : "saved");
     lv_obj_add_style(sub, &nocsif_style_font_tag_small, 0);
     lv_obj_set_style_text_color(sub, p->connected ? NOCSIF_VIOLET : NOCSIF_ASH, 0);
     lv_obj_set_style_pad_bottom(sub, 4, 0);
@@ -14523,6 +14554,10 @@ static void phone_popup_ex(const nocsif_ble_phone_t *p, bool is_hid)
     if (!is_hid) {
         popup_btn(btnrow, "Connect", NOCSIF_VIOLET, phone_popup_connect_cb, 140);
         popup_btn(btnrow, "Forget",  NOCSIF_BONE,   phone_popup_forget_cb,  140);
+        /* A host without ANCS: let the owner correct the phone / computer guess (keyboard rule). */
+        if (p->kind == NOCSIF_BLE_HOST_ANDROID || p->kind == NOCSIF_BLE_HOST_OTHER)
+            popup_btn(card, p->kind == NOCSIF_BLE_HOST_ANDROID ? "Set as computer" : "Set as phone",
+                      NOCSIF_BONE, phone_popup_kind_cb, 292);
     } else {
         popup_btn(btnrow, "Forget device", NOCSIF_BONE, phone_popup_forget_cb, 200);
     }
@@ -14635,15 +14670,18 @@ static void saved_phones_fill(lv_obj_t *list)
         lv_obj_add_style(empty, &nocsif_style_font_caption, 0);
         lv_obj_set_style_text_color(empty, NOCSIF_ASH, 0);
         lv_obj_set_style_pad_top(empty, 8, 0);
-        lv_label_set_text(empty, "No saved devices yet.\n\nPair a phone from iOS Settings " NOCSIF_DOT
-                                 " Bluetooth (NocSif), or a computer/keyboard host (NocSif Kbd).");
+        lv_label_set_text(empty, "No saved devices yet.\n\nPair a phone or computer from its Bluetooth settings"
+                                 " (NocSif), or a keyboard host (NocSif Kbd).");
         return;
     }
     for (int i = 0; i < np; i++) {
         nocsif_ble_phone_t p;
         if (!nocsif_ble_phone_get(i, &p)) continue;
-        lv_obj_t *row = nocsif_menu_add_row(list, NOCSIF_ICON_PHONE, p.name, NULL,
-                                            p.connected ? "connected" : "saved",
+        const char *kt = saved_kind_tag(p.kind);
+        lv_obj_t *row = nocsif_menu_add_row(list,
+                                            p.kind == NOCSIF_BLE_HOST_OTHER ? NOCSIF_ICON_MON : NOCSIF_ICON_PHONE,
+                                            p.name, NULL,
+                                            p.connected ? "connected" : (kt[0] ? kt : "saved"),
                                             NOCSIF_TAG_VALUE, false, NULL);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(row, saved_phone_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);
@@ -14713,6 +14751,11 @@ static void cp_tick(lv_timer_t *t)
             /* A real pairing failure — the controller is resident, so this is never a memory refusal. */
             msg = "couldn't connect " NOCSIF_DOT " retry the pairing on your phone";
             col = NOCSIF_STEEL; break;
+        case NOCSIF_ANCS_LINKED:   /* bonded host without ANCS: an Android phone or a computer */
+            msg = nocsif_ble_link_host_kind() == NOCSIF_BLE_HOST_ANDROID
+                ? "connected " NOCSIF_DOT " Android phone " NOCSIF_DOT " controllers + media keys"
+                : "connected " NOCSIF_DOT " controllers + media keys";
+            col = NOCSIF_GOLD; break;
         default:
             msg = "ready " NOCSIF_DOT " tap Connect to phone"; col = NOCSIF_ASH; break;
         }
@@ -14956,10 +14999,12 @@ static lv_obj_t *s_msw_pill, *s_msw_lbl, *s_msw_spin;
 
 static void mode_switch_begin(msw_dir_t dir)
 {
-    /* Only meaningful when a PHONE companion is on the link (the switch is companion <-> keyboard). A
-     * computer host is always a keyboard, and with nothing linked there is nothing to switch. */
+    /* Only meaningful when a PHONE is on the link (an iPhone companion <-> keyboard, or an Android phone's
+     * HID map gaining / losing the keyboard). A computer host is always a keyboard, and with nothing linked
+     * there is nothing to switch. */
     nocsif_ble_ancs_state_t ast = nocsif_ble_ancs_state();
-    if (ast != NOCSIF_ANCS_CONNECTED && ast != NOCSIF_ANCS_READY) return;
+    bool android = nocsif_ble_link_host_kind() == NOCSIF_BLE_HOST_ANDROID;
+    if (!android && ast != NOCSIF_ANCS_CONNECTED && ast != NOCSIF_ANCS_READY) return;
     if (s_msw_dir == dir) return;                 /* already showing this switch — don't restart it */
     s_msw_dir = dir; s_msw_done = false;
     s_msw_start_ms = lv_tick_get(); s_msw_done_ms = 0;
@@ -14967,7 +15012,9 @@ static void mode_switch_begin(msw_dir_t dir)
 static bool msw_reached(void)
 {
     if (s_msw_dir == MSW_TO_KBD)   return nocsif_ble_hid_ready();
-    if (s_msw_dir == MSW_TO_PHONE) return nocsif_ble_ancs_state() == NOCSIF_ANCS_READY;
+    if (s_msw_dir == MSW_TO_PHONE) return nocsif_ble_link_host_kind() == NOCSIF_BLE_HOST_ANDROID
+                                          ? !nocsif_ble_hid_map_switching()
+                                          : nocsif_ble_ancs_state() == NOCSIF_ANCS_READY;
     return true;
 }
 static void msw_end(void)
@@ -15278,27 +15325,12 @@ typedef struct {
 } cmedia_t;
 static cmedia_t *s_cmd;
 
-/* iPhone drives now-playing over AMS (HID consumer keys are ignored there); a computer has no AMS, so it
- * gets the standard HID Consumer media keys instead. Gated on ANCS-present (= Apple) so neither host ever
- * gets a double-action. */
+/* iPhone drives now-playing over AMS (HID consumer keys are ignored there); an Android phone or a computer
+ * has no AMS, so it gets the standard HID Consumer media keys instead — nocsif_ble_media_cmd picks one, never
+ * both, so no host gets a double action. */
 static void cm_cmd_cb(lv_event_t *e)
 {
-    int cmd = (int)(intptr_t)lv_event_get_user_data(e);
-    nocsif_ble_ancs_state_t st = nocsif_ble_ancs_state();
-    if (st == NOCSIF_ANCS_CONNECTED || st == NOCSIF_ANCS_READY) {
-        nocsif_ble_ams_cmd(cmd);                 /* iPhone: Apple Media Service */
-        return;
-    }
-    uint16_t usage = 0;                           /* computer: HID Consumer media keys */
-    switch (cmd) {
-        case NOCSIF_AMS_CMD_PREV:   usage = NOCSIF_HID_CC_SCAN_PREV;  break;
-        case NOCSIF_AMS_CMD_TOGGLE: usage = NOCSIF_HID_CC_PLAY_PAUSE; break;
-        case NOCSIF_AMS_CMD_NEXT:   usage = NOCSIF_HID_CC_SCAN_NEXT;  break;
-        case NOCSIF_AMS_CMD_VOL_DN: usage = NOCSIF_HID_CC_VOL_DOWN;   break;
-        case NOCSIF_AMS_CMD_VOL_UP: usage = NOCSIF_HID_CC_VOL_UP;     break;
-        default: break;
-    }
-    if (usage) nocsif_ble_hid_consumer(usage);
+    nocsif_ble_media_cmd((int)(intptr_t)lv_event_get_user_data(e));
 }
 
 static void cm_tick(lv_timer_t *t)
@@ -15320,6 +15352,7 @@ static void cm_tick(lv_timer_t *t)
     }
     else if (st == NOCSIF_ANCS_CONNECTED)   msg = "connected " NOCSIF_DOT " confirm pairing on your phone";
     else if (st == NOCSIF_ANCS_READY)       msg = "connected " NOCSIF_DOT " waiting for media";
+    else if (st == NOCSIF_ANCS_LINKED)      msg = "media keys " NOCSIF_DOT " no track info from this device";
     else                                    msg = "waiting for phone " NOCSIF_DOT " pair from Settings";
     wifi_set_label(s_cmd->status, msg);
     lv_obj_set_style_text_color(s_cmd->status, m.connected ? NOCSIF_GOLD : NOCSIF_VIOLET, 0);
@@ -31462,7 +31495,7 @@ static void conn_fill(void)
     /* Phone: the bonded-phone ANCS link, a foreground mirror, live while connected/mirroring */
     nocsif_ble_ancs_state_t ast = nocsif_ble_ancs_state();
     conn_line_set(s_connv->ble, nocsif_ble_ancs_status_str(),
-                  ast == NOCSIF_ANCS_CONNECTED || ast == NOCSIF_ANCS_READY);
+                  ast == NOCSIF_ANCS_CONNECTED || ast == NOCSIF_ANCS_READY || ast == NOCSIF_ANCS_LINKED);
 
     /* Sub-GHz LoRa — ready once the radio has been brought up. */
     conn_line_set(s_connv->lora, nocsif_lora_status_str(), nocsif_lora_available());
@@ -36502,7 +36535,7 @@ static void nocsif_companion_state_json(char *buf, size_t len)
 static void cc_media_cmd_cb(lv_event_t *e)
 {
     int cmd = (int)(intptr_t)lv_event_get_user_data(e);
-    nocsif_ble_ams_cmd(cmd);
+    nocsif_ble_media_cmd(cmd);          /* AMS on an iPhone, HID media keys on an Android phone / computer */
 }
 
 /* Runs only while the CC shade is open: mirrors the phone's now-playing onto the media card, tints the play glyph by play state, and pulls the volume slider to the phone's level, unless mid-drag. */
@@ -36524,7 +36557,11 @@ static void cc_media_tick(lv_timer_t *t)
                 lv_label_set_text(s_cc_mt, m.title);
             }
         } else {
-            lv_label_set_text(s_cc_mt, "Nothing playing");
+            /* No AMS (an Android phone / a computer): the buttons still send media keys, but there is no
+             * now-playing to show. */
+            nocsif_ble_host_kind_t hk = nocsif_ble_link_host_kind();
+            lv_label_set_text(s_cc_mt, (!m.connected && (hk == NOCSIF_BLE_HOST_ANDROID || hk == NOCSIF_BLE_HOST_OTHER))
+                                       ? "Media keys" : "Nothing playing");
         }
     }
     if (s_cc_play) {
