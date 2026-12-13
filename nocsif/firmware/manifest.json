@@ -1,17 +1,17 @@
 {
-  "version": "14809f7",
-  "build": "2026-11-08T17:41:44Z",
+  "version": "19d0b32",
+  "build": "2026-12-13T00:41:38Z",
   "file": "firmware.bin",
-  "size": 3205712,
-  "sha256": "ab16e851b8fe865e9d030fe2effa43eba5b555776ff4743d9e4603236c6bd9e2",
-  "notes": "NFC Read/Write UI + NDEF decode + Type-2-Tag dump + EMV reader scaffold; NFC self-test fix",
-  "source": "14809f7",
+  "size": 3447168,
+  "sha256": "0f6933f1ea4f1444046e9951ac75f01ff9f08c52d2d0a3991fb01f8b95c30ec0",
+  "notes": "NFC MIFARE Classic card emulation + Signal Hunt per-radio pinpointing + reliable LoRa alerts; Wi-Fi captive-portal sign-in; reliable iPhone pairing + keyboard; Sounds/Haptics/DND + per-alert controls; lower-RAM UI apps framework",
+  "source": "19d0b32",
   "parts": [
     {
       "file": "bootloader.bin",
       "offset": "0x0",
       "size": 22368,
-      "sha256": "3221440224e7e7912fa330b74fce5450d69958e8d5bd1d6db4a7c0d895cbe017"
+      "sha256": "a8c861e0c6a334ac7953573ed9ab3f259982ebb34ace1aa39cbea61d3a7313a3"
     },
     {
       "file": "partitions.bin",
@@ -28,8 +28,8 @@
     {
       "file": "firmware.bin",
       "offset": "0x20000",
-      "size": 3205712,
-      "sha256": "ab16e851b8fe865e9d030fe2effa43eba5b555776ff4743d9e4603236c6bd9e2"
+      "size": 3447168,
+      "sha256": "0f6933f1ea4f1444046e9951ac75f01ff9f08c52d2d0a3991fb01f8b95c30ec0"
     }
   ]
 }
