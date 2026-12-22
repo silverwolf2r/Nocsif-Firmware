@@ -167,6 +167,33 @@ esp_err_t tinyusb_msc_new_storage_spiflash(const tinyusb_msc_storage_config_t *c
  */
 esp_err_t tinyusb_msc_new_storage_sdmmc(const tinyusb_msc_storage_config_t *config,
                                         tinyusb_msc_storage_handle_t *handle);
+
+/**
+ * @brief NocSif addition (File Share speed): what the USB host has read from the SD/MMC medium.
+ *
+ * Counted on the host's READ(10) path only (the app's own FAT I/O does not go through the medium).
+ * fat_sectors is learned from the host's OWN reads of the partition table and boot sector (and, on
+ * exFAT, the root directory), so the firmware needs no extra card I/O to know how big a mount scan is:
+ * Windows reads the whole first FAT when it mounts a FAT32 volume, and nothing can open the drive until
+ * it has. On exFAT the equivalent is the (small) allocation bitmap.
+ */
+typedef struct {
+    uint32_t reads;             /*!< Host READ(10) chunks served from the medium. */
+    uint32_t ra_hits;           /*!< ...of which were served from the read-ahead buffer. */
+    uint32_t bytes;             /*!< Bytes served to the host (wraps at 4 GB; telemetry only). */
+    int64_t  first_read_us;     /*!< esp_timer time of the first host read since the reset (0 = none). */
+    int64_t  last_read_us;      /*!< esp_timer time of the latest host read (0 = none). */
+    uint32_t fat_sectors;       /*!< Sectors in the mount-scan region: the first FAT on FAT12/16/32, the
+                                     allocation bitmap on exFAT (0 = not learned yet). */
+    uint32_t fat_read_sectors;  /*!< Sectors of that region the host has read so far (can exceed fat_sectors on re-reads). */
+    bool     exfat;             /*!< The host is mounting an exFAT volume (no FAT-sized scan to wait for). */
+} tinyusb_msc_sdmmc_stats_t;
+
+/** @brief Zero the host-read telemetry (call when a File Share session starts). */
+void tinyusb_msc_sdmmc_stats_reset(void);
+
+/** @brief Snapshot the host-read telemetry. Safe from any task. */
+void tinyusb_msc_sdmmc_stats_get(tinyusb_msc_sdmmc_stats_t *out);
 #endif // SOC_SDMMC_HOST_SUPPORTED
 
 /**

@@ -580,6 +580,26 @@ static void cmd_test(int id, cJSON *root)
     }
     else if (!strcmp(t, "nfc"))  { nocsif_nfc_request_selftest();            reply_end(id, "\"msg\":\"NFC RF front-end self-test started — verdict in the log\""); }
     else if (!strcmp(t, "aat"))  { nocsif_nfc_request_aat_sweep();            reply_end(id, "\"msg\":\"NFC AAT antenna sweep started — table in the log\""); }
+    else if (!strcmp(t, "aat2")) { nocsif_nfc_request_aat_grid();             reply_end(id, "\"msg\":\"NFC AAT 5x5 grid started — table in the log\""); }
+    else if (!strcmp(t, "nfcreg")) { nocsif_nfc_request_reg_sweep();          reply_end(id, "\"msg\":\"NFC regulator sweep started — table in the log\""); }
+    else if (!strcmp(t, "fieldmeter")) {
+        int s = jint(root, "s", 20);
+        nocsif_nfc_request_field_meter(s > 0 ? (unsigned)s : 20U);
+        reply_end(id, "\"msg\":\"NFC reader-field meter started — bring the watch to a reader; levels in the log\"");
+    }
+    else if (!strcmp(t, "tune")) {
+        /* Runtime NFC range overrides; any field left out keeps its current value. Not persisted. */
+        char m[160];
+        if (nocsif_nfc_set_tune(jint(root, "rxboost", NOCSIF_NFC_TUNE_KEEP), jint(root, "reg", NOCSIF_NFC_TUNE_KEEP),
+                                jint(root, "lrx", NOCSIF_NFC_TUNE_KEEP), jint(root, "trg", NOCSIF_NFC_TUNE_KEEP),
+                                jint(root, "ptm", NOCSIF_NFC_TUNE_KEEP), m, sizeof m)) {
+            char out[200];
+            snprintf(out, sizeof out, "\"msg\":\"%s\"", m);
+            reply_end(id, out);
+        } else {
+            reply_err(id, m);
+        }
+    }
     else if (!strcmp(t, "nested")) { nocsif_nfc_request_nested_probe();       reply_end(id, "\"msg\":\"NFC nested feasibility probe started — verdict in the log\""); }
     else if (!strcmp(t, "capture")) { nocsif_nfc_request_reader_capture();    reply_end(id, "\"msg\":\"NFC reader-auth capture started (emulating Classic ~12 s) — present to a reader; frames in the log\""); }
     else if (!strcmp(t, "magic")) { nocsif_nfc_request_magic_probe();         reply_end(id, "\"msg\":\"NFC magic-tag probe started — hold a tag; class verdict in the log\""); }
@@ -590,7 +610,7 @@ static void cmd_test(int id, cJSON *root)
     else if (!strcmp(t, "lora")) { nocsif_lora_request_hunt_selftest();       reply_end(id, "\"msg\":\"LoRa passive RSSI probe started — verdict in the log\""); }
     else if (!strcmp(t, "lora-reset")) { nocsif_lora_request_recover_selftest(); reply_end(id, "\"msg\":\"LoRa stuck-radio recovery self-test started — verdict in the log\""); }
     else if (!strcmp(t, "gnss")) { nocsif_gnss_request_selftest();            reply_end(id, "\"msg\":\"GNSS self-test started — verdict in the log\""); }
-    else reply_err(id, "unknown test (tone | haptic | nfc | aat | nested | nested-solve | emu | autopwn | capture | solve | lora | lora-reset | gnss)");
+    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | autopwn | capture | solve | lora | lora-reset | gnss)");
 }
 
 /* ---- microSD --------------------------------------------------------------------------------- */
@@ -601,11 +621,12 @@ static void cmd_sd_info(int id)
     const int det = nocsif_sdcard_detect();          /* the slot's card-detect switch: 1 in, 0 empty, -1 unknown */
     sdmmc_card_t *card = nocsif_sdcard_card();
     uint32_t clus = 0, fat = 0;
-    nocsif_sdfs_geometry(&clus, &fat);               /* the FAT is what a host reads end to end on mount */
-    char extra[240];
+    const char *fs = "";
+    nocsif_sdfs_geometry(&clus, &fat, &fs);          /* on FAT32 the FAT is what a host reads end to end on mount */
+    char extra[256];
     snprintf(extra, sizeof extra, "\"present\":%s,\"total\":%llu,\"free\":%llu,\"detect\":%d,\"khz\":%d,"
-             "\"cluster\":%u,\"fat\":%u", p ? "true" : "false", (unsigned long long)t, (unsigned long long)f,
-             det, card ? card->real_freq_khz : 0, (unsigned)clus, (unsigned)fat);
+             "\"fs\":\"%s\",\"cluster\":%u,\"fat\":%u", p ? "true" : "false", (unsigned long long)t,
+             (unsigned long long)f, det, card ? card->real_freq_khz : 0, fs, (unsigned)clus, (unsigned)fat);
     reply_end(id, extra);
 }
 
@@ -1021,6 +1042,49 @@ static bool on_lvgl(lv_async_cb_t fn, void *arg)
     return true;
 }
 
+/* `home [snap=0|1] [lbl=0|1] [ic=0|1] [bg=0|1]` — Home render A/B + profile. snap = cached planet icons
+ * on/off; lbl / ic / bg = 1 hides the planet names / icons / wallpaper (diagnostics, not persisted; all run
+ * on the LVGL task). Replies with the LVGL lag gauge and the render profile accumulated SINCE THE PREVIOUS
+ * `home` call (then restarts it): per-frame us for the refresh and its parts, dirty rects + pixels. */
+static void home_snap_async(void *arg) { nocsif_ui_home_snap(arg != NULL); }
+static void home_ab_async(void *arg)
+{
+    int v = (int)(intptr_t)arg;   /* 2 bits per knob: 0 = leave, 1 = off(show), 2 = on(hide) */
+    nocsif_ui_home_ab(((v >> 0) & 3) - 1, ((v >> 2) & 3) - 1, ((v >> 4) & 3) - 1);
+}
+static void cmd_home(int id, cJSON *root)
+{
+    const int snap = jint(root, "snap", -1);
+    const int lbl = jint(root, "lbl", -1), ic = jint(root, "ic", -1), bg = jint(root, "bg", -1);
+    if (snap == 0 || snap == 1) {
+        if (!on_lvgl(home_snap_async, snap ? (void *)1 : NULL)) { reply_err(id, "UI busy"); return; }
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    if (lbl >= 0 || ic >= 0 || bg >= 0) {
+        int v = ((lbl < 0 ? 0 : (lbl ? 2 : 1)) << 0) | ((ic < 0 ? 0 : (ic ? 2 : 1)) << 2) | ((bg < 0 ? 0 : (bg ? 2 : 1)) << 4);
+        if (!on_lvgl(home_ab_async, (void *)(intptr_t)v)) { reply_err(id, "UI busy"); return; }
+        vTaskDelay(pdMS_TO_TICKS(300));
+    }
+    uint32_t avg = 0, mx = 0;
+    nocsif_ui_lvgl_tick_stats(&avg, &mx);
+    nocsif_ui_render_prof_t p;
+    nocsif_ui_render_prof(&p, true);
+    const uint32_t n = p.frames ? p.frames : 1;
+    char extra[420];
+    snprintf(extra, sizeof extra,
+             "\"snap\":%d,\"lvgl_avg_x10\":%u,\"lvgl_max_ms\":%u,\"frames\":%u,\"win_ms\":%u,\"fps_x10\":%u,"
+             "\"refr_us\":%u,\"refr_max_us\":%u,\"layout_us\":%u,\"flush_cb_us\":%u,\"flush_wait_us\":%u,"
+             "\"draw_us\":%u,\"loop_us\":%u,\"rects\":%u,\"kpx\":%u,\"kpx_max\":%u",
+             nocsif_ui_home_snap_on() ? 1 : 0, (unsigned)avg, (unsigned)mx, (unsigned)p.frames,
+             (unsigned)(p.win_us / 1000), (unsigned)(p.win_us ? (uint64_t)p.frames * 10000000ULL / p.win_us : 0),
+             (unsigned)(p.refr_us / n), (unsigned)p.refr_max_us, (unsigned)(p.layout_us / n),
+             (unsigned)(p.flush_cb_us / n), (unsigned)(p.flush_wait_us / n),
+             (unsigned)((p.refr_us - p.layout_us - p.flush_cb_us - p.flush_wait_us) / n),
+             (unsigned)(p.frames > 1 ? p.loop_us / (p.frames - 1) : 0),
+             (unsigned)(p.rects / n), (unsigned)(p.px / n / 1000), (unsigned)(p.px_max / 1000));
+    reply_end(id, extra);
+}
+
 static void cmd_log_tail(int id, cJSON *root)
 {
     int n = jint(root, "n", 2048);
@@ -1137,6 +1201,8 @@ static void cmd_gw(int id, cJSON *root)
         if (txb >= 0) nocsif_wifi_mirror_txb(txb);
         const int idle = jint(root, "idle", -1);
         if (idle >= 0) nocsif_wifi_mirror_idle(idle);
+        const int pace = jint(root, "pace", -1);
+        if (pace >= 0) nocsif_wifi_mirror_pace_mode(pace);
         if (fps >= 0 || q >= 0 || pause >= 0 || prio >= 0) nocsif_wifi_mirror_tune(fps, q, pause, prio);
         if (hi > 0 || lo > 0 || tos >= 0) nocsif_wifi_mirror_pace(hi, lo, tos);
         nocsif_mirror_stats_t ms; nocsif_wifi_mirror_stats(&ms);
@@ -1147,7 +1213,7 @@ static void cmd_gw(int id, cJSON *root)
                  "\"interval_ms\":%u,\"lvgl_avg_x10\":%u,\"lvgl_max_ms\":%u,\"paused\":%u,\"prio\":%u,"
                  "\"hi\":%u,\"lo\":%u,\"tos\":%u,\"captures\":%u,\"sub\":%u,\"blk\":%u,\"imem\":%u,\"fwd\":%u,\"fwd_pps\":%u,"
                  "\"enc_us\":%u,\"bytes_frame\":%u,\"codec\":%u,\"diff\":%u,\"early\":%u,\"nodelay\":%u,\"tap_us_s\":%u,\"txb\":%u,\"rl\":[%u,%u,%u,%u,%u,%u],"
-                 "\"flushes\":%u,\"idle_ms\":%u,\"surface\":%d,\"dma_largest\":%u",
+                 "\"flushes\":%u,\"idle_ms\":%u,\"pace\":%u,\"surface\":%d,\"dma_largest\":%u",
                  (unsigned)ms.frames, (unsigned)ms.fps_x10, (unsigned)ms.enc_avg_ms, (unsigned)ms.enc_max_ms,
                  (unsigned)ms.kb_per_frame, (unsigned)ms.dirty_pct, (unsigned)ms.stalls, (unsigned)ms.resets,
                  (unsigned)ms.enc_fail, (unsigned)ms.quality, (unsigned)ms.send_kbps, (unsigned)ms.clients,
@@ -1157,7 +1223,7 @@ static void cmd_gw(int id, cJSON *root)
                  (unsigned)ms.enc_avg_us, (unsigned)ms.bytes_frame, (unsigned)ms.codec, (unsigned)ms.diff, (unsigned)ms.early,
                  (unsigned)ms.nodelay, (unsigned)ms.tap_us_s, (unsigned)ms.txb,
                  (unsigned)ms.rl_read, (unsigned)ms.rl_flush, (unsigned)ms.rl_cap, (unsigned)ms.rl_take, (unsigned)ms.rl_enc,
-                 (unsigned)ms.rl_sent, (unsigned)ms.flushes, (unsigned)ms.idle_ms,
+                 (unsigned)ms.rl_sent, (unsigned)ms.flushes, (unsigned)ms.idle_ms, (unsigned)ms.pace,
                  nocsif_wifi_companion_active(),
                  (unsigned)nocsif_int_dma_largest());
         reply_end(id, mj);
@@ -1330,10 +1396,93 @@ static void cmd_mem(int id, cJSON *root)
  *   wifi a=signin_check on=0|1       "Check for sign-in pages" on every join
  *   wifi a=signin_net on=0|1 [ssid=] per network: 0 = never auto-accept there (default: this network)
  *   wifi a=signin_probe url=… [recheck=s]  bench: probe this URL instead of the public check, re-check every s
- *                                    seconds (RAM only; url="" / recheck=0 restore the defaults) */
+ *                                    seconds (RAM only; url="" / recheck=0 restore the defaults)
+ *   wifi a=signin_form               NEEDS_INPUT: the fields the page asks for, one "f" line each
+ *   wifi a=signin_fill vals={name:value,…}  fill them in and sign in (by field name; a box takes 0/1, a choice
+ *                                    its value or its text; fields left out keep their defaults). Values go to
+ *                                    the sign-in run only, are never logged or saved */
 /* `wifi a=tune` persists through the LVGL task: NVS writes must not run on this PSRAM-stacked task. */
-static int s_tune_req[4];
-static void tune_save_async(void *arg) { (void)arg; nocsif_wifi_lean_tune_save(s_tune_req[0], s_tune_req[1], s_tune_req[2], s_tune_req[3]); }
+static int s_tune_req[6];   /* srx stx rxq agg atx reset */
+static void tune_save_async(void *arg)
+{
+    (void)arg;
+    if (s_tune_req[5] == 1) nocsif_wifi_lean_tune_reset();
+    nocsif_wifi_lean_tune_save(s_tune_req[0], s_tune_req[1], s_tune_req[2], s_tune_req[3], s_tune_req[4]);
+}
+
+/* wifi a=signin_form: one line per field, then the form id. */
+static void cmd_wifi_signin_form(int id)
+{
+    nocsif_signin_form_t *fm = heap_caps_malloc(sizeof *fm, MALLOC_CAP_SPIRAM);
+    if (!fm) { reply_err(id, "out of memory"); return; }
+    if (!nocsif_signin_form(fm)) { free(fm); reply_err(id, "no form: the sign-in page isn't asking for details"); return; }
+    static const char *const kinds[] = { "text", "email", "number", "secret", "check", "choice" };
+    char js[BR_OUT_MAX], name[100], label[84], val[200], opts[560];
+    for (int k = 0; k < fm->n; k++) {
+        const nocsif_signin_field_t *d = &fm->f[k];
+        json_escape(d->name, name, sizeof name);
+        json_escape(d->label, label, sizeof label);
+        json_escape(d->kind == NOCSIF_SI_F_SECRET ? "" : d->value, val, sizeof val);
+        size_t o = 0;
+        opts[0] = '\0';
+        for (int i = 0; i < d->nopts && o + 4 < sizeof opts; i++) {
+            char v[84], t[84];
+            json_escape(d->opt_val[i], v, sizeof v);
+            json_escape(d->opt_txt[i], t, sizeof t);
+            int w = snprintf(opts + o, sizeof opts - o, "%s[\"%s\",\"%s\"]", i ? "," : "", v, t);
+            if (w < 0 || (size_t)w >= sizeof opts - o) { opts[o] = '\0'; break; }
+            o += (size_t)w;
+        }
+        snprintf(js, sizeof js, "{\"id\":%d,\"f\":{\"i\":%d,\"kind\":\"%s\",\"name\":\"%s\",\"label\":\"%s\",\"req\":%d,"
+                 "\"value\":\"%s\",\"on\":%d,\"opts\":[%s]}}", id, k, d->kind < 6 ? kinds[d->kind] : "?", name, label,
+                 d->required ? 1 : 0, val, d->checked ? 1 : 0, opts);
+        out_line(js);
+    }
+    char host[200], extra[300];
+    json_escape(fm->host, host, sizeof host);
+    snprintf(extra, sizeof extra, "\"form\":%u,\"host\":\"%s\",\"n\":%d", (unsigned)fm->id, host, fm->n);
+    free(fm);
+    reply_end(id, extra);
+}
+
+/* wifi a=signin_fill vals={…}: start from the form's defaults, overlay the given values by field name. */
+static bool signin_fill_from(cJSON *vals, char *err, size_t errsz)
+{
+    nocsif_signin_form_t *fm = heap_caps_malloc(sizeof *fm, MALLOC_CAP_SPIRAM);
+    nocsif_signin_fill_t *fv = heap_caps_calloc(1, sizeof *fv, MALLOC_CAP_SPIRAM);
+    bool ok = false;
+    if (!fm || !fv) { snprintf(err, errsz, "out of memory"); goto out; }
+    if (!nocsif_signin_form(fm)) { snprintf(err, errsz, "no form: the sign-in page isn't asking for details"); goto out; }
+    fv->form_id = fm->id;
+    for (int k = 0; k < fm->n; k++) {
+        const nocsif_signin_field_t *d = &fm->f[k];
+        snprintf(fv->val[k], sizeof fv->val[k], "%s", d->kind == NOCSIF_SI_F_SECRET ? "" : d->value);
+        fv->on[k] = d->checked ? 1 : 0;
+        cJSON *v = cJSON_GetObjectItem(vals, d->name);
+        if (!v) continue;
+        if (d->kind == NOCSIF_SI_F_CHECK) {
+            fv->on[k] = (cJSON_IsTrue(v) || (cJSON_IsNumber(v) && v->valueint) ||
+                         (cJSON_IsString(v) && strcmp(v->valuestring, "0") && strcmp(v->valuestring, "false") &&
+                          v->valuestring[0])) ? 1 : 0;
+        } else if (d->kind == NOCSIF_SI_F_CHOICE && cJSON_IsString(v)) {
+            int pick = -1;
+            for (int i = 0; i < d->nopts && pick < 0; i++) if (!strcmp(d->opt_val[i], v->valuestring)) pick = i;
+            for (int i = 0; i < d->nopts && pick < 0; i++) if (!strcasecmp(d->opt_txt[i], v->valuestring)) pick = i;
+            if (pick < 0) { snprintf(err, errsz, "%s: no such choice", d->name); goto out; }
+            snprintf(fv->val[k], sizeof fv->val[k], "%s", d->opt_val[pick]);
+        } else if (cJSON_IsString(v)) {
+            snprintf(fv->val[k], sizeof fv->val[k], "%s", v->valuestring);
+        } else if (cJSON_IsNumber(v)) {
+            snprintf(fv->val[k], sizeof fv->val[k], "%d", v->valueint);
+        }
+    }
+    ok = nocsif_signin_fill(fv);
+    if (!ok) snprintf(err, errsz, "the form changed or the link dropped - read it again");
+out:
+    if (fv) { memset(fv, 0, sizeof *fv); free(fv); }
+    free(fm);
+    return ok;
+}
 
 /* Every signin action answers with the current sign-in state (the bench reads it after each step). */
 static void cmd_wifi_signin(int id, cJSON *root, const char *a)
@@ -1349,23 +1498,30 @@ static void cmd_wifi_signin(int id, cJSON *root, const char *a)
         const int rs = jint(root, "recheck", -1);
         if (rs >= 0) nocsif_signin_set_recheck_s((uint32_t)rs);
     }
-    else if (strcmp(a, "signin_status"))            { reply_err(id, "signin actions: signin|signin_status|signin_auto|signin_check|signin_net|signin_probe"); return; }
+    else if (!strcmp(a, "signin_form"))             { cmd_wifi_signin_form(id); return; }
+    else if (!strcmp(a, "signin_fill")) {
+        cJSON *vals = cJSON_GetObjectItem(root, "vals");
+        char err[96];
+        if (!cJSON_IsObject(vals)) { reply_err(id, "vals={field name: value, ...}"); return; }
+        if (!signin_fill_from(vals, err, sizeof err)) { reply_err(id, err); return; }
+    }
+    else if (strcmp(a, "signin_status"))            { reply_err(id, "signin actions: signin|signin_status|signin_auto|signin_check|signin_net|signin_probe|signin_form|signin_fill"); return; }
     char ssid[68], detail[100], url[200], needs[100], probe[120];
     json_escape(nocsif_signin_ssid_str(),   ssid,   sizeof ssid);
     json_escape(nocsif_signin_detail_str(), detail, sizeof detail);
     json_escape(nocsif_signin_url_str(),    url,    sizeof url);
     json_escape(nocsif_signin_needs_str(),  needs,  sizeof needs);
     json_escape(nocsif_signin_probe_url(),  probe,  sizeof probe);
-    char extra[760];
+    char extra[900];
     snprintf(extra, sizeof extra,
              "\"state\":%d,\"status\":\"%s\",\"detail\":\"%s\",\"ssid\":\"%s\",\"url\":\"%s\",\"needs\":\"%s\","
              "\"blocked\":%d,\"can_accept\":%d,\"online\":%d,\"auto\":%d,\"check\":%d,\"net_auto\":%d,\"probe\":\"%s\",\"gen\":%u,"
-             "\"evt\":%d,\"evt_gen\":%u,\"recheck_s\":%u",
+             "\"evt\":%d,\"evt_gen\":%u,\"recheck_s\":%u,\"can_fill\":%d,\"form\":%u",
              (int)nocsif_signin_state(), nocsif_signin_status_str(), detail, ssid, url, needs,
              nocsif_signin_blocked() ? 1 : 0, nocsif_signin_can_accept() ? 1 : 0, nocsif_signin_online() ? 1 : 0, nocsif_signin_auto_on() ? 1 : 0,
              nocsif_signin_check_on() ? 1 : 0, nocsif_signin_net_auto_here() ? 1 : 0, probe,
              (unsigned)nocsif_signin_gen(), (int)nocsif_signin_event_kind(), (unsigned)nocsif_signin_event_gen(),
-             (unsigned)nocsif_signin_recheck_s());
+             (unsigned)nocsif_signin_recheck_s(), nocsif_signin_can_fill() ? 1 : 0, (unsigned)nocsif_signin_form_id());
     reply_end(id, extra);
 }
 
@@ -1374,9 +1530,10 @@ static void cmd_wifi(int id, cJSON *root)
     const char *a = jstr(root, "a", "");
     if (!strcmp(a, "rejoin")) { nocsif_wifi_request_rejoin(); reply_end(id, "\"msg\":\"re-join requested\""); return; }
     if (!strncmp(a, "signin", 6)) { cmd_wifi_signin(id, root, a); return; }
-    if (!strcmp(a, "tune")) {   /* wifi a=tune [srx=2..6] [stx=2..6] [rxq=2..64] [agg=0|1] — saved now, applied at the next boot */
+    if (!strcmp(a, "tune")) {   /* wifi a=tune [srx=2..6] [stx=2..8] [rxq=2..64] [agg=0|1] [atx=0|1] [reset=1] — saved now, next boot */
         s_tune_req[0] = jint(root, "srx", -1); s_tune_req[1] = jint(root, "stx", -1);
         s_tune_req[2] = jint(root, "rxq", -1); s_tune_req[3] = jint(root, "agg", -1);
+        s_tune_req[4] = jint(root, "atx", -1); s_tune_req[5] = jint(root, "reset", -1);
         if (!on_lvgl(tune_save_async, NULL)) { reply_err(id, "UI busy"); return; }
         vTaskDelay(pdMS_TO_TICKS(300));                 /* let the LVGL task commit before the read-back */
     }
@@ -1385,7 +1542,10 @@ static void cmd_wifi(int id, cJSON *root)
      * btc = 0 / 1 disables / re-enables the (idle) Bluetooth controller to see whether coexistence is what keeps
      * the station dozing (2026-10-13: set_ps(NONE) is accepted but the driver still sleeps 38 % of the time). */
     const int k_ps = jint(root, "ps", -1), k_coex = jint(root, "coex", -1), k_btc = jint(root, "btc", -1);
-    const int k_park = nocsif_gov_phone_park(jint(root, "park", -1));   /* park=0|1: router link parked while a hotspot viewer drives the watch */
+    const int k_park = nocsif_gov_phone_park(jint(root, "park", -1));   /* park=0 never|1 auto (< 4 TX bufs)|2 always: router link parked while a hotspot viewer drives */
+    /* bgl=0|1 bgw=MS bgi=MS: background BLE alert scan while the web remote is in use (1 = lite window/interval, 0 = stand down) */
+    const int k_bgl = jint(root, "bgl", -1), k_bgw = jint(root, "bgw", -1), k_bgi = jint(root, "bgi", -1);
+    if (k_bgl >= 0 || k_bgw >= 0 || k_bgi >= 0) nocsif_ble_bg_lite_tune(k_bgl, k_bgw, k_bgi);
     if (k_ps >= 0 && k_ps <= 2) esp_wifi_set_ps((wifi_ps_type_t)k_ps);
     if (k_coex >= 0 && k_coex < (int)ESP_COEX_PREFER_NUM) esp_coex_preference_set((esp_coex_prefer_t)k_coex);
     if (k_btc == 0) ESP_LOGW("bridge", "bt controller disable -> %s", esp_err_to_name(esp_bt_controller_disable()));
@@ -1403,18 +1563,19 @@ static void cmd_wifi(int id, cJSON *root)
     nocsif_wifi_lean_tune_t on, sv;
     nocsif_wifi_lean_tune_active(&on);
     nocsif_wifi_lean_tune_saved(&sv);
-    char extra[560];
+    char extra[640];
     snprintf(extra, sizeof extra,
-             "\"park\":%d,\"parked\":%d,\"ps\":%d,\"bt_ctl\":%d,\"bt_scan\":%d,\"bt_adv\":%d,\"bt_hold\":%d,"
+             "\"park\":%d,\"parked\":%d,\"ps\":%d,\"bt_ctl\":%d,\"bt_scan\":%d,\"bt_lite\":%d,\"bt_adv\":%d,\"bt_hold\":%d,"
              "\"assoc\":%d,\"rssi\":%d,\"channel\":%d,\"lc_watching\":%d,\"lc_off\":%d,\"lc_miss\":%u,\"lc_rtt_ms\":%u,"
              "\"lc_probes\":%u,\"lc_heals\":%u,\"lc_alive_by_rx\":%u,\"rx_ucast\":%u,"
-             "\"lean\":{\"srx\":%d,\"stx\":%d,\"rxq\":%d,\"agg\":%d,\"ba\":%d},"
-             "\"lean_next\":{\"srx\":%d,\"stx\":%d,\"rxq\":%d,\"agg\":%d},\"gw_profile\":%d",
+             "\"lean\":{\"srx\":%d,\"stx\":%d,\"rxq\":%d,\"agg\":%d,\"ba\":%d,\"atx\":%d},"
+             "\"lean_next\":{\"srx\":%d,\"stx\":%d,\"rxq\":%d,\"agg\":%d,\"atx\":%d},\"gw_profile\":%d",
              k_park, nocsif_gov_phone_parked() ? 1 : 0,
-             (int)ps_now, (int)esp_bt_controller_get_status(), nocsif_ble_scan_active() ? 1 : 0, nocsif_ble_adv_active() ? 1 : 0, nocsif_ble_bg_held() ? 1 : 0,
+             (int)ps_now, (int)esp_bt_controller_get_status(), nocsif_ble_scan_active() ? 1 : 0, nocsif_ble_scan_lite() ? 1 : 0,
+             nocsif_ble_adv_active() ? 1 : 0, nocsif_ble_bg_held() ? 1 : 0,
              assoc ? 1 : 0, rssi, ch, lc.watching ? 1 : 0, lc.off ? 1 : 0, (unsigned)lc.miss, (unsigned)lc.rtt_ms,
              (unsigned)lc.probes, (unsigned)lc.heals, (unsigned)lc.alive_by_rx, (unsigned)lc.rx_ucast,
-             on.srx, on.stx, on.rxq, on.agg, on.ba, sv.srx, sv.stx, sv.rxq, sv.agg,
+             on.srx, on.stx, on.rxq, on.agg, on.ba, on.atx, sv.srx, sv.stx, sv.rxq, sv.agg, sv.atx,
              nocsif_wifi_gateway_profile_armed() ? 1 : 0);
     reply_end(id, extra);
 }
@@ -1501,11 +1662,14 @@ static void cmd_link(int id, cJSON *root)
 /* ---- Travel Router mode (trmode.h) -------------------------------------------------------------
  *   tr               mode this boot + the router Wi-Fi set (active / saved)
  *   tr a=on|off      save the mode flag and restart (via the LVGL task: NVS write + restart)
- *   tr a=tune [srx=] [stx=] [cache=] [rxq=] [ba=] [atx=]   save the router Wi-Fi set (next boot) */
+ *   tr a=tune [srx=] [stx=] [cache=] [rxq=] [ba=] [atx=] [amsdu=]   save the router Wi-Fi set (next boot)
+ *   tr a=tune reset=1   drop the saved set: the next boot uses the defaults
+ * The reply also carries int-DMA free / largest around this boot's router esp_wifi_init and right now. */
 static nocsif_wifi_router_tune_t s_rt_req;
 static void tr_on_async(void *arg)   { (void)arg; nocsif_trmode_set_and_restart(true); }
 static void tr_off_async(void *arg)  { (void)arg; nocsif_trmode_set_and_restart(false); }
 static void tr_tune_async(void *arg) { (void)arg; nocsif_wifi_router_tune_save(&s_rt_req); }
+static void tr_reset_async(void *arg) { (void)arg; nocsif_wifi_router_tune_reset(); }
 
 static void cmd_tr(int id, cJSON *root)
 {
@@ -1519,19 +1683,25 @@ static void cmd_tr(int id, cJSON *root)
     if (!strcmp(a, "tune")) {
         s_rt_req.srx = jint(root, "srx", -1); s_rt_req.stx = jint(root, "stx", -1); s_rt_req.cache = jint(root, "cache", -1);
         s_rt_req.rxq = jint(root, "rxq", -1); s_rt_req.ba = jint(root, "ba", -1);   s_rt_req.atx = jint(root, "atx", -1);
-        if (!on_lvgl(tr_tune_async, NULL)) { reply_err(id, "UI busy"); return; }
+        s_rt_req.amsdu = jint(root, "amsdu", -1);
+        if (!on_lvgl(jint(root, "reset", 0) ? tr_reset_async : tr_tune_async, NULL)) { reply_err(id, "UI busy"); return; }
         vTaskDelay(pdMS_TO_TICKS(300));
     }
     nocsif_wifi_router_tune_t on, sv;
     nocsif_wifi_router_tune_active(&on);
     nocsif_wifi_router_tune_saved(&sv);
-    char extra[420];
+    nocsif_wifi_router_init_mem_t im;
+    nocsif_wifi_router_init_mem(&im);
+    char extra[640];
     snprintf(extra, sizeof extra,
-             "\"active\":%d,\"router\":{\"srx\":%d,\"stx\":%d,\"cache\":%d,\"rxq\":%d,\"ba\":%d,\"atx\":%d},"
-             "\"router_next\":{\"srx\":%d,\"stx\":%d,\"cache\":%d,\"rxq\":%d,\"ba\":%d,\"atx\":%d},"
-             "\"ble_needs_restart\":%d",
-             nocsif_trmode_active() ? 1 : 0, on.srx, on.stx, on.cache, on.rxq, on.ba, on.atx,
-             sv.srx, sv.stx, sv.cache, sv.rxq, sv.ba, sv.atx, nocsif_ble_needs_restart() ? 1 : 0);
+             "\"active\":%d,\"router\":{\"srx\":%d,\"stx\":%d,\"cache\":%d,\"rxq\":%d,\"ba\":%d,\"atx\":%d,\"amsdu\":%d},"
+             "\"router_next\":{\"srx\":%d,\"stx\":%d,\"cache\":%d,\"rxq\":%d,\"ba\":%d,\"atx\":%d,\"amsdu\":%d},"
+             "\"init_dma\":{\"before_free\":%u,\"before_lg\":%u,\"after_free\":%u,\"after_lg\":%u},"
+             "\"dma_free\":%u,\"dma_lg\":%u,\"ble_needs_restart\":%d",
+             nocsif_trmode_active() ? 1 : 0, on.srx, on.stx, on.cache, on.rxq, on.ba, on.atx, on.amsdu,
+             sv.srx, sv.stx, sv.cache, sv.rxq, sv.ba, sv.atx, sv.amsdu,
+             im.before_free, im.before_largest, im.after_free, im.after_largest,
+             (unsigned)nocsif_int_dma_free(), (unsigned)nocsif_int_dma_largest(), nocsif_ble_needs_restart() ? 1 : 0);
     reply_end(id, extra);
 }
 
@@ -1579,6 +1749,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "mem"))          cmd_mem(id, root);
     else if (!strcmp(c, "wifi"))         cmd_wifi(id, root);
     else if (!strcmp(c, "link"))         cmd_link(id, root);
+    else if (!strcmp(c, "home"))         cmd_home(id, root);
     else if (!strcmp(c, "ble"))          cmd_ble(id);
     else if (!strcmp(c, "tr"))           cmd_tr(id, root);
     else if (!strcmp(c, "lal"))          cmd_lal(id, root);

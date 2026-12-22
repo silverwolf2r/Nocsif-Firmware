@@ -1,0 +1,17 @@
+<!doctype html>
+<html><head>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="upgrade-insecure-requests">
+<link rel="stylesheet" href="https://cdn.bench.test/s.css" integrity="sha384-benchonly" crossorigin="anonymous">
+<title>Bench Secure Wi-Fi</title>
+</head>
+<body>
+<h1>Welcome to Bench Secure Wi-Fi</h1>
+<form method="POST" action="https://secure.bench.test:8443/accept">
+  <input type="hidden" name="csrf" value="K7">
+  <label><input type="checkbox" name="terms" value="1" required> I accept the
+    <a href="https://secure.bench.test:8443/terms">terms of use</a></label>
+  <button type="submit">Connect</button>
+</form>
+<script>var api = "https:\/\/api.bench.test\/v1";</script>
+</body></html>

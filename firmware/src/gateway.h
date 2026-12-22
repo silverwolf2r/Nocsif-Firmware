@@ -18,7 +18,7 @@
  *   3. tunnel  — route the FORWARDED (downstream) traffic through a WireGuard tunnel configured
  *                from /sd/nocsif/wireguard/ (a WireGuard-over-lwIP port). The tunnel's UDP port is
  *                configurable (e.g. 53 / 67) for uplinks that only pass those ports.
- *   4. portal  — a local sign-in page (served by the device, chosen from /sd/nocsif/portals/) that a
+ *   4. portal  — a local sign-in page (served by the device, chosen from /sd/nocsif/wifi/portals/) that a
  *                downstream client must load before its traffic is forwarded. Composes with (1).
  *   5. dnst    — DNS-based transport fallback: carry the uplink over DNS to an operator-run server
  *                (/sd/nocsif/dnstunnel/) for uplinks that only permit DNS resolution (the
@@ -54,7 +54,7 @@ extern "C" {
 #define NOCSIF_GW_DIR          "/sd/nocsif/gateway"    /* gateway.conf: SoftAP + master options   */
 #define NOCSIF_GW_PIHOLE_DIR   "/sd/nocsif/Pihole"     /* any *.txt lists (any format) merged; allowlist.txt = exceptions */
 #define NOCSIF_GW_WG_DIR       "/sd/nocsif/wireguard"  /* *.conf (wg-quick INI); a lone one auto-selects */
-#define NOCSIF_GW_PORTAL_DIR   "/sd/nocsif/portals"    /* *.html sign-in pages                     */
+#define NOCSIF_GW_PORTAL_DIR   "/sd/nocsif/wifi/portals" /* *.html sign-in pages (same lib as wifi.c)*/
 #define NOCSIF_GW_DNST_DIR     "/sd/nocsif/dnstunnel"  /* dnstunnel.conf (server / key / mtu)      */
 
 /* Create the idle worker task. Idempotent; LVGL-task-safe (lazy trigger on first Gateway-screen

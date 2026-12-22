@@ -328,6 +328,11 @@ int pf_parse(const char *html, size_t len, pf_page_t *pg)
     pg->js_form_submit = ci_find(html, end, ".submit()") != NULL;
     pg->js_api = ci_find(html, end, "fetch(") || ci_find(html, end, "XMLHttpRequest") ||
                  ci_find(html, end, "$.post") || ci_find(html, end, "$.ajax") || ci_find(html, end, "axios");
+    /* Things the watch can't do: a robot check, or signing in through a social account. */
+    pg->captcha = ci_find(html, end, "captcha") || ci_find(html, end, "cf-turnstile");
+    pg->social = ci_find(html, end, "oauth") || ci_find(html, end, "with facebook") ||
+                 ci_find(html, end, "with google") || ci_find(html, end, "with apple") ||
+                 ci_find(html, end, "with linkedin") || ci_find(html, end, "with instagram");
 
     pf_lab_t labs[PF_MAX_LABELS];
     int nlabs = 0;
@@ -447,6 +452,10 @@ int pf_parse(const char *html, size_t len, pf_page_t *pg)
             get_attr(ts, te, "value", x->value, sizeof x->value);
             x->checked = get_attr(ts, te, "checked", NULL, 0);
             field_hint_label(ts, te, x);
+            /* "<input type=checkbox> I accept the terms": the text right after a box is what it says (a
+             * <label for=> still wins below). */
+            if ((x->type == PF_T_CHECKBOX || x->type == PF_T_RADIO) && !x->label[0] && te + 1 < end)
+                text_until_lt(te + 1, end, x->label, sizeof x->label);
             if (x->type == PF_T_IMAGE && !x->label[0]) get_attr(ts, te, "alt", x->label, sizeof x->label);
             if (x->type == PF_T_SUBMIT && !x->value[0]) scopy(x->value, sizeof x->value, "");
             if (x->type == PF_T_SUBMIT && !x->label[0]) scopy(x->label, sizeof x->label, x->value[0] ? x->value : "Submit");
@@ -572,6 +581,11 @@ pf_verdict_t pf_pick(const pf_page_t *pg, int *form_idx, int *submit_idx)
 }
 
 /* ---- body ------------------------------------------------------------------------------------ */
+bool pf_auto_checked(const pf_field_t *x)
+{
+    return x->checked || x->required || terms_like(x);
+}
+
 void pf_fill_init(pf_fill_t *fill)
 {
     for (int i = 0; i < PF_MAX_FIELDS; i++) { fill->value[i] = NULL; fill->checked[i] = -1; }
@@ -815,4 +829,105 @@ void pf_jar_add(char *jar, size_t jarsz, const char *sc)
     size_t need = (jl ? 2 : 0) + nl + 1 + strlen(val);
     if (jl + need + 1 > jarsz) return;   /* full: keep what we have */
     snprintf(jar + jl, jarsz - jl, "%s%s=%s", jl ? "; " : "", name, val);
+}
+
+/* ---- Travel Router phone relay helpers --------------------------------------------------------- */
+static bool host_char(char ch)
+{
+    return isalnum((unsigned char)ch) || ch == '.' || ch == '-' || ch == '_';
+}
+
+typedef struct { const char *in; size_t inl; const char *out; size_t outl; bool tls; } pf_scheme_t;
+
+size_t pf_https_downgrade(char *buf, size_t len, pf_seen_fn seen, void *ctx)
+{
+    static const pf_scheme_t sch[] = {
+        { "https://",     8,  "http://",    7, true  },
+        { "https:\\/\\/", 10, "http:\\/\\/", 9, true  },
+        { "http://",      7,  "http://",    7, false },
+        { "http:\\/\\/",  9,  "http:\\/\\/", 9, false },
+    };
+    /* same-length stand-ins: the file never grows */
+    static const char csp[] = "content-security-policy",   csp_to[] = "Content-Security-Ignore";
+    static const char up[]  = "upgrade-insecure-requests", up_to[]  = "relay-allows-http-request";
+    size_t i = 0, o = 0;
+    while (i < len) {
+        const char ch = buf[i];
+        if (ch == 'h' || ch == 'H') {
+            const pf_scheme_t *m = NULL;
+            for (size_t k = 0; k < sizeof sch / sizeof sch[0] && !m; k++)
+                if (len - i >= sch[k].inl && !pf_ncasecmp(buf + i, sch[k].in, sch[k].inl)) m = &sch[k];
+            if (m) {
+                i += m->inl;
+                memcpy(buf + o, m->out, m->outl); o += m->outl;
+                char host[96];
+                size_t n = 0;
+                while (i < len && host_char(buf[i])) {
+                    if (n + 1 < sizeof host) host[n++] = buf[i];
+                    buf[o++] = buf[i++];
+                }
+                host[n] = '\0';
+                int port = 0;
+                if (n && i + 1 < len && buf[i] == ':' && isdigit((unsigned char)buf[i + 1])) {
+                    size_t k = i + 1;
+                    long p = 0;
+                    while (k < len && isdigit((unsigned char)buf[k]) && k - i <= 5) p = p * 10 + (buf[k++] - '0');
+                    if ((k >= len || !isdigit((unsigned char)buf[k])) && p > 0 && p < 65536) {
+                        port = (int)p;
+                        i = k;                       /* the port is dropped from the link */
+                    }
+                }
+                if ((m->tls ? port == 443 : port == 80)) port = 0;
+                if (seen && n && (m->tls || port)) seen(host, port, m->tls, ctx);
+                continue;
+            }
+        }
+        if ((ch == 'c' || ch == 'C') && len - i >= sizeof csp - 1 && !pf_ncasecmp(buf + i, csp, sizeof csp - 1)) {
+            memcpy(buf + o, csp_to, sizeof csp_to - 1); o += sizeof csp_to - 1; i += sizeof csp - 1;
+            continue;
+        }
+        if ((ch == 'u' || ch == 'U') && len - i >= sizeof up - 1 && !pf_ncasecmp(buf + i, up, sizeof up - 1)) {
+            memcpy(buf + o, up_to, sizeof up_to - 1); o += sizeof up_to - 1; i += sizeof up - 1;
+            continue;
+        }
+        if ((ch == 'i' || ch == 'I') && len - i >= 10 && !pf_ncasecmp(buf + i, "integrity=", 10) && i > 0 &&
+            isspace((unsigned char)buf[i - 1])) {
+            memcpy(buf + o, "data-sri0=", 10); o += 10; i += 10;
+            continue;
+        }
+        buf[o++] = buf[i++];
+    }
+    if (o < len) buf[o] = '\0';
+    return o;
+}
+
+bool pf_cookie_downgrade(const char *in, char *out, size_t outsz)
+{
+    if (!outsz) return false;
+    out[0] = '\0';
+    if (!in) return false;
+    while (*in == ' ') in++;
+    if (!pf_ncasecmp(in, "__Secure-", 9) || !pf_ncasecmp(in, "__Host-", 7)) return false;
+    size_t o = 0;
+    bool first = true;
+    for (const char *p = in; *p; ) {
+        const char *semi = strchr(p, ';');
+        size_t n = semi ? (size_t)(semi - p) : strlen(p);
+        const char *a = p;
+        size_t an = n;
+        while (an && *a == ' ') { a++; an--; }
+        while (an && a[an - 1] == ' ') an--;
+        bool drop = !first && ((an == 6 && !pf_ncasecmp(a, "Secure", 6)) ||
+                               (an == 11 && !pf_ncasecmp(a, "Partitioned", 11)) ||
+                               (an >= 13 && !pf_ncasecmp(a, "SameSite=None", 13)));
+        if (!drop && an) {
+            int w = snprintf(out + o, outsz - o, "%s%.*s", first ? "" : "; ", (int)an, a);
+            if (w < 0 || (size_t)w >= outsz - o) { out[0] = '\0'; return false; }   /* never a cut cookie */
+            o += (size_t)w;
+        }
+        first = false;
+        if (!semi) break;
+        p = semi + 1;
+    }
+    return o > 0;
 }

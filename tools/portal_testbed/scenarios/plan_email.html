@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><title>Bench Airport Wi-Fi</title></head>
+<body>
+<h1>Free airport Wi-Fi</h1>
+<form method="post" action="/plan/connect">
+  <input type="hidden" name="tok" value="7f3a9c">
+  <label for="plan">Plan</label>
+  <select id="plan" name="plan">
+    <option value="free1h" selected>Free - 1 hour</option>
+    <option value="day">Day pass</option>
+  </select>
+  <label for="em">Email address</label>
+  <input id="em" name="email" type="email" required>
+  <p>Staying for</p>
+  <input type="radio" name="stay" value="1" id="s1" checked><label for="s1">1 day</label>
+  <input type="radio" name="stay" value="3" id="s3"><label for="s3">3 days</label>
+  <input type="checkbox" name="terms" id="tc"><label for="tc">I agree to the terms of use</label>
+  <input type="checkbox" name="news" id="nl"><label for="nl">Send me offers and newsletters</label>
+  <button type="submit">Connect</button>
+</form>
+</body></html>

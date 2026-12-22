@@ -47,7 +47,6 @@
 #include "esp_timer.h"
 #include "esp_random.h"                 /* DNS relay: unpredictable upstream ids */
 #include "esp_http_server.h"
-#include "esp_http_client.h"          /* Tier 2: relay the uplink sign-in page to a phone        */
 #include "lwip/sockets.h"
 #include "lwip/inet.h"
 #include "lwip/ip4_addr.h"            /* ip4addr_aton — upstream/override parse */
@@ -55,8 +54,10 @@
 #include "trmode.h"                   /* Travel Router mode: sharing on exactly in the mode */
 #include "qos.h"                      /* per-device usage + calls-first priority on the shared path */
 #include "signin.h"                   /* uplink sign-in page state (engine moved to signin.c)       */
+#include "relay.h"                    /* Tier 2: the venue's sign-in page relayed to a phone (HTTPS too) */
 
 #include "coex.h"            /* int-DMA telemetry (shared gauge)                 */
+#include "memdiag.h"         /* extmem threshold around httpd_start (server scratch -> PSRAM) */
 #include "wifi.h"            /* uplink preconditions: nocsif_wifi_connected / _ip_str */
 #include "settings.h"        /* NVS desired-flag persistence (caller task only)  */
 #include "reliability.h"     /* safe-mode gate                                   */
@@ -190,7 +191,7 @@ static struct {
     bool hidden;
     int  maxconn;                  /* 1..8                                                     */
     char dns_upstream[16];         /* override resolver, else STA DHCP DNS, else 1.1.1.1       */
-    char portal_page[64];          /* filename under /sd/nocsif/portals/, "" = built-in        */
+    char portal_page[64];          /* filename under /sd/nocsif/wifi/portals/, "" = built-in   */
     int  tunnel_port;              /* 0 = use the Endpoint port from wg0.conf                  */
     bool loaded;
 } s_cfg;
@@ -246,19 +247,24 @@ typedef struct {
 } dns_cache_ent_t;
 static dns_cache_ent_t *s_dnsc;         /* [DNS_CACHE_ENTRIES] in PSRAM (NULL = cache disabled)       */
 static uint32_t         s_dnsc_hand;    /* round-robin eviction hand                                  */
+static volatile bool    s_dnsc_flush;   /* gw_tick -> DNS task: drop every cached reply (uplink sign-in edge) */
 
 /* ---- uplink sign-in page (the watch's STA behind a hotel/cafe portal) --------------------------- *
  * Detection + auto-accept run in signin.c for both modes; the gateway keeps Tier 2, the phone relay: while
  * a sign-in page is in the way and the owner turned "Portal to phone" on, the DNS gate points downstream
- * phones at the watch and h_proxy fetches the venue's page over the STA (which the venue then authorises). */
+ * phones at the watch and relay.c fetches the venue's page over the STA (which the venue then authorises). */
 static volatile bool s_up_passthru;     /* setting: proxy the portal to a downstream phone (Tier 2)   */
 static uint32_t      s_si_gen_seen;     /* gw_tick: reconcile when the sign-in state changes          */
+static bool          s_si_online_seen;  /* gw_tick: the uplink's online edge (flushes the DNS cache)  */
 /* True while a downstream phone should be steered to the watch to complete the UPSTREAM portal. */
 static inline bool up_passthru_active(void)
 {
     if (!s_up_passthru) return false;
     nocsif_signin_state_t st = nocsif_signin_state();
-    return st == NOCSIF_SI_SIGNIN || st == NOCSIF_SI_NEEDS_INPUT || st == NOCSIF_SI_FAILED;
+    if (st == NOCSIF_SI_SIGNIN || st == NOCSIF_SI_NEEDS_INPUT || st == NOCSIF_SI_FAILED) return true;
+    /* A re-check / accept / fill-in run on a link that has a sign-in page: keep the relay (AP, DNS gate,
+     * httpd) up through it, or a phone mid-way through the page loses it for those seconds. */
+    return (st == NOCSIF_SI_CHECKING || st == NOCSIF_SI_SIGNING) && nocsif_signin_url_str()[0];
 }
 
 /* Forwarded-traffic throughput (NAPT), sampled 1 Hz in gw_tick from lwIP's ip.fw counter. */
@@ -305,7 +311,6 @@ static bool            s_wg_inited;
 
 static void publish_strings(void);   /* fwd */
 static void post(gw_cmd_t c);        /* fwd */
-static esp_err_t h_proxy(httpd_req_t *req);   /* fwd: Tier 2 portal passthrough (defined below)      */
 
 static bool safe_mode(void) { return nocsif_reliability_safe_mode(); }
 
@@ -326,6 +331,7 @@ static void ensure_dirs(void)
     mkdir(NOCSIF_GW_DIR, 0777);
     mkdir(NOCSIF_GW_PIHOLE_DIR, 0777);
     mkdir(NOCSIF_GW_WG_DIR, 0777);
+    mkdir("/sd/nocsif/wifi", 0777);          /* parent of the shared portal page lib (wifi.c + here) */
     mkdir(NOCSIF_GW_PORTAL_DIR, 0777);
     mkdir(NOCSIF_GW_DNST_DIR, 0777);
 }
@@ -642,6 +648,7 @@ static bool signed_has(uint32_t ip)
 }
 static void signed_add(uint32_t ip)
 {
+    if (!ip) return;                     /* unknown peer: never let "0" count as a signed client */
     portENTER_CRITICAL(&s_signed_mux);
     bool found = false;
     for (int i = 0; i < s_signed_n; i++) if (s_signed_ip[i] == ip) { found = true; break; }
@@ -758,6 +765,10 @@ static uint32_t dns_reply_ttl(const uint8_t *b, int n, int ancount, int ans_off)
 static int dns_cache_find(const char *name, uint16_t qtype)
 {
     if (!s_dnsc) return -1;
+    if (s_dnsc_flush) {                       /* asked by gw_tick; the cache is only touched on this task */
+        for (int i = 0; i < DNS_CACHE_ENTRIES; i++) s_dnsc[i].exp_us = 0;
+        s_dnsc_flush = false;
+    }
     int64_t now = esp_timer_get_time();
     for (int i = 0; i < DNS_CACHE_ENTRIES; i++) {
         dns_cache_ent_t *e = &s_dnsc[i];
@@ -866,7 +877,10 @@ static void dns_upstream_reply(int sock, uint8_t *b, int n)
 
     if (p->name[0] && n <= DNS_CACHE_RESP_MAX && (b[3] & 0x0F) == 0) {
         int anc = ((int)b[6] << 8) | b[7];               /* ANCOUNT */
-        if (anc > 0) dns_cache_store(p->name, p->qtype, b, n, dns_reply_ttl(b, n, anc, qe + 4));
+        /* Not while a sign-in page is in the way: the venue's DNS answers with its portal then, and a cached
+         * copy would keep phones on the portal for up to DNS_CACHE_TTL_MAX after the watch signs in. */
+        if (anc > 0 && !nocsif_signin_blocked())
+            dns_cache_store(p->name, p->qtype, b, n, dns_reply_ttl(b, n, anc, qe + 4));
     }
     b[0] = (uint8_t)(p->cli_id >> 8); b[1] = (uint8_t)p->cli_id;
     sendto(sock, b, n, 0, (struct sockaddr *)&p->cli, sizeof p->cli);
@@ -910,7 +924,7 @@ static void dns_client_query(int sock, int up, uint8_t *rx, int n, const struct 
     bool room = (qend > 0 && qend + 20 <= DNS_RX_CAP);   /* qtype+qclass(4) + answer(16) */
 
     /* Uplink portal passthrough (Tier 2): steer EVERY downstream host to the watch so the phone
-     * reaches the venue portal through our proxy (h_proxy resolves the real host from the Host hdr). */
+     * reaches the venue portal through the relay (relay.c takes the real host from the Host hdr). */
     if (room && up_passthru_active()) {
         int r = dns_answer_a(rx, qend, apip);
         sendto(sock, rx, r, 0, (const struct sockaddr *)cli, sizeof *cli);
@@ -954,11 +968,20 @@ static void dns_task(void *arg)
     int sock = s_dns_sock;
     int up = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);   /* one upstream socket for every query */
 
-    uint32_t apip = 0;
-    esp_netif_ip_info_t ip;
-    if (s_ap_netif && esp_netif_get_ip_info(s_ap_netif, &ip) == ESP_OK) apip = ip.ip.addr;
+    uint32_t apip = 0;                                   /* network-order AP IPv4 (192.168.4.1) */
 
     while (s_dns_run) {
+        /* Refresh the AP IP every poll (cheap: once per 50-400 ms, not per packet). dns_start() runs
+         * whenever a downstream cap wants DNS, but gw_apply HOLDS the SoftAP until the STA uplink links
+         * (single-radio ordering), so s_ap_netif / its IPv4 may not be ready when this task starts.
+         * Reading apip only once there pinned it to 0 -> the portal gate answered 0.0.0.0 instead of the
+         * splash IP, so a client's captive check never reached the sign-in page (and, never signing in,
+         * never forwarded either). Re-reading picks the IP up the moment the AP is up; a transient read
+         * failure or a (non-steering) 0 keeps the last good value. */
+        esp_netif_ip_info_t ipn;
+        if (s_ap_netif && esp_netif_get_ip_info(s_ap_netif, &ipn) == ESP_OK && ipn.ip.addr)
+            apip = ipn.ip.addr;
+
         fd_set rf; FD_ZERO(&rf);
         FD_SET(sock, &rf);
         int mx = sock;
@@ -1037,12 +1060,25 @@ static const char PORTAL_DEFAULT_HTML[] =
     "<h2>NocSif Gateway</h2><p>Tap continue to access the network.</p>"
     "<form method=POST action=/signin><button style='font-size:1.2em;padding:.6em 2em'>Continue</button></form>";
 
+/* The client's IPv4 (network order), as the DNS gate sees it in recvfrom; 0 if unknown. With
+ * CONFIG_LWIP_IPV6=y esp_http_server listens on a dual-stack PF_INET6 socket, so lwIP reports an IPv4
+ * peer as IPv4-mapped IPv6 (::ffff:a.b.c.d, family AF_INET6). Accepting only AF_INET returned 0 for
+ * every client: sign-in stored 0, the gate never matched, and a signed client stayed steered to the
+ * splash with no upstream DNS. */
 static uint32_t req_peer_ip(httpd_req_t *req)
 {
     int fd = httpd_req_to_sockfd(req);
-    struct sockaddr_in6 sa; socklen_t sl = sizeof sa;
-    if (getpeername(fd, (struct sockaddr *)&sa, &sl) == 0 && sa.sin6_family == AF_INET)
-        return ((struct sockaddr_in *)&sa)->sin_addr.s_addr;
+    struct sockaddr_in6 sa; socklen_t sl = sizeof sa;   /* fits v4 + v6 */
+    if (getpeername(fd, (struct sockaddr *)&sa, &sl) != 0) return 0;
+    if (sa.sin6_family == AF_INET) return ((struct sockaddr_in *)&sa)->sin_addr.s_addr;
+    if (sa.sin6_family == AF_INET6) {
+        static const uint8_t v4mapped[12] = { 0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF };
+        const uint8_t *a = sa.sin6_addr.s6_addr;
+        if (memcmp(a, v4mapped, sizeof v4mapped) == 0) {
+            uint32_t ip; memcpy(&ip, a + 12, 4);        /* last 4 bytes = IPv4, network order */
+            return ip;
+        }
+    }
     return 0;
 }
 
@@ -1062,12 +1098,23 @@ static esp_err_t h_splash(httpd_req_t *req)
 {
     /* Tier 2: while the UPSTREAM uplink is behind a portal and passthrough is on, relay the venue portal
      * to this downstream client instead of the local sign-in notice. */
-    if (up_passthru_active()) return h_proxy(req);
+    if (up_passthru_active()) return nocsif_relay_handle(req);
+    nocsif_relay_reset();                          /* not relaying: free its buffers (same task)      */
     s_portal_gen++;
     httpd_resp_set_status(req, "200 OK");
     httpd_resp_set_type(req, "text/html");
     if (s_portal_html && s_portal_html_len) httpd_resp_send(req, s_portal_html, s_portal_html_len);
     else httpd_resp_send(req, PORTAL_DEFAULT_HTML, HTTPD_RESP_USE_STRLEN);
+    return ESP_OK;
+}
+
+/* POST anywhere: the Tier 2 relay (a form on the venue's page), else the local notice. */
+static esp_err_t h_post(httpd_req_t *req)
+{
+    if (up_passthru_active()) return nocsif_relay_handle(req);
+    httpd_resp_set_status(req, "200 OK");
+    httpd_resp_set_type(req, "text/html");
+    httpd_resp_send(req, PORTAL_DEFAULT_HTML, HTTPD_RESP_USE_STRLEN);
     return ESP_OK;
 }
 
@@ -1109,15 +1156,25 @@ static bool http_start(void)
     if (s_httpd) return true;
     httpd_config_t hc = HTTPD_DEFAULT_CONFIG();
     hc.server_port = GW_HTTP_PORT;
-    hc.stack_size  = 7168;              /* +1 KB: the Tier 2 proxy runs esp_http_client on this task */
+    /* The Tier 2 relay runs esp_http_client + a TLS handshake on this task: 12 KB, and in PSRAM, like the
+     * companion surface (once the hotspot is up the contiguous internal pool can't spare an internal stack;
+     * httpd_start then fails after binding :80 and every retry hits listen(112)). PSRAM-stack rule: the
+     * handlers only touch RAM + sockets (no flash / NVS / SD: the splash is preloaded by the worker). */
+    hc.stack_size  = 12288;
+    hc.task_caps   = MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT;
     hc.max_uri_handlers = 5;
+    hc.max_resp_headers = 12;           /* relay: Cache-Control + Location/Content-Encoding + 6 Set-Cookie */
     hc.uri_match_fn = httpd_uri_match_wildcard;
-    if (httpd_start(&s_httpd, &hc) != ESP_OK) { s_httpd = NULL; return false; }
+    /* The server's own scratch (session table, header buffers) to PSRAM too (see companion_httpd_up). */
+    const size_t ext_was = nocsif_memdiag_extmem_get();
+    nocsif_memdiag_extmem_set(0);
+    const esp_err_t er = httpd_start(&s_httpd, &hc);
+    nocsif_memdiag_extmem_set(ext_was);
+    if (er != ESP_OK) { s_httpd = NULL; return false; }
     httpd_uri_t u_signin  = { .uri = "/signin", .method = HTTP_POST, .handler = h_signin };
     httpd_uri_t u_all_get = { .uri = "/*",      .method = HTTP_GET,  .handler = h_splash };
-    /* POST wildcard -> the Tier 2 passthrough (form submits to the venue portal); h_proxy is only
-     * reached when up_passthru_active(), otherwise it 404s via the router since no local POST exists. */
-    httpd_uri_t u_all_post = { .uri = "/*",     .method = HTTP_POST, .handler = h_proxy };
+    /* POST wildcard -> the Tier 2 relay (form submits to the venue's page) while it's on, else the notice. */
+    httpd_uri_t u_all_post = { .uri = "/*",     .method = HTTP_POST, .handler = h_post };
     httpd_register_uri_handler(s_httpd, &u_signin);
     httpd_register_uri_handler(s_httpd, &u_all_get);
     httpd_register_uri_handler(s_httpd, &u_all_post);
@@ -1126,116 +1183,8 @@ static bool http_start(void)
 static void http_stop(void)
 {
     if (s_httpd) { httpd_stop(s_httpd); s_httpd = NULL; }
+    nocsif_relay_reset();               /* httpd task gone: nobody else touches the relay state */
     if (s_portal_html) { free(s_portal_html); s_portal_html = NULL; s_portal_html_len = 0; }
-}
-
-/* ============================ Uplink sign-in page: phone relay (Tier 2) ================== *
- * Detection and auto-accept moved to signin.c (both modes). What stays here needs the gateway's httpd
- * and DNS gate: relaying the venue's sign-in page to a downstream phone. */
-#define UP_HTML_CAP    (32 * 1024)          /* max proxied body we buffer (PSRAM)                        */
-#define UP_POST_MAX    8192                  /* max proxied POST body                                     */
-
-typedef struct {
-    char *buf; int cap; int len;            /* response body accumulator (PSRAM)                        */
-    char setcookie[256];                    /* raw Set-Cookie to relay downstream                       */
-    char ctype[96];                         /* Content-Type to relay downstream                         */
-} up_fetch_t;
-
-/* esp_http_client event handler: accumulate the body, capture Set-Cookie + Content-Type. */
-static esp_err_t up_http_evt(esp_http_client_event_t *e)
-{
-    up_fetch_t *f = (up_fetch_t *)e->user_data;
-    if (!f) return ESP_OK;
-    if (e->event_id == HTTP_EVENT_ON_HEADER && e->header_key && e->header_value) {
-        if (!strcasecmp(e->header_key, "Set-Cookie")) {
-            snprintf(f->setcookie, sizeof f->setcookie, "%s", e->header_value);
-        } else if (!strcasecmp(e->header_key, "Content-Type")) {
-            snprintf(f->ctype, sizeof f->ctype, "%s", e->header_value);
-        }
-    } else if (e->event_id == HTTP_EVENT_ON_DATA && f->buf && f->len < f->cap - 1) {
-        int n = e->data_len;
-        if (n > f->cap - 1 - f->len) n = f->cap - 1 - f->len;
-        memcpy(f->buf + f->len, e->data, n);
-        f->len += n; f->buf[f->len] = '\0';
-    }
-    return ESP_OK;
-}
-
-/* Tier 2: reverse-proxy a downstream request to the venue portal over the STA uplink. Because the DNS
- * gate points every downstream host at the watch while a portal is pending, the phone reaches us with the
- * real target in its Host header — we fetch http://<Host><uri> from the watch (which the venue authorises)
- * and relay it back. HTTP only (a portal that jumps to HTTPS assets is a known limit; auto-accept, which
- * runs client-side on the watch, does handle HTTPS). */
-static esp_err_t h_proxy(httpd_req_t *req)
-{
-    if (!up_passthru_active()) {                     /* not in passthrough -> never proxy arbitrary reqs */
-        httpd_resp_set_status(req, "200 OK");
-        httpd_resp_set_type(req, "text/html");
-        httpd_resp_send(req, PORTAL_DEFAULT_HTML, HTTPD_RESP_USE_STRLEN);
-        return ESP_OK;
-    }
-    char host[96];
-    if (httpd_req_get_hdr_value_str(req, "Host", host, sizeof host) != ESP_OK || !host[0]) {
-        /* no host -> show the local notice */
-        httpd_resp_set_type(req, "text/html");
-        httpd_resp_send(req, PORTAL_DEFAULT_HTML, HTTPD_RESP_USE_STRLEN);
-        return ESP_OK;
-    }
-
-    char url[600];
-    snprintf(url, sizeof url, "http://%s%s", host, req->uri);
-
-    up_fetch_t f = { .buf = heap_caps_malloc(UP_HTML_CAP, MALLOC_CAP_SPIRAM), .cap = UP_HTML_CAP, .len = 0 };
-    if (!f.buf) { httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "no mem"); return ESP_FAIL; }
-    f.setcookie[0] = f.ctype[0] = '\0';
-
-    esp_http_client_config_t cfg = {
-        .url = url, .method = (req->method == HTTP_POST) ? HTTP_METHOD_POST : HTTP_METHOD_GET,
-        .timeout_ms = 8000, .disable_auto_redirect = false,
-        .event_handler = up_http_evt, .user_data = &f,
-        .buffer_size = 2048, .buffer_size_tx = 1024,
-    };
-    esp_http_client_handle_t c = esp_http_client_init(&cfg);
-    if (!c) { free(f.buf); httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "init"); return ESP_FAIL; }
-
-    char cookie[512];
-    if (httpd_req_get_hdr_value_str(req, "Cookie", cookie, sizeof cookie) == ESP_OK && cookie[0])
-        esp_http_client_set_header(c, "Cookie", cookie);
-
-    char *pbody = NULL;
-    if (req->method == HTTP_POST && req->content_len > 0 && req->content_len <= UP_POST_MAX) {
-        int blen = req->content_len;
-        pbody = malloc(blen + 1);
-        if (pbody) {
-            int got = 0, r;
-            while (got < blen && (r = httpd_req_recv(req, pbody + got, blen - got)) > 0) got += r;
-            pbody[got] = '\0';
-            char ct[96];
-            if (httpd_req_get_hdr_value_str(req, "Content-Type", ct, sizeof ct) == ESP_OK)
-                esp_http_client_set_header(c, "Content-Type", ct);
-            esp_http_client_set_post_field(c, pbody, got);
-        }
-    }
-
-    esp_err_t er = esp_http_client_perform(c);
-    int status = esp_http_client_get_status_code(c);
-    esp_http_client_cleanup(c);
-    if (pbody) free(pbody);
-
-    if (er != ESP_OK) {
-        free(f.buf);
-        httpd_resp_set_status(req, "502 Bad Gateway");
-        httpd_resp_sendstr(req, "portal fetch failed");
-        return ESP_OK;
-    }
-    char stbuf[20]; snprintf(stbuf, sizeof stbuf, "%d Portal", status);
-    httpd_resp_set_status(req, status == 200 ? "200 OK" : stbuf);
-    httpd_resp_set_type(req, f.ctype[0] ? f.ctype : "text/html");
-    if (f.setcookie[0]) httpd_resp_set_hdr(req, "Set-Cookie", f.setcookie);
-    httpd_resp_send(req, f.buf, f.len);
-    free(f.buf);
-    nocsif_signin_recheck_soon();                  /* the sign-in may have just authorised us (coalesced) */
-    return ESP_OK;
 }
 
 /* ============================ WireGuard tunnel (req 3) =================================== */
@@ -1742,6 +1691,10 @@ static void gw_tick(void *arg)
     if (sg != s_si_gen_seen) {
         s_si_gen_seen = sg;
         if (s_up_passthru || s_want_share) { gw_cmd_t c = CMD_RECONCILE; if (s_q) xQueueSend(s_q, &c, 0); }
+        /* The uplink just opened (or closed): forget every cached DNS reply, so phones re-resolve against
+         * the open internet instead of replaying answers from before (or from the last network). */
+        const bool online = nocsif_signin_online();
+        if (online != s_si_online_seen) { s_si_online_seen = online; s_dnsc_flush = true; }
     }
     /* Web remote self-heal: if the surface we asked for got torn down from elsewhere (e.g. the System
      * Companion "Stop" clears the shared surface) while we still want it and the AP is up, re-raise it.

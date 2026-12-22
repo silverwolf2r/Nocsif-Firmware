@@ -894,6 +894,7 @@ typedef struct {
     uint32_t rl_read, rl_flush, rl_cap, rl_take, rl_enc, rl_sent;
     uint32_t flushes;                /* hotspot viewer froze >= 5 s: the AP's stations were removed (they re-join)     */
     uint32_t idle_ms;                /* idle-floor spacing (knob idle=); 0 = off                                        */
+    uint32_t pace;                   /* pacer: 1 = drive-first (full rate while the phone drives), 0 = 2026-10 pacer   */
 } nocsif_mirror_stats_t;
 void nocsif_wifi_mirror_stats(nocsif_mirror_stats_t *out);
 /* Bridge tuning knobs (non-persisted, for A/B on device): fps 1..30 fixes the frame spacing,
@@ -919,27 +920,43 @@ void nocsif_wifi_mirror_txb(int bytes);
 /* Ambient capture spacing while no phone input arrived for 1.5 s (a self-animating Home needs no 30 fps), ms; 0 = off.
  * -1 leaves it. Any touch / button / launch lifts the floor at once. */
 void nocsif_wifi_mirror_idle(int ms);
+/* Pacer mode (non-persisted, A/B): 1 = drive-first (default) — full rate while the phone drives the watch, the idle
+ * floor otherwise, a back-off only when the LVGL timer average is really high; 0 = the 2026-10 pacer (hi= / lo=). */
+void nocsif_wifi_mirror_pace_mode(int mode);
 
 
 /* ---- Lean Wi-Fi buffer set (owner-tunable, applied at the next boot) --------------------------- *
  * srx / stx = static RX / TX buffers (1.6 KB internal DMA each), rxq = dynamic RX queue depth (PSRAM-first),
  * agg = 802.11n RX aggregation (block-ack window min(16, rxq, 2*srx), reorder memory PSRAM-first). NVS keys
- * wl_srx / wl_stx / wl_rxq / wl_agg; stock lean = 2 / 2 / 4 / 0. A set the driver rejects falls back to stock. */
-typedef struct { int srx, stx, rxq, agg, ba; } nocsif_wifi_lean_tune_t;
+ * wl_srx / wl_stx / wl_rxq / wl_agg / wl_atx (atx = TX aggregation, only with stx >= 4); a stored -1 = the firmware
+ * default (WL_DEF_* in wifi.c). A set the driver rejects falls back to 2 / 2 / 4 / 0 / 0. */
+typedef struct { int srx, stx, rxq, agg, ba, atx; } nocsif_wifi_lean_tune_t;
 void nocsif_wifi_lean_tune_active(nocsif_wifi_lean_tune_t *out);      /* what this boot's init used          */
 void nocsif_wifi_lean_tune_saved(nocsif_wifi_lean_tune_t *out);       /* NVS copy in RAM (next boot's set)    */
 /* Persist a new set (-1 = keep). NVS writes: call from an INTERNAL-stack task (e.g. the LVGL task). */
-void nocsif_wifi_lean_tune_save(int srx, int stx, int rxq, int agg);
+void nocsif_wifi_lean_tune_save(int srx, int stx, int rxq, int agg, int atx);
+/* Forget any override (every wl_* key -> firmware default). Same task rule as save. */
+void nocsif_wifi_lean_tune_reset(void);
+/* Static TX buffers the driver was initialised with this boot (lean / router / full); 0 before the first init. */
+int  nocsif_wifi_static_tx_bufs(void);
 
 /* ---- Router Wi-Fi set (Travel Router mode; owner-tunable, applied at the next boot) ------------- *
  * srx / stx = static RX / TX buffers (1.6 KB internal each), cache = TX cache entries, rxq = dynamic RX queue
- * (PSRAM-first), ba = RX block-ack window (0 = RX aggregation off), atx = TX aggregation. NVS tr_srx / tr_stx /
- * tr_cache / tr_rxq / tr_ba / tr_atx; defaults 4 / 4 / 12 / 16 / 6 / 1. A rejected set falls back to them. */
-typedef struct { int srx, stx, cache, rxq, ba, atx; } nocsif_wifi_router_tune_t;
+ * (PSRAM-first), ba = RX block-ack window (0 = RX aggregation off), atx = TX aggregation, amsdu = A-MSDU TX
+ * (two frames per aggregate subframe). NVS tr_srx / tr_stx / tr_cache / tr_rxq / tr_ba / tr_atx / tr_amsdu;
+ * a key that is absent uses the default (8 / 8 / 12 / 32 / 16 / 1 / 0, measured 2026-10-14). A set the
+ * driver rejects falls back to the gateway set 4 / 4 / 12 / 16 / 6 / 1 / 0. */
+typedef struct { int srx, stx, cache, rxq, ba, atx, amsdu; } nocsif_wifi_router_tune_t;
 void nocsif_wifi_router_tune_active(nocsif_wifi_router_tune_t *out);
 void nocsif_wifi_router_tune_saved(nocsif_wifi_router_tune_t *out);
 /* Persist (-1 fields = keep). NVS writes: call from an INTERNAL-stack task (the LVGL task). */
 void nocsif_wifi_router_tune_save(const nocsif_wifi_router_tune_t *t);
+/* Drop every saved tr_* key: the next Travel Router boot uses the defaults. Same task rule as save. */
+void nocsif_wifi_router_tune_reset(void);
+/* Internal DMA-capable RAM around this boot's esp_wifi_init in Travel Router mode (all 0 outside the
+ * mode): free bytes / largest block just before and just after the driver took its buffers. */
+typedef struct { unsigned before_free, before_largest, after_free, after_largest; } nocsif_wifi_router_init_mem_t;
+void nocsif_wifi_router_init_mem(nocsif_wifi_router_init_mem_t *out);
 
 /* ---- Station link check ------------------------------------------------------------------- *
  * While linked, the Wi-Fi worker pings the router (every 30 s with the hotspot / web surface up, 120 s

@@ -511,8 +511,20 @@ static void bg_repaint(void)
     lv_obj_invalidate(s_orrery_canvas);
 }
 
-/* Builds a per-wallpaper NVS key of the form "wp<style>.<suffix>" (e.g. wp0.star,
- * wp0.l0, wp0.com) — always 15 characters or fewer, NVS's key length limit. */
+/* Render A/B (bridge `home bg=1`): hide the wallpaper canvas and let the bottom layer fill opaque void, so a
+ * dirty rect no longer reads the 617 KB PSRAM canvas. Diagnostics only (not persisted); LVGL task. */
+void nocsif_ui_background_ab_hide(bool hide)
+{
+    if (!s_orrery_canvas) return;
+    lv_obj_t *bl = lv_layer_bottom();
+    lv_obj_set_style_bg_color(bl, NOCSIF_VOID, 0);
+    lv_obj_set_style_bg_opa(bl, hide ? LV_OPA_COVER : LV_OPA_TRANSP, 0);
+    if (hide) lv_obj_add_flag(s_orrery_canvas, LV_OBJ_FLAG_HIDDEN);
+    else      lv_obj_remove_flag(s_orrery_canvas, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_invalidate(bl);
+}
+
+/* Per-wallpaper NVS key: "wp<style>.<suffix>" (e.g. wp0.star, wp0.l0, wp0.com) — all <= 15 chars. */
 static void wp_key(char *buf, size_t n, int style, const char *suffix)
 {
     snprintf(buf, n, "wp%d.%s", style, suffix);

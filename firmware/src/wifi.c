@@ -243,9 +243,31 @@ static int          s_pl_cnt;
  * footprint is fixed at init time and a runtime swap would just re-fragment
  * the very pool it had just freed (see RAM-BUDGET.md, remake attempts #5/#9). */
 static volatile bool s_lean;
+/* The lean set's firmware defaults (NVS wl_* override them; a stored -1 = "use these", see lean_tune_reset).
+ * srx / stx = static RX / TX buffers (1.6 KB internal DMA each), rxq = dynamic RX queue (PSRAM-first),
+ * agg = RX aggregation, atx = TX aggregation (only with stx >= 4: fewer cannot feed a block-ack session). */
+/* 2026-12-21: 2/2/4 -> 4/4/16. The old receive side (2 static + 4 queued) starved under web-remote mirror traffic:
+ * the driver's HW RX "full" counters climbed into the hundreds and the station went linked-but-dead about once a
+ * minute (heal = re-join, 15-30 s frozen). More TX alone made it worse (stx 6: 5 heals / 5 min), Bluetooth off did
+ * not fix it (3 / 5 min); srx 4 / rxq 16 / stx 4 = 0 heals over 9.5 min of soak (srx 6: 0 / 5 min, +3.2 KB).
+ * Cost ~+6.4 KB internal DMA (2 RX + 2 TX static), dma_free ~66 KB with Web control up, largest block unchanged.
+ * stx 4 also lets the phone-park "auto" rule keep the router link while a phone views (governor.c). */
+#define WL_DEF_SRX 4
+#define WL_DEF_STX 4
+#define WL_DEF_RXQ 16
+#define WL_DEF_AGG 0
+#define WL_DEF_ATX 0
 static nocsif_wifi_lean_tune_t s_lean_tune;   /* the lean set this boot's esp_wifi_init used (see bring_up) */
+static int s_init_stx;                         /* static TX buffers this boot's esp_wifi_init used (any profile) */
+int nocsif_wifi_static_tx_bufs(void) { return s_init_stx; }
 static nocsif_wifi_router_tune_t s_router_tune;   /* the router set this boot's esp_wifi_init used */
 static nocsif_wifi_router_tune_t s_router_saved;  /* RAM copy of NVS tr_* (same rule as s_lean_saved below) */
+static nocsif_wifi_router_init_mem_t s_router_mem; /* int-DMA around this boot's router esp_wifi_init */
+/* Router set defaults (an absent tr_* key). Measured 2026-10-14 in the mode (paced UDP from the LAN, -69 dBm):
+ * 4/16/6 -> 8/32/16 raised the uplink receive ceiling ~4 -> ~7 Mbit/s; 12/48/24 added nothing; 12 static TX
+ * did not help either (docs/design/travel-router-mode.md "Speed pass"). */
+static const nocsif_wifi_router_tune_t k_router_def = { .srx = 8, .stx = 8, .cache = 12, .rxq = 32, .ba = 16,
+                                                        .atx = 1, .amsdu = 0 };
 static nocsif_wifi_lean_tune_t s_lean_saved;  /* RAM copy of NVS wl_*: read at bring-up, updated by save — the
                                                * bridge (PSRAM stack) must never read NVS itself: once a key
                                                * exists nvs_get reads flash, which disables the cache → assert */
@@ -589,17 +611,41 @@ static volatile uint32_t  s_mir_fwd_pps;                 /* last pacing second's
  * uplink. While no input (touch / button / launch / key — not the 150 ms keepalive) has arrived for
  * MIR_IDLE_HOLD_US, captures are spaced at least s_mir_idle_ms apart; the first input lifts the floor at once. */
 #define MIR_IDLE_HOLD_US   (1500 * 1000)
+/* 100 ms (was 200, 2026-12-21): the drifting Home renders ~8 fps on the watch itself, so a 200 ms floor showed
+ * the phone barely half of it (4.7 fps). At 100 ms the phone sees every frame (8 fps) for ~7 % more LVGL time
+ * (116 -> 124 ms/frame); 66 ms buys nothing more (render-bound). Bench: docs/design/web-remote-mirror.md. */
 static volatile int64_t   s_mir_input_us;                /* last phone input (the idle floor's clock)         */
-static int                s_mir_idle_ms = 200;           /* bridge knob idle=MS: ambient capture spacing (0 = off) */
+static int                s_mir_idle_ms = 100;           /* bridge knob idle=MS: ambient capture spacing (0 = off) */
 static int64_t            s_mir_q_changed_us, s_mir_adapt_us;
 static nocsif_mirror_stats_t s_mir_st;                   /* published telemetry (plain scalars)             */
+/* Pacer mode (bridge `gw mirror pace=0|1`).
+ * 1 = drive-first (default since 2026-12-21): while the phone drives the watch (an input in the last MIR_ACTIVE_US)
+ *     captures run at the 30 fps ceiling, i.e. every refresh the watch renders reaches the phone; while nobody
+ *     drives, the idle floor (idle=) spaces them, and only a watch that is really struggling (LVGL timer average
+ *     above MIR_LAG_VALVE_MS) stretches that ambient spacing further. A viewer's cost on the LVGL task barely
+ *     depends on the frame rate (2026-10-12, Home: 104 ms at 1.7 fps, 108 ms at 9 fps — it is the core-0 traffic
+ *     and shared cache of being watched at all), so slowing the phone down while it is being used bought the
+ *     watch almost nothing and cost the phone everything.
+ * 0 = the 2026-10 pacer (A/B): one adaptive spacing on the LVGL timer average (hi= / lo=), x1.5 / x0.8 a second. */
+#define MIR_ACTIVE_US      (2500 * 1000)                  /* a phone input keeps captures at full rate this long */
+#define MIR_LAG_VALVE_MS   220                            /* pace=1: ambient spacing backs off only above this average */
+static int                s_mir_pace_mode = 1;
 
-/* The spacing the pacer applies right now: the adaptive interval, raised to the idle floor while nobody drives. */
+/* The spacing the pacer applies right now. */
 static int64_t mir_eff_interval_us(int64_t now)
 {
     int64_t iv = s_mir_interval_us;
-    if (s_mir_idle_ms > 0 && now - s_mir_input_us > MIR_IDLE_HOLD_US && iv < (int64_t)s_mir_idle_ms * 1000)
+    if (s_mir_pace_mode == 1 && s_mir_fps_cap == 0) {
+        if (now - s_mir_input_us < MIR_ACTIVE_US) {
+            iv = MIR_INTERVAL_MIN_US;                      /* the phone is driving: every refresh */
+        } else if (s_mir_idle_ms > 0 && iv < (int64_t)s_mir_idle_ms * 1000) {
+            iv = (int64_t)s_mir_idle_ms * 1000;            /* ambient: the idle floor (or the valve, if longer) */
+        }
+    } else if (s_mir_idle_ms > 0 && now - s_mir_input_us > MIR_IDLE_HOLD_US && iv < (int64_t)s_mir_idle_ms * 1000) {
         iv = (int64_t)s_mir_idle_ms * 1000;
+    }
+    if (s_mir_fwd_floor_ms > 0 && s_mir_fwd_pps >= MIR_FWD_BUSY_PPS && iv < (int64_t)s_mir_fwd_floor_ms * 1000)
+        iv = (int64_t)s_mir_fwd_floor_ms * 1000;           /* the hotspot forwards real traffic: leave it airtime */
     return iv;
 }
 static uint32_t           s_mir_win_frames, s_mir_win_us, s_mir_win_max_us, s_mir_win_bytes, s_mir_win_area, s_mir_win_rects;
@@ -1649,20 +1695,46 @@ void nocsif_wifi_router_tune_save(const nocsif_wifi_router_tune_t *t)
     if (t->rxq   >= 2 && t->rxq   <= 64) { nocsif_settings_set_i32("tr_rxq",   t->rxq);   s_router_saved.rxq   = t->rxq; }
     if (t->ba    >= 0 && t->ba    <= 32) { nocsif_settings_set_i32("tr_ba",    t->ba);    s_router_saved.ba    = t->ba; }
     if (t->atx == 0 || t->atx == 1)      { nocsif_settings_set_i32("tr_atx",   t->atx);   s_router_saved.atx   = t->atx; }
-    ESP_LOGW(TAG, "router Wi-Fi set saved (srx=%d stx=%d cache=%d rxq=%d ba=%d atx=%d; -1 = unchanged) — next boot",
-             t->srx, t->stx, t->cache, t->rxq, t->ba, t->atx);
+    if (t->amsdu == 0 || t->amsdu == 1)  { nocsif_settings_set_i32("tr_amsdu", t->amsdu); s_router_saved.amsdu = t->amsdu; }
+    ESP_LOGW(TAG, "router Wi-Fi set saved (srx=%d stx=%d cache=%d rxq=%d ba=%d atx=%d amsdu=%d; -1 = unchanged) — next boot",
+             t->srx, t->stx, t->cache, t->rxq, t->ba, t->atx, t->amsdu);
 }
+
+void nocsif_wifi_router_tune_reset(void)
+{
+    static const char *const keys[] = { "tr_srx", "tr_stx", "tr_cache", "tr_rxq", "tr_ba", "tr_atx", "tr_amsdu" };
+    for (size_t i = 0; i < sizeof keys / sizeof keys[0]; i++) nocsif_settings_erase(keys[i]);
+    s_router_saved = k_router_def;
+    ESP_LOGW(TAG, "router Wi-Fi set back to the defaults (srx=%d stx=%d cache=%d rxq=%d ba=%d atx=%d amsdu=%d) — next boot",
+             k_router_def.srx, k_router_def.stx, k_router_def.cache, k_router_def.rxq, k_router_def.ba,
+             k_router_def.atx, k_router_def.amsdu);
+}
+
+void nocsif_wifi_router_init_mem(nocsif_wifi_router_init_mem_t *out) { if (out) *out = s_router_mem; }
 
 void nocsif_wifi_lean_tune_saved(nocsif_wifi_lean_tune_t *out) { if (out) *out = s_lean_saved; }
 
-void nocsif_wifi_lean_tune_save(int srx, int stx, int rxq, int agg)
+void nocsif_wifi_lean_tune_save(int srx, int stx, int rxq, int agg, int atx)
 {
     if (srx >= 2 && srx <= 6)  { nocsif_settings_set_i32("wl_srx", srx); s_lean_saved.srx = srx; }
-    if (stx >= 2 && stx <= 6)  { nocsif_settings_set_i32("wl_stx", stx); s_lean_saved.stx = stx; }
+    if (stx >= 2 && stx <= 8)  { nocsif_settings_set_i32("wl_stx", stx); s_lean_saved.stx = stx; }
     if (rxq >= 2 && rxq <= 64) { nocsif_settings_set_i32("wl_rxq", rxq); s_lean_saved.rxq = rxq; }
     if (agg == 0 || agg == 1)  { nocsif_settings_set_i32("wl_agg", agg); s_lean_saved.agg = agg; }
-    ESP_LOGW(TAG, "lean Wi-Fi set saved (srx=%d stx=%d rxq=%d agg=%d; -1 = unchanged) — applies at the next boot",
-             srx, stx, rxq, agg);
+    if (atx == 0 || atx == 1)  { nocsif_settings_set_i32("wl_atx", atx); s_lean_saved.atx = atx; }
+    ESP_LOGW(TAG, "lean Wi-Fi set saved (srx=%d stx=%d rxq=%d agg=%d atx=%d; -1 = unchanged) — applies at the next boot",
+             srx, stx, rxq, agg, atx);
+}
+
+/* Forget an owner/bench override: every wl_* key back to "the firmware's default" (stored as -1, read as the
+ * WL_DEF_* values below), so a later firmware with better defaults is not pinned by an old experiment. */
+void nocsif_wifi_lean_tune_reset(void)
+{
+    static const char *const k[] = { "wl_srx", "wl_stx", "wl_rxq", "wl_agg", "wl_atx" };
+    for (size_t i = 0; i < sizeof k / sizeof k[0]; i++) nocsif_settings_set_i32(k[i], -1);
+    s_lean_saved = (nocsif_wifi_lean_tune_t){ .srx = WL_DEF_SRX, .stx = WL_DEF_STX, .rxq = WL_DEF_RXQ, .agg = WL_DEF_AGG,
+                                              .atx = WL_DEF_ATX };
+    ESP_LOGW(TAG, "lean Wi-Fi set reset to the firmware defaults (srx=%d stx=%d rxq=%d agg=%d atx=%d) — next boot",
+             WL_DEF_SRX, WL_DEF_STX, WL_DEF_RXQ, WL_DEF_AGG, WL_DEF_ATX);
 }
 
 void nocsif_wifi_link_check_kick(void) { s_lh_kick = true; }
@@ -1789,20 +1861,25 @@ static bool bring_up(void)
      * are runtime members of wifi_init_config_t, so the same binary can do both. Lean costs
      * throughput (no AMPDU RX, tiny queues) — fine for the phone link, weather + time sync; monitor /
      * capture / wardrive should run on the full profile. */
-    s_lean_saved.srx = nocsif_settings_get_i32("wl_srx", 2);   /* bring_up runs on an internal-stack task */
-    s_lean_saved.stx = nocsif_settings_get_i32("wl_stx", 2);
-    s_lean_saved.rxq = nocsif_settings_get_i32("wl_rxq", 4);
-    s_lean_saved.agg = nocsif_settings_get_i32("wl_agg", 0);
+    s_lean_saved.srx = nocsif_settings_get_i32("wl_srx", WL_DEF_SRX);   /* bring_up runs on an internal-stack task */
+    s_lean_saved.stx = nocsif_settings_get_i32("wl_stx", WL_DEF_STX);
+    s_lean_saved.rxq = nocsif_settings_get_i32("wl_rxq", WL_DEF_RXQ);
+    s_lean_saved.agg = nocsif_settings_get_i32("wl_agg", WL_DEF_AGG);
+    s_lean_saved.atx = nocsif_settings_get_i32("wl_atx", WL_DEF_ATX);
+    if (s_lean_saved.srx <= 0) s_lean_saved.srx = WL_DEF_SRX;   /* -1 = reset to the firmware default */
+    if (s_lean_saved.stx <= 0) s_lean_saved.stx = WL_DEF_STX;
+    if (s_lean_saved.rxq <= 0) s_lean_saved.rxq = WL_DEF_RXQ;
+    if (s_lean_saved.agg < 0)  s_lean_saved.agg = WL_DEF_AGG;
+    if (s_lean_saved.atx < 0)  s_lean_saved.atx = WL_DEF_ATX;
     s_lean_saved.ba  = 0;
-    /* Defaults measured 2026-10-14 in the mode (paced UDP from the LAN, -69 dBm): 4/16/6 -> 8/32/16 raised the
-     * uplink receive ceiling ~4 -> ~7 Mbit/s; 12/48/24 added nothing. 8 static TX for the hotspot direction.
-     * Cost ~12 KB of the ~39 KB the mode frees (free pool ~27 KB after). */
-    s_router_saved.srx   = nocsif_settings_get_i32("tr_srx", 8);
-    s_router_saved.stx   = nocsif_settings_get_i32("tr_stx", 8);
-    s_router_saved.cache = nocsif_settings_get_i32("tr_cache", 12);
-    s_router_saved.rxq   = nocsif_settings_get_i32("tr_rxq", 32);
-    s_router_saved.ba    = nocsif_settings_get_i32("tr_ba", 16);
-    s_router_saved.atx   = nocsif_settings_get_i32("tr_atx", 1);
+    /* Router set: NVS tr_* over the measured defaults (k_router_def). */
+    s_router_saved.srx   = nocsif_settings_get_i32("tr_srx",   k_router_def.srx);
+    s_router_saved.stx   = nocsif_settings_get_i32("tr_stx",   k_router_def.stx);
+    s_router_saved.cache = nocsif_settings_get_i32("tr_cache", k_router_def.cache);
+    s_router_saved.rxq   = nocsif_settings_get_i32("tr_rxq",   k_router_def.rxq);
+    s_router_saved.ba    = nocsif_settings_get_i32("tr_ba",    k_router_def.ba);
+    s_router_saved.atx   = nocsif_settings_get_i32("tr_atx",   k_router_def.atx);
+    s_router_saved.amsdu = nocsif_settings_get_i32("tr_amsdu", k_router_def.amsdu);
     wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
     if (s_gw_profile) {
         /* TRAVEL ROUTER THROUGHPUT PROFILE (overrides lean at boot when share is persisted). The lean set
@@ -1841,6 +1918,7 @@ static bool bring_up(void)
         if (s_router_tune.ba > 2 * s_router_tune.srx) s_router_tune.ba = 2 * s_router_tune.srx;
         if (s_router_tune.ba > 32) s_router_tune.ba = 32;
         s_router_tune.atx = s_router_tune.atx ? 1 : 0;
+        s_router_tune.amsdu = s_router_tune.amsdu > 0 ? 1 : 0;
         cfg.static_rx_buf_num  = s_router_tune.srx;
         cfg.dynamic_rx_buf_num = s_router_tune.rxq;
         cfg.static_tx_buf_num  = s_router_tune.stx;
@@ -1848,6 +1926,13 @@ static bool bring_up(void)
         cfg.ampdu_rx_enable    = s_router_tune.ba > 0;
         cfg.rx_ba_win          = s_router_tune.ba;
         cfg.ampdu_tx_enable    = s_router_tune.atx;
+        /* A-MSDU TX (two MSDUs per subframe, held in the PSRAM cache queue; the driver needs >= 2 cache
+         * entries). Fewer, larger frames per A-MPDU: the TX block-ack window is fixed at 6 in IDF 5.5.4,
+         * so this is the only TX-side aggregation knob left. Off unless the owner's tune turns it on. */
+        cfg.amsdu_tx_enable    = s_router_tune.amsdu && s_router_tune.cache >= 2;
+        s_router_tune.amsdu    = cfg.amsdu_tx_enable;
+        s_router_mem.before_free    = (unsigned)nocsif_int_dma_free();
+        s_router_mem.before_largest = (unsigned)nocsif_int_dma_largest();
     } else if (s_lean) {
         cfg.static_rx_buf_num  = 2;    /* MAC RX DMA buffers, 1.6 KB each (must be internal)      */
         cfg.dynamic_rx_buf_num = 4;
@@ -1870,10 +1955,12 @@ static bool bring_up(void)
         if (s_lean_tune.srx < 2) s_lean_tune.srx = 2;
         if (s_lean_tune.srx > 6) s_lean_tune.srx = 6;
         if (s_lean_tune.stx < 2) s_lean_tune.stx = 2;
-        if (s_lean_tune.stx > 6) s_lean_tune.stx = 6;
+        if (s_lean_tune.stx > 8) s_lean_tune.stx = 8;
         if (s_lean_tune.rxq < s_lean_tune.srx) s_lean_tune.rxq = s_lean_tune.srx;
         if (s_lean_tune.rxq > 64) s_lean_tune.rxq = 64;
         s_lean_tune.agg = s_lean_tune.agg ? 1 : 0;
+        /* TX aggregation only with enough static TX buffers to feed a block-ack session (2 cannot — see above). */
+        s_lean_tune.atx = (s_lean_tune.atx && s_lean_tune.stx >= 4) ? 1 : 0;
         int ba = 0;
         if (s_lean_tune.agg) {
             ba = 16;
@@ -1887,15 +1974,18 @@ static bool bring_up(void)
         cfg.cache_tx_buf_num   = s_lean_tune.stx > 2 ? 2 * s_lean_tune.stx : 4;
         cfg.ampdu_rx_enable    = s_lean_tune.agg;
         cfg.rx_ba_win          = ba;
+        cfg.ampdu_tx_enable    = s_lean_tune.atx;
     }
     e = esp_wifi_init(&cfg);
     if (e != ESP_OK && s_lean && !s_gw_profile) {
         /* A tuned lean set the driver rejects must never cost the owner Wi-Fi: fall back to the stock set. */
-        ESP_LOGE(TAG, "esp_wifi_init (lean srx=%d stx=%d rxq=%d agg=%d ba=%d): %s — retrying the stock lean set",
-                 s_lean_tune.srx, s_lean_tune.stx, s_lean_tune.rxq, s_lean_tune.agg, s_lean_tune.ba, esp_err_to_name(e));
+        ESP_LOGE(TAG, "esp_wifi_init (lean srx=%d stx=%d rxq=%d agg=%d ba=%d atx=%d): %s — retrying the stock lean set",
+                 s_lean_tune.srx, s_lean_tune.stx, s_lean_tune.rxq, s_lean_tune.agg, s_lean_tune.ba, s_lean_tune.atx,
+                 esp_err_to_name(e));
         cfg.static_rx_buf_num = 2; cfg.dynamic_rx_buf_num = 4; cfg.static_tx_buf_num = 2; cfg.cache_tx_buf_num = 4;
-        cfg.ampdu_rx_enable = 0; cfg.rx_ba_win = 0;
+        cfg.ampdu_rx_enable = 0; cfg.rx_ba_win = 0; cfg.ampdu_tx_enable = 0;
         s_lean_tune.srx = 2; s_lean_tune.stx = 2; s_lean_tune.rxq = 4; s_lean_tune.agg = 0; s_lean_tune.ba = 0;
+        s_lean_tune.atx = 0;
         e = esp_wifi_init(&cfg);
     }
     if (e != ESP_OK && s_gw_profile) {
@@ -1903,18 +1993,25 @@ static bool bring_up(void)
         ESP_LOGE(TAG, "esp_wifi_init (router srx=%d stx=%d cache=%d rxq=%d ba=%d atx=%d): %s — retrying the default set",
                  s_router_tune.srx, s_router_tune.stx, s_router_tune.cache, s_router_tune.rxq, s_router_tune.ba,
                  s_router_tune.atx, esp_err_to_name(e));
-        s_router_tune = (nocsif_wifi_router_tune_t){ .srx = 4, .stx = 4, .cache = 12, .rxq = 16, .ba = 6, .atx = 1 };
+        s_router_tune = (nocsif_wifi_router_tune_t){ .srx = 4, .stx = 4, .cache = 12, .rxq = 16, .ba = 6, .atx = 1,
+                                                     .amsdu = 0 };
         cfg.static_rx_buf_num = 4; cfg.dynamic_rx_buf_num = 16; cfg.static_tx_buf_num = 4; cfg.cache_tx_buf_num = 12;
-        cfg.ampdu_rx_enable = 1; cfg.rx_ba_win = 6; cfg.ampdu_tx_enable = 1;
+        cfg.ampdu_rx_enable = 1; cfg.rx_ba_win = 6; cfg.ampdu_tx_enable = 1; cfg.amsdu_tx_enable = 0;
         e = esp_wifi_init(&cfg);
     }
     if (e != ESP_OK) { ESP_LOGE(TAG, "esp_wifi_init: %s", esp_err_to_name(e)); goto fail; }
+    s_init_stx = (int)cfg.static_tx_buf_num;
+    if (s_gw_profile) {
+        s_router_mem.after_free    = (unsigned)nocsif_int_dma_free();
+        s_router_mem.after_largest = (unsigned)nocsif_int_dma_largest();
+    }
     ESP_LOGI(TAG, "esp_wifi_init (%s profile; static rx %d tx %d, cache tx %d, rx queue %d, rx aggregation %s ba %d, "
-                  "tx aggregation %s); "
+                  "tx aggregation %s, amsdu %s); "
                   "int-dma free=%u largest=%u",
              s_gw_profile ? "ROUTER" : s_lean ? "LEAN" : "full", (int)cfg.static_rx_buf_num,
              (int)cfg.static_tx_buf_num, (int)cfg.cache_tx_buf_num, (int)cfg.dynamic_rx_buf_num,
              cfg.ampdu_rx_enable ? "on" : "off", (int)cfg.rx_ba_win, cfg.ampdu_tx_enable ? "on" : "off",
+             cfg.amsdu_tx_enable ? "on" : "off",
              (unsigned)nocsif_int_dma_free(), (unsigned)nocsif_int_dma_largest());
 
     ESP_ERROR_CHECK_WITHOUT_ABORT(esp_event_handler_instance_register(
@@ -5621,16 +5718,36 @@ static void mir_kick(void)
  * Removing the station frees its queue; the phone re-associates by itself within a second or two. */
 #define MIR_FLUSH_US       (5 * 1000 * 1000)
 
+/* The IPv4 (network order) of fd's TCP peer, or 0 if unknown. CONFIG_LWIP_IPV6=y (the IDF default) makes every
+ * esp_http_server listen on a dual-stack PF_INET6 socket, so lwIP reports an IPv4 client as IPv4-mapped IPv6
+ * (::ffff:a.b.c.d, family AF_INET6). Read into a sockaddr_in6 — a 16-byte sockaddr_in gets the address truncated
+ * and its "sin_addr" is really sin6_flowinfo (0) — and unwrap the mapping. */
+static uint32_t fd_peer_ipv4(int fd)
+{
+    struct sockaddr_in6 sa;                             /* buffer fits v4 + v6 */
+    socklen_t sl = sizeof sa;
+    if (getpeername(fd, (struct sockaddr *)&sa, &sl) != 0) return 0;
+    if (sa.sin6_family == AF_INET) return ((struct sockaddr_in *)&sa)->sin_addr.s_addr;
+    if (sa.sin6_family == AF_INET6) {
+        static const uint8_t v4mapped[12] = { 0,0,0,0, 0,0,0,0, 0,0,0xFF,0xFF };
+        if (memcmp(sa.sin6_addr.s6_addr, v4mapped, sizeof v4mapped) == 0) {
+            uint32_t ip;
+            memcpy(&ip, sa.sin6_addr.s6_addr + 12, 4);   /* last 4 bytes = the IPv4, network order */
+            return ip;
+        }
+    }
+    return 0;
+}
+
 /* True when fd's peer is a station of the watch's own SoftAP (its subnet), not a LAN host on the uplink. */
 static bool fd_is_ap_peer(int fd)
 {
-    struct sockaddr_in pa;
-    socklen_t pl = sizeof pa;
-    if (getpeername(fd, (struct sockaddr *)&pa, &pl) != 0) return false;
+    const uint32_t peer = fd_peer_ipv4(fd);
+    if (peer == 0) return false;
     esp_netif_t *ap = esp_netif_get_handle_from_ifkey("WIFI_AP_DEF");
     esp_netif_ip_info_t ii;
     if (!ap || esp_netif_get_ip_info(ap, &ii) != ESP_OK || ii.ip.addr == 0) return false;
-    return (pa.sin_addr.s_addr & ii.netmask.addr) == (ii.ip.addr & ii.netmask.addr);
+    return (peer & ii.netmask.addr) == (ii.ip.addr & ii.netmask.addr);
 }
 
 static void mir_ap_flush(int fd, int stalled_s)
@@ -6291,10 +6408,18 @@ static void mir_pace(int64_t now)
     nocsif_ui_lvgl_tick_stats(&avg_x10, &lag);
     const uint32_t avg_ms = avg_x10 / 10;
     int64_t iv = s_mir_interval_us;
-    if (avg_ms > (uint32_t)s_mir_lag_hi)      iv = iv * 3 / 2;
-    else if (avg_ms < (uint32_t)s_mir_lag_lo) iv = iv * 4 / 5;
-    if (s_mir_fwd_floor_ms > 0 && fwd_pps >= MIR_FWD_BUSY_PPS && iv < (int64_t)s_mir_fwd_floor_ms * 1000)
-        iv = (int64_t)s_mir_fwd_floor_ms * 1000;
+    if (s_mir_pace_mode == 1) {
+        /* Drive-first: this spacing is only the ambient valve (mir_eff_interval_us ignores it while the phone
+         * drives); it stretches while nobody drives and the watch is really struggling, and relaxes otherwise. */
+        const bool driving = now - s_mir_input_us < MIR_ACTIVE_US;
+        if (!driving && avg_ms > MIR_LAG_VALVE_MS)                 iv = iv * 3 / 2;
+        else if (driving || avg_ms < MIR_LAG_VALVE_MS - 30)        iv = iv * 4 / 5;
+    } else {
+        if (avg_ms > (uint32_t)s_mir_lag_hi)      iv = iv * 3 / 2;
+        else if (avg_ms < (uint32_t)s_mir_lag_lo) iv = iv * 4 / 5;
+        if (s_mir_fwd_floor_ms > 0 && fwd_pps >= MIR_FWD_BUSY_PPS && iv < (int64_t)s_mir_fwd_floor_ms * 1000)
+            iv = (int64_t)s_mir_fwd_floor_ms * 1000;
+    }
     if (iv < MIR_INTERVAL_MIN_US) iv = MIR_INTERVAL_MIN_US;
     if (iv > MIR_INTERVAL_MAX_US) iv = MIR_INTERVAL_MAX_US;
     if (iv != s_mir_interval_us) {
@@ -6478,7 +6603,8 @@ void nocsif_wifi_mirror_stats(nocsif_mirror_stats_t *out)
     *out = s_mir_st;
     out->quality     = (uint32_t)s_mir_q;
     out->clients     = (uint32_t)nocsif_wifi_companion_ws_clients();
-    out->interval_ms = (uint32_t)(s_mir_interval_us / 1000);
+    out->interval_ms = (uint32_t)(mir_eff_interval_us(esp_timer_get_time()) / 1000);   /* what applies right now */
+    out->pace        = (uint32_t)s_mir_pace_mode;
     nocsif_ui_lvgl_tick_stats(&out->lvgl_avg_x10, &out->lvgl_max_ms);
     out->paused      = s_mir_paused ? 1 : 0;
     out->prio        = (uint32_t)(s_mir_task ? uxTaskPriorityGet(s_mir_task) : (UBaseType_t)s_mir_prio);
@@ -6506,6 +6632,13 @@ void nocsif_wifi_mirror_idle(int ms)
 {
     if (ms >= 0 && ms <= 2000) s_mir_idle_ms = ms;
     ESP_LOGW(TAG, "mirror: idle capture spacing %d ms (0 = off)", s_mir_idle_ms);
+}
+
+void nocsif_wifi_mirror_pace_mode(int mode)
+{
+    if (mode == 0 || mode == 1) { s_mir_pace_mode = mode; s_mir_pace_us = 0; }
+    ESP_LOGW(TAG, "mirror: pacer %s", s_mir_pace_mode ? "drive-first (full rate while the phone drives)" : "2026-10 LVGL-average");
+    mir_kick();
 }
 
 void nocsif_wifi_mirror_txb(int bytes)
@@ -6971,12 +7104,8 @@ static void portal_load_page_once(void)
 static void portal_log_request(httpd_req_t *req, const char *method, const char *extra)
 {
     char ips[16] = "?";
-    int fd = httpd_req_to_sockfd(req);
-    struct sockaddr_in6 sa;                             /* the buffer fits both v4 and v6 */
-    socklen_t sl = sizeof sa;
-    if (getpeername(fd, (struct sockaddr *)&sa, &sl) == 0 && sa.sin6_family == AF_INET) {
-        struct sockaddr_in *s4 = (struct sockaddr_in *)&sa;
-        uint32_t a = ntohl(s4->sin_addr.s_addr);
+    const uint32_t a = ntohl(fd_peer_ipv4(httpd_req_to_sockfd(req)));
+    if (a) {
         snprintf(ips, sizeof ips, "%u.%u.%u.%u", (unsigned)((a >> 24) & 0xFF),
                  (unsigned)((a >> 16) & 0xFF), (unsigned)((a >> 8) & 0xFF), (unsigned)(a & 0xFF));
     }

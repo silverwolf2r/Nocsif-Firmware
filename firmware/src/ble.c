@@ -87,6 +87,7 @@ typedef enum {
     CMD_BLE_SCAN_OFF,
     CMD_BLE_SCAN_BG,       /* the background alert tick wants the shared observer scan (ignored while held) */
     CMD_BLE_BG_HOLD,       /* the web remote is in use: stop a scan the background tick started            */
+    CMD_BLE_BG_RESCAN,     /* the background scan's duty changed (web remote in use / not): restart it      */
     CMD_BLE_RELEASE,       /* tear NimBLE down + restore WiFi (on leaving a BLE screen)      */
     CMD_GATT_CONNECT,      /* connect to a scan-table device + explore its GATT server (P2) */
     CMD_GATT_DISCONNECT,   /* terminate the GATT link, back to device-pick                  */
@@ -207,6 +208,16 @@ static bool           s_want_scan;    /* intent: scan when the stack is ready   
  * touched. */
 static volatile bool  s_bg_hold;        /* web remote in use: the background tick may not start / keep a scan */
 static bool           s_scan_bg_owned;  /* the running scan was started by the background tick (not a screen) */
+/* LITE background scan (2026-12-21). The "continuous" scan above is NimBLE's default general-discovery timing
+ * (dp.itvl = dp.window = 0 -> 60 ms interval, 30 ms window): the radio listens for Bluetooth HALF the time, which is
+ * what dozed the station and starved the hotspot. While the web remote is in use the background scan can instead run
+ * a short window every few hundred ms (s_bg_lite_win_ms / s_bg_lite_itvl_ms, ~10 % duty): alerts keep working, just
+ * slower to notice a device (a 100 ms advertiser is still caught about once a second), and Wi-Fi keeps the radio
+ * ~90 % of the time. Mode 0 = the 2026-10 behaviour (stand down). Bridge `wifi bgl= bgw= bgi=` (runtime A/B). */
+static volatile bool  s_bg_lite;        /* web remote in use: a background-owned scan runs at the lite duty   */
+static volatile int   s_bg_lite_mode = 1;     /* 1 = lite while the remote is in use, 0 = stand down          */
+static volatile int   s_bg_lite_win_ms = 30, s_bg_lite_itvl_ms = 300;
+static bool           s_scan_lite;      /* the running scan was started with the lite timing                 */
 
 /* ---- GATT explore tables (M7-P2; s_gatt_mux-guarded) ------------------------------- *
  * Once connected to one device, the host task's GATT callbacks append its services + characteristics
@@ -1074,6 +1085,7 @@ static void scan_start(void)   /* host- or worker-task; NimBLE host API is inter
     struct ble_gap_disc_params dp = {0};
     dp.passive = 0;             /* active scan: solicit scan responses so we get device names   */
     dp.filter_duplicates = 0;   /* keep repeats: refresh RSSI / last-seen per report            */
+    const bool lite = s_scan_bg_owned && s_bg_lite && s_bg_lite_mode == 1;   /* background alerts while the web remote is in use */
     /* "Continuous scan" (NVS "scan_cont", off by default) sets window == interval so the observer
      * listens 100% of the time (hopping the three primary adv channels each interval) instead of the
      * controller's duty-cycled default. It can't lower the per-packet RF floor, but it maximizes the
@@ -1081,7 +1093,15 @@ static void scan_start(void)   /* host- or worker-task; NimBLE host API is inter
      * the nearby-device alerts reach a little farther — at the cost of more radio power while a
      * detector is armed. OFF keeps the exact previous behavior (controller defaults). Read here (the
      * worker/host task) so a toggle applies on the next scan (re)start. */
-    if (nocsif_settings_get_i32("scan_cont", 0)) {
+    if (lite) {
+        int itvl = s_bg_lite_itvl_ms, win = s_bg_lite_win_ms;
+        if (itvl < 10) itvl = 10;
+        if (itvl > 10000) itvl = 10000;
+        if (win < 3) win = 3;
+        if (win > itvl) win = itvl;
+        dp.itvl   = (uint16_t)(itvl * 8 / 5);   /* ms -> 0.625 ms units */
+        dp.window = (uint16_t)(win * 8 / 5);
+    } else if (nocsif_settings_get_i32("scan_cont", 0)) {
         dp.itvl   = 0x0060;     /* 96 * 0.625 ms = 60 ms */
         dp.window = 0x0060;     /* window == interval → continuous */
     } else {
@@ -1095,9 +1115,12 @@ static void scan_start(void)   /* host- or worker-task; NimBLE host API is inter
         s_scan_active = true;
         s_want_scan = false;
         s_starting = false;
-        ESP_LOGI(TAG, "discovery started (active scan)");
+        s_scan_lite = lite;
+        if (lite) ESP_LOGI(TAG, "discovery started (active scan, lite: %u ms every %u ms — web remote in use)",
+                           (unsigned)(dp.window * 5 / 8), (unsigned)(dp.itvl * 5 / 8));
+        else      ESP_LOGI(TAG, "discovery started (active scan)");
     } else if (rc == BLE_HS_EALREADY) {
-        s_scan_active = true;   /* already scanning — nothing to do */
+        s_scan_active = true;   /* already scanning — fine (its timing is whatever it started with) */
         s_want_scan = false;
         s_starting = false;
     } else {
@@ -3299,6 +3322,18 @@ static void do_bg_hold(void)
     if (s_bg_hold) s_scan_bg_owned = false;
 }
 
+/* The web remote came into use / went away: a scan only the background tick wanted restarts with the matching duty
+ * (lite while the remote is in use, the normal timing after). A foreground scan is never touched. */
+static void do_bg_rescan(void)
+{
+    if (!s_scan_active || !s_scan_bg_owned || s_bg_hold) return;
+    if (s_scan_lite == (s_bg_lite && s_bg_lite_mode == 1)) return;
+    scan_stop();
+    s_scan_bg_owned = true;
+    s_want_scan = true;
+    scan_start();
+}
+
 static void do_scan_off(void)
 {
     s_scan_bg_owned = false;
@@ -4399,6 +4434,7 @@ static void ble_task(void *arg)
             case CMD_BLE_SCAN_OFF:    do_scan_off();         break;
             case CMD_BLE_SCAN_BG:     do_scan_bg();          break;
             case CMD_BLE_BG_HOLD:     do_bg_hold();          break;
+            case CMD_BLE_BG_RESCAN:   do_bg_rescan();        break;
             case CMD_BLE_RELEASE:     do_ble_release();      break;
             case CMD_GATT_CONNECT:    do_gatt_connect(c.arg); break;
             case CMD_GATT_DISCONNECT: do_gatt_disconnect();  break;
@@ -4503,6 +4539,24 @@ void nocsif_ble_bg_hold(bool hold)
     if (hold) post(CMD_BLE_BG_HOLD);
 }
 bool nocsif_ble_bg_held(void) { return s_bg_hold; }
+void nocsif_ble_bg_lite(bool lite)
+{
+    if (lite == s_bg_lite) return;
+    s_bg_lite = lite;
+    post(CMD_BLE_BG_RESCAN);
+}
+bool nocsif_ble_bg_lite_on(void) { return s_bg_lite_mode == 1; }
+bool nocsif_ble_scan_lite(void)  { return s_scan_active && s_scan_lite; }
+void nocsif_ble_bg_lite_tune(int mode, int win_ms, int itvl_ms)
+{
+    if (mode == 0 || mode == 1) s_bg_lite_mode = mode;
+    if (win_ms >= 3 && win_ms <= 10000)   s_bg_lite_win_ms = win_ms;
+    if (itvl_ms >= 10 && itvl_ms <= 10000) s_bg_lite_itvl_ms = itvl_ms;
+    ESP_LOGW(TAG, "background scan while the web remote is in use: %s (%d ms every %d ms)",
+             s_bg_lite_mode ? "lite" : "stand down", s_bg_lite_win_ms, s_bg_lite_itvl_ms);
+    s_scan_lite = !s_scan_lite;      /* force the next rescan to restart with the new timing */
+    post(CMD_BLE_BG_RESCAN);
+}
 void nocsif_ble_request_release(void) { post(CMD_BLE_RELEASE); }
 
 /* ---- advert PCAP export (M7-P4·3; RAM/volatile getters, LVGL-task-safe) ------------- */

@@ -103,6 +103,8 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # Wi-Fi sign-in pages (captive portals), both modes: the engine (signin.c) and
                             # its pure-C page parser (portal_form.c, host-tested in tools/portal_testbed).
                             "signin.c" "portal_form.c"
+                            # Travel Router "Portal to phone": the venue's page relayed to a phone, HTTPS included.
+                            "relay.c"
                             # M7-P1 — BLE (on-SoC 2.4 GHz, NimBLE observer) worker + UI glue. NimBLE
                             # host on its own task; lazy safe-mode-gated bring-up; device scan.
                             "ble.c"

@@ -100,12 +100,21 @@ static void                        *s_bootimg_ctx;
 static uint32_t                     s_bootimg_sectors;      /* served disk size in sectors */
 static uint32_t                     s_bootimg_ss;           /* served sector size (bytes) */
 
-/* File Share host-mount settle (P4.5.4). No device-visible FS-mount signal exists, so once a host
- * has enumerated the drive (tud_mounted) we hold the "preparing…" indicator for this window to cover
- * the host OS's mount latency (measured ~5 s on Windows). s_msc_host_seen_us latches the enumeration
- * instant; it is written only from nocsif_usb_gadget_msc_host() on the LVGL task (a monotonic latch). */
-#define MSC_HOST_SETTLE_US   (5 * 1000 * 1000)
-static int64_t                             s_msc_host_seen_us;   /* 0 means no host has enumerated yet */
+/* File Share host mount (P4.5.4, made real 2026-12-21). The drive is not usable on the PC until the host
+ * OS has mounted it, and on Windows that mount READS THE WHOLE FIRST FAT of a FAT32 volume (FASTFAT's
+ * free-cluster scan: 14.7 MB on the owner's 64 GB card, ~23 s before the read-ahead) — Explorer and
+ * file dialogs wait on it. The MSC storage layer counts the host's reads and learns the FAT's position
+ * from the host's own boot-sector reads (tinyusb_msc_sdmmc_stats_get), so "preparing" now lasts exactly
+ * as long as that scan and can show its progress. An exFAT card (components/fatfs: exFAT on) has no such
+ * scan, only a small allocation bitmap, so it is READY once the host goes quiet; so are hosts that do not
+ * scan a FAT32 FAT (Linux, macOS read FSInfo). All of this is evaluated in nocsif_usb_gadget_msc_host() on the LVGL task;
+ * s_msc_host_seen_us latches the enumeration instant, s_msc_host_ready latches READY for the session. */
+#define MSC_HOST_SETTLE_US   (5 * 1000 * 1000)    /* host enumerated but read nothing: assume mounted after this */
+#define MSC_HOST_IDLE_US     (2 * 1000 * 1000)    /* host read, then went quiet this long: its mount is done */
+#define MSC_HOST_SCAN_WAIT_US (10 * 1000 * 1000)  /* boot sector seen, FAT scan not started: wait this long */
+#define MSC_HOST_MAX_US      (180 * 1000 * 1000)  /* never say "preparing" for longer than this */
+static int64_t                             s_msc_host_seen_us;   /* 0 = no host enumerated yet */
+static bool                                s_msc_host_ready;     /* READY latched for this share */
 
 static const char *mode_name(nocsif_usb_mode_t m)
 {
@@ -227,10 +236,16 @@ static void msc_set_owner(tinyusb_msc_mount_point_t owner)
     }
 }
 
-/* Switches to DETACHED: show the host nothing. If TinyUSB was never installed
- * (boot state), there's nothing to do and COM7 stays live. If it was already
- * installed, this just calls tud_disconnect() — the PHY itself is never
- * uninstalled, since recreating it crashes. */
+/* Hand the card to the host for a File Share session: USB owns it, and the host-read telemetry starts at
+ * zero so the mount progress (nocsif_usb_gadget_msc_host) measures THIS session's scan. */
+static void msc_share_begin(void)
+{
+    msc_set_owner(TINYUSB_MSC_STORAGE_MOUNT_USB);
+    tinyusb_msc_sdmmc_stats_reset();
+}
+
+/* -> DETACHED: show the host nothing. Boot state (not installed) => nothing to do (COM7 live).
+ * Installed => tud_disconnect() only; the PHY is never uninstalled (recreate crashes). */
 static void enter_detached(void)
 {
     if (s_installed) {
@@ -279,7 +294,7 @@ static bool enter_gadget(nocsif_usb_mode_t mode, const tusb_desc_device_t *dev, 
             /* First pick is File Share: hand the card to the host BEFORE the install auto-connects, so the
              * very first enumeration already has media. (It used to connect APP-owned — "no media" — then
              * disconnect + reconnect; the host re-enumerated a vanished and reappeared drive.) */
-            msc_set_owner(TINYUSB_MSC_STORAGE_MOUNT_USB);
+            msc_share_begin();
         }
         esp_err_t err = tinyusb_driver_install(&tcfg);
         if (err != ESP_OK) {
@@ -314,7 +329,7 @@ static bool enter_gadget(nocsif_usb_mode_t mode, const tusb_desc_device_t *dev, 
             s_fail_reason = "no microSD";
             return false;                        /* no card -> can't enter File Share; caller detaches */
         }
-        msc_set_owner(TINYUSB_MSC_STORAGE_MOUNT_USB);   /* entering File Share: the host takes ownership of the card */
+        msc_share_begin();                       /* entering File Share: host owns the card */
     }
     nocsif_usb_desc_activate(dev, cfg);          /* whatever descriptor esp_tinyusb returns from now on reflects `mode` */
     cdc_helper_ensure();                         /* a no-op after the very first call */
@@ -620,19 +635,59 @@ bool nocsif_usb_gadget_hid_ready(void)
 
 nocsif_usb_msc_host_t nocsif_usb_gadget_msc_host(void)
 {
-    /* Resets the latch whenever we're not actively sharing to an enumerated host
-     * — leaving File Share, mid-switch, or the host has unplugged — so the next
-     * share session restarts the settle window from scratch. */
+    /* Reset the latches whenever we are not actively sharing to an enumerated host (leaving File
+     * Share, mid-switch, or the host unplugged) so the next share starts over. */
     if (s_cur_mode != NOCSIF_USB_MODE_MSC || s_state != NOCSIF_USB_GADGET_ON || !tud_mounted()) {
+        if (s_msc_host_seen_us != 0) {
+            tinyusb_msc_sdmmc_stats_reset();    /* host gone (e.g. cable re-plugged): its next mount scans afresh */
+        }
         s_msc_host_seen_us = 0;
+        s_msc_host_ready = false;
         return NOCSIF_USB_MSC_HOST_NONE;
     }
-    int64_t now = esp_timer_get_time();
+    const int64_t now = esp_timer_get_time();
     if (s_msc_host_seen_us == 0) {
-        s_msc_host_seen_us = now;   /* the first frame in which the host is seen enumerated: start the settle window */
+        s_msc_host_seen_us = now;   /* first frame the host is enumerated */
     }
-    return (now - s_msc_host_seen_us >= MSC_HOST_SETTLE_US) ? NOCSIF_USB_MSC_HOST_READY
-                                                            : NOCSIF_USB_MSC_HOST_SETTLING;
+    if (s_msc_host_ready) {
+        return NOCSIF_USB_MSC_HOST_READY;
+    }
+    tinyusb_msc_sdmmc_stats_t st;
+    tinyusb_msc_sdmmc_stats_get(&st);
+    const int64_t since = now - s_msc_host_seen_us;
+    const bool idle = st.last_read_us != 0 && now - st.last_read_us >= MSC_HOST_IDLE_US;
+    bool ready;
+    if (st.fat_sectors != 0 && st.fat_read_sectors + st.fat_sectors / 100 >= st.fat_sectors) {
+        ready = true;                                   /* the whole FAT is in: the Windows mount scan is done */
+    } else if (since >= MSC_HOST_MAX_US) {
+        ready = true;                                   /* never hold "preparing" forever */
+    } else if (st.last_read_us == 0) {
+        ready = since >= MSC_HOST_SETTLE_US;            /* the host has read nothing: the old settle window */
+    } else if (st.exfat) {
+        ready = idle;                                   /* exFAT: no FAT-sized scan; mounted once the host goes quiet */
+    } else if (st.fat_sectors != 0 && st.fat_read_sectors == 0) {
+        ready = idle && since >= MSC_HOST_SCAN_WAIT_US; /* boot sector seen; give the FAT scan time to start */
+    } else if (st.fat_sectors != 0) {
+        ready = idle;                                   /* read part of the FAT, then stopped (Linux / macOS) */
+    } else {
+        ready = idle && since >= MSC_HOST_SETTLE_US;    /* layout not recognised: quiet + the settle window */
+    }
+    s_msc_host_ready = ready;
+    return ready ? NOCSIF_USB_MSC_HOST_READY : NOCSIF_USB_MSC_HOST_SETTLING;
+}
+
+int nocsif_usb_gadget_msc_progress(void)
+{
+    if (s_cur_mode != NOCSIF_USB_MODE_MSC || s_state != NOCSIF_USB_GADGET_ON) {
+        return -1;
+    }
+    tinyusb_msc_sdmmc_stats_t st;
+    tinyusb_msc_sdmmc_stats_get(&st);
+    if (st.fat_sectors == 0 || st.fat_read_sectors == 0) {
+        return -1;
+    }
+    const uint64_t pct = (uint64_t)st.fat_read_sectors * 100u / st.fat_sectors;
+    return pct > 99 ? 99 : (int)pct;
 }
 
 /* App-side microSD access, used by Run Macro. In every mode other than File
@@ -772,10 +827,11 @@ const char *nocsif_usb_gadget_sd_format(void)
     } else {
         ff_diskio_register_sdmmc(pdrv, card);
         char drv[3] = { (char)('0' + pdrv), ':', 0 };
-        /* 64 KB clusters (the FAT32 maximum): Windows reads the WHOLE FAT when File Share mounts a FAT32
-         * volume, over full-speed USB (~650 KB/s). On a 64 GB card 16 KB clusters make a ~15 MB FAT (~23 s
-         * before the drive opens); 64 KB makes it ~3.8 MB (~6 s). Slack per small file is irrelevant at
-         * these card sizes. */
+        /* FM_ANY: exFAT on cards of 32 GiB and up (SDXC's own format; FatFs picks it at >= 64 Mi sectors,
+         * components/fatfs turns exFAT on), FAT32 below. Windows mounts exFAT by reading only its small
+         * allocation bitmap, so File Share opens at once; on FAT32 it first reads the WHOLE FAT over
+         * full-speed USB (~1.1 MB/s), which is why the clusters are 64 KB (the FAT32 maximum): a 32 GB card
+         * gets a ~2 MB FAT instead of ~8 MB at 16 KB. Slack per small file is irrelevant at these sizes. */
         const MKFS_PARM opt = { .fmt = FM_ANY, .n_fat = 1, .align = 0, .n_root = 0, .au_size = 64 * 1024 };
         FRESULT fr = f_mkfs(drv, &opt, work, FF_MAX_SS);
         ff_diskio_unregister(pdrv);

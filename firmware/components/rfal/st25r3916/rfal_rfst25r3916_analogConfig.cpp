@@ -48,6 +48,10 @@
 
 #define RFAL_TEST_REG         0x0080U      /*!< Test Register indicator  */
 
+/* NocSif: app-side post-hook, called after every rfalSetAnalogConfig() with the requested ID (defined in
+ * firmware/src/nfc.cpp; weak so this component still links on its own). */
+extern "C" void nocsif_rfal_analog_post(RfalRfST25R3916Class *r, rfalAnalogConfigId configId) __attribute__((weak));
+
 /*
  ******************************************************************************
  * LOCAL TABLES
@@ -192,6 +196,12 @@ ReturnCode RfalRfST25R3916Class::rfalSetAnalogConfig(rfalAnalogConfigId configId
       }
     }
   } /* while(found Analog Config Id) */
+
+  /* NocSif: optional post-hook so the app can layer runtime analog overrides (RX gain boost, listen-mode
+   * receiver gain) on top of ST's table without editing it. Weak: absent = stock behaviour. */
+  if (nocsif_rfal_analog_post != NULL) {
+    nocsif_rfal_analog_post(this, configId);
+  }
 
   return retCode;
 } /* rfalSetAnalogConfig() */
