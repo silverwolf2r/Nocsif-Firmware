@@ -43,6 +43,28 @@ void nocsif_nfc_request_selftest(void);
  * LVGL-callback-safe. Trigger over the desktop bridge with `{"c":"test","t":"aat"}`. */
 void nocsif_nfc_request_aat_sweep(void);
 
+/* NFC range diagnostics (serial-log output; non-blocking / LVGL-callback-safe; bridge `test` commands):
+ *  - aat_grid   (`test aat2`): 5x5 ANT_TUNE_A x B grid with register read-backs and long-settle extremes —
+ *                is the board's AAT varactor network (ST reference topology) actually being driven?
+ *  - reg_sweep  (`test nfcreg`): carrier on, auto vs manual VDD_RF regulator 3.1..3.4 V, logging VDD_RF,
+ *                current limiting and antenna amplitude/phase.
+ *  - field_meter(`test fieldmeter`, s=3..60): a READER's field strength at the watch via the external field
+ *                detector, bracketed in mVpp at RFI1 (our own transmitter stays off). */
+void nocsif_nfc_request_aat_grid(void);
+void nocsif_nfc_request_reg_sweep(void);
+void nocsif_nfc_request_field_meter(unsigned secs);
+
+/* Runtime analog overrides for range testing (bridge `test tune`). NOT persisted: a reboot restores ST's stock
+ * analog table. Pass NOCSIF_NFC_TUNE_KEEP to leave a field unchanged.
+ *   rxboost 0|1        reader RX first gain stage +5.5 dB (RX_CONF3 code 7)
+ *   reg_mv  0|3100..3400  0 = automatic regulator (stock), else manual VDD_RF in 100 mV steps
+ *   lrx     0|1|2      card-emulation RX gain: 0 inherited (stock), 1 full gain, 2 full gain + 5.5 dB
+ *   trg_mv  0|75..800  card-emulation reader-detect threshold (peer detection); 0 = stock 105 mV
+ *   ptm     -1|0..15   card-emulation load-modulation resistance, modulated state; -1 = stock 5
+ * Returns false (msg = reason) on a bad value without changing anything; else msg = the new state. */
+#define NOCSIF_NFC_TUNE_KEEP (-2)
+bool nocsif_nfc_set_tune(int rxboost, int reg_mv, int lrx, int trg_mv, int ptm, char *msg, size_t msglen);
+
 /* Request the TL1 MIFARE Classic nested-attack feasibility probe (diagnostic). With a Classic tag whose
  * sector 0 + sector 1 keys are in the dictionary (an all-FFFFFFFFFFFF test card is ideal), it measures
  * whether the tag nonce is predictable through this hardware's transceive path — the precondition for a

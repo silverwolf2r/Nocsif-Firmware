@@ -663,6 +663,66 @@ static void ft_report_timer_cb(lv_timer_t *t)
 static uint32_t s_ui_render_seq = 1;   /* starts != 0 so a fresh dial's first layout is never gated */
 static void ui_render_seq_cb(lv_event_t *e) { (void)e; s_ui_render_seq++; }
 
+/* --- Render profile (always on; bridge `home`) ----------------------------------------------------------
+ * Where a frame's time goes, split by LVGL's own display events (all on the LVGL task, ~10 timer reads per
+ * frame): refresh = REFR_START..REFR_READY (layout + draw + flush hand-offs), of which flush_cb = the
+ * synchronous flush call (stage copy + panel hand-off + the mirror tap) and flush_wait = blocked on the
+ * previous flush's DMA; draw = the rest of RENDER_START..READY = LVGL's software compositor. loop = wall time
+ * between refreshes, so (loop - refresh) = every other LVGL timer. Dirty rects/pixels = what it repainted.
+ * 32-bit sums (a window is seconds). The bridge reads them (torn reads harmless for diagnostics) and asks
+ * for a reset, which the next REFR_START applies on the LVGL task. */
+#include "src/display/lv_display_private.h"   /* inv_areas / inv_area_joined / inv_p (dirty-area stats) */
+static volatile bool s_rp_reset = true;
+static nocsif_ui_render_prof_t s_rp;
+static int64_t s_rp_refr0, s_rp_rend0, s_rp_fl0, s_rp_fw0, s_rp_prev, s_rp_win0;
+static uint32_t s_rp_fl_frame, s_rp_fw_frame;    /* this frame's flush_cb / flush_wait us */
+static inline uint32_t rp_us(int64_t a, int64_t b) { return (b > a) ? (uint32_t)(b - a) : 0; }
+static void rp_refr_start_cb(lv_event_t *e)
+{
+    (void)e;
+    int64_t now = esp_timer_get_time();
+    if (s_rp_reset) { memset(&s_rp, 0, sizeof s_rp); s_rp_reset = false; s_rp_prev = 0; s_rp_win0 = now; }
+    s_rp_refr0 = now; s_rp_rend0 = 0; s_rp_fl_frame = s_rp_fw_frame = 0;
+}
+static void rp_render_start_cb(lv_event_t *e)
+{
+    int64_t now = esp_timer_get_time();
+    s_rp_rend0 = now;
+    lv_display_t *d = (lv_display_t *)lv_event_get_current_target(e);
+    uint32_t px = 0, na = 0;
+    for (uint32_t i = 0; i < d->inv_p; i++) {
+        if (d->inv_area_joined[i]) continue;
+        na++; px += (uint32_t)lv_area_get_size(&d->inv_areas[i]);
+    }
+    s_rp.rects += na; s_rp.px += px;
+    if (px > s_rp.px_max) s_rp.px_max = px;
+    s_rp.layout_us += rp_us(s_rp_refr0, now);
+}
+static void rp_flush_start_cb(lv_event_t *e)  { (void)e; s_rp_fl0 = esp_timer_get_time(); }
+static void rp_flush_finish_cb(lv_event_t *e) { (void)e; s_rp_fl_frame += rp_us(s_rp_fl0, esp_timer_get_time()); }
+static void rp_wait_start_cb(lv_event_t *e)   { (void)e; s_rp_fw0 = esp_timer_get_time(); }
+static void rp_wait_finish_cb(lv_event_t *e)  { (void)e; s_rp_fw_frame += rp_us(s_rp_fw0, esp_timer_get_time()); }
+static void rp_refr_ready_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_rp_rend0 == 0) return;                 /* nothing was dirty: not a frame */
+    int64_t now = esp_timer_get_time();
+    uint32_t refr = rp_us(s_rp_refr0, now);
+    s_rp.frames++;
+    s_rp.refr_us += refr;
+    if (refr > s_rp.refr_max_us) s_rp.refr_max_us = refr;
+    s_rp.flush_cb_us += s_rp_fl_frame;
+    s_rp.flush_wait_us += s_rp_fw_frame;
+    if (s_rp_prev) s_rp.loop_us += rp_us(s_rp_prev, s_rp_refr0);
+    s_rp_prev = s_rp_refr0;
+    s_rp.win_us = rp_us(s_rp_win0, now);
+}
+void nocsif_ui_render_prof(nocsif_ui_render_prof_t *out, bool reset)
+{
+    if (out) *out = s_rp;
+    if (reset) s_rp_reset = true;
+}
+
 /* ---- USB mode picker (P4.5.3) --------------------------------------------------- *
  * The #usb screen (mockup: connection line + mode band + hid-keyboard band). Rows only SIGNAL the
  * worker task (non-blocking, LVGL-safe): the USB mode server re-enumerates off the LVGL thread by
@@ -738,14 +798,22 @@ static void usb_conn_timer_cb(lv_timer_t *t)
         case NOCSIF_USB_MODE_CDC: txt = "CDC serial " NOCSIF_DOT " linked";       break;
         case NOCSIF_USB_MODE_HID: txt = "HID keyboard " NOCSIF_DOT " linked";     break;
         case NOCSIF_USB_MODE_MSC:
-            /* (P4.5.4) holds the switching indicator until the host has actually
-             * taken the drive. The host's filesystem mount is invisible to the
-             * device (see nocsif_usb_gadget_msc_host), so this is really enumerate
-             * plus a roughly 5s settle: waiting-for-host, then preparing, then
-             * mounted. */
+            /* P4.5.4: hold the switching indicator until the host has actually opened the drive:
+             * waiting-for-host -> preparing (NN% = how much of the FAT the PC's mount scan has read;
+             * the PC can't open the drive until it has, see nocsif_usb_gadget_msc_host) -> /sd on host. */
             switch (nocsif_usb_gadget_msc_host()) {
             case NOCSIF_USB_MSC_HOST_NONE:     txt = "File Share " NOCSIF_DOT " waiting for host";  break;
-            case NOCSIF_USB_MSC_HOST_SETTLING: txt = "File Share " NOCSIF_DOT " preparing\xE2\x80\xA6"; break;
+            case NOCSIF_USB_MSC_HOST_SETTLING: {
+                static char prep[40];
+                const int pct = nocsif_usb_gadget_msc_progress();
+                if (pct >= 0) {   /* 5% steps: under full_refresh every label change repaints the frame */
+                    snprintf(prep, sizeof prep, "File Share " NOCSIF_DOT " preparing\xE2\x80\xA6 %d%%", pct - pct % 5);
+                    txt = prep;
+                } else {
+                    txt = "File Share " NOCSIF_DOT " preparing\xE2\x80\xA6";
+                }
+                break;
+            }
             case NOCSIF_USB_MSC_HOST_READY:
             default:                           txt = "File Share " NOCSIF_DOT " /sd on host";      break;
             }
@@ -1233,15 +1301,17 @@ static void alerts_ingest_tick(void)
     t++;
 
     /* Web remote in use (a viewer on /ws, or a phone on the hotspot while the surface is up): the background BLE
-     * observer scan stands down so the Wi-Fi driver stops dozing the station every beacon (ble.c s_bg_hold). A 15 s
-     * tail keeps a page reload from restarting the scan between two sessions. A WiFi Signal Hunt holds it too. */
+     * observer scan runs LITE (a short window every few hundred ms, ble.c s_bg_lite) so the Wi-Fi driver keeps the
+     * radio, or — mode 0, the 2026-10 behaviour — stands down entirely (ble.c s_bg_hold). A 15 s tail keeps a page
+     * reload from flipping it between two sessions. A WiFi Signal Hunt always holds it (the monitor needs every beacon). */
     {
         static int64_t s_remote_busy_us;
         const int64_t now = esp_timer_get_time();
         if (nocsif_wifi_companion_ws_clients() > 0 ||
             (nocsif_wifi_companion_active() && nocsif_gateway_client_count() > 0)) s_remote_busy_us = now;
-        nocsif_ble_bg_hold(nocsif_hunt_wifi_hold() ||
-                           (s_remote_busy_us != 0 && now - s_remote_busy_us < 15LL * 1000000));
+        const bool remote_busy = s_remote_busy_us != 0 && now - s_remote_busy_us < 15LL * 1000000;
+        nocsif_ble_bg_lite(remote_busy);
+        nocsif_ble_bg_hold(nocsif_hunt_wifi_hold() || (remote_busy && !nocsif_ble_bg_lite_on()));
     }
 
     /* Phone (ANCS) — ~1 s. Ingest notifications not yet logged (deduped by UID), oldest→newest. Muted while
@@ -3992,7 +4062,7 @@ static void wifi_current_row_cb(lv_event_t *e)
  * policy: auto-accept terms (global, default on), per network, and whether every join is checked. The
  * handles live in a PSRAM block owned by the screen (freed with it): nothing new in internal RAM. */
 typedef struct {
-    lv_obj_t *ssid, *status, *detail, *host, *row_accept;
+    lv_obj_t *ssid, *status, *detail, *host, *row_accept, *row_fill;
     lv_obj_t *acc_auto, *acc_net, *acc_check, *acc_pxy;
     int8_t    col;          /* last status colour index (repaint only on change) */
     bool      net_auto;
@@ -4070,6 +4140,11 @@ static void siui_tick(lv_timer_t *t)
         if (can_accept) lv_obj_clear_flag(u->row_accept, LV_OBJ_FLAG_HIDDEN);
         else            lv_obj_add_flag(u->row_accept, LV_OBJ_FLAG_HIDDEN);
     }
+    const bool can_fill = conn && nocsif_signin_can_fill();       /* a details form, filled in here    */
+    if (can_fill == lv_obj_has_flag(u->row_fill, LV_OBJ_FLAG_HIDDEN)) {
+        if (can_fill) lv_obj_clear_flag(u->row_fill, LV_OBJ_FLAG_HIDDEN);
+        else          lv_obj_add_flag(u->row_fill, LV_OBJ_FLAG_HIDDEN);
+    }
     /* the global switches can change elsewhere (Router settings, the bridge): keep the tags honest */
     siui_tag(u->acc_auto, nocsif_signin_auto_on());
     if (!nocsif_trmode_active()) siui_tag(u->acc_check, nocsif_signin_check_on());
@@ -4093,6 +4168,337 @@ static lv_obj_t *siui_label(lv_obj_t *parent, const lv_style_t *style, lv_color_
     lv_obj_set_style_text_color(l, col, 0);
     lv_label_set_text(l, "");
     return l;
+}
+
+/* ---- Fill in: a sign-in page that asks for details (room + name, email, a code) ---------------------- *
+ * One row per field the page shows (signin.c publishes them): a typed field opens a keyboard, a box
+ * toggles, a choice steps through its options; then Sign in hands the values to the sign-in run. The
+ * values live only in this screen's PSRAM block (wiped and freed with it) and in that one run: nothing is
+ * saved, nothing is logged. A refused submit keeps them here so a typo is one edit away. */
+typedef struct {
+    nocsif_signin_form_t form;                  /* copy of the published form                    */
+    nocsif_signin_fill_t vals;                  /* the owner's values                            */
+    lv_obj_t *scr, *status, *detail, *rows, *send;
+    lv_obj_t *val[NOCSIF_SI_FORM_MAX];
+    bool      sent;                             /* Sign in tapped: waiting for that run            */
+    int8_t    col;
+} sfui_t;
+static sfui_t *s_sfui;          /* the open Fill in screen (one at a time): its field editor writes here */
+static int8_t  s_sfui_k = -1;   /* the field being edited                                                */
+
+static void sfui_show_val(sfui_t *u, int k)
+{
+    const nocsif_signin_field_t *d = &u->form.f[k];
+    lv_obj_t *l = u->val[k];
+    if (!l) return;
+    const char *v = u->vals.val[k];
+    char buf[NOCSIF_SI_VAL_MAX];
+    bool empty = false;
+    switch (d->kind) {
+    case NOCSIF_SI_F_CHECK:
+        snprintf(buf, sizeof buf, "%s", u->vals.on[k] ? "on" : "off");
+        break;
+    case NOCSIF_SI_F_CHOICE: {
+        snprintf(buf, sizeof buf, "%s", v);
+        for (int i = 0; i < d->nopts; i++) if (!strcmp(d->opt_val[i], v)) { snprintf(buf, sizeof buf, "%s", d->opt_txt[i]); break; }
+        break;
+    }
+    case NOCSIF_SI_F_SECRET: {
+        size_t n = strlen(v);
+        if (n > 16) n = 16;
+        memset(buf, '*', n);
+        buf[n] = '\0';
+        empty = n == 0;
+        break;
+    }
+    default:
+        snprintf(buf, sizeof buf, "%s", v);
+        empty = !v[0];
+        break;
+    }
+    if (empty) snprintf(buf, sizeof buf, "%s", d->required ? "tap to fill in (needed)" : "tap to fill in");
+    wifi_set_label(l, buf);
+    lv_obj_set_style_text_color(l, empty ? NOCSIF_STEEL : NOCSIF_BONE, 0);
+}
+
+/* Field editor: one line + the board that suits the field; Save writes back into the Fill in screen. */
+static void sfui_edit_save_cb(lv_event_t *e)
+{
+    lv_obj_t *ta = (lv_obj_t *)lv_event_get_user_data(e);
+    sfui_t *u = s_sfui;
+    if (u && ta && s_sfui_k >= 0 && s_sfui_k < u->form.n) {
+        snprintf(u->vals.val[s_sfui_k], sizeof u->vals.val[0], "%s", lv_textarea_get_text(ta));
+        sfui_show_val(u, s_sfui_k);
+    }
+    if (ta) lv_textarea_set_text(ta, "");
+    s_sfui_k = -1;
+    nocsif_nav_back();
+}
+
+static void sfui_edit_show_cb(lv_event_t *e)
+{
+    lv_obj_t *ta = (lv_obj_t *)lv_event_get_user_data(e);
+    lv_obj_t *box = lv_event_get_current_target(e);
+    if (!ta || !box) return;
+    const bool hide = !lv_textarea_get_password_mode(ta);
+    lv_textarea_set_password_mode(ta, hide);
+    lv_obj_t *l = lv_obj_get_child(box, 0);
+    if (l) lv_label_set_text(l, hide ? "Show" : "Hide");
+}
+
+static void sfui_edit_open(sfui_t *u, int k)
+{
+    const nocsif_signin_field_t *d = &u->form.f[k];
+    s_sfui_k = (int8_t)k;
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("Fill in", NULL, &content);
+    lv_obj_set_style_pad_hor(content, 26, 0);
+
+    lv_obj_t *h = lv_label_create(content);
+    lv_label_set_long_mode(h, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(h, lv_pct(100));
+    lv_obj_add_style(h, &nocsif_style_font_caption, 0);
+    lv_obj_set_style_text_color(h, NOCSIF_STEEL, 0);
+    lv_label_set_text(h, d->label);
+    lv_obj_set_style_pad_bottom(h, 8, 0);
+
+    lv_obj_t *ta = lv_textarea_create(content);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_max_length(ta, NOCSIF_SI_VAL_MAX - 1);
+    lv_textarea_set_password_bullet(ta, "*");
+    lv_textarea_set_text(ta, u->vals.val[k]);
+    lv_obj_set_width(ta, lv_pct(100));
+    lv_obj_set_style_bg_color(ta, NOCSIF_PIT, 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(ta, NOCSIF_BONE, 0);
+    lv_obj_add_style(ta, &nocsif_style_row_name, 0);
+    lv_obj_set_style_border_color(ta, NOCSIF_EDGE2, 0);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_radius(ta, 6, 0);
+    lv_obj_set_style_bg_color(ta, NOCSIF_VIOLET, LV_PART_CURSOR);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, LV_PART_CURSOR);
+
+    if (d->kind == NOCSIF_SI_F_SECRET) {          /* masked by default, like the page would */
+        lv_textarea_set_password_mode(ta, true);
+        lv_obj_t *sh = lv_obj_create(content);
+        lv_obj_remove_style_all(sh);
+        lv_obj_set_width(sh, lv_pct(100));
+        lv_obj_set_height(sh, LV_SIZE_CONTENT);
+        lv_obj_set_style_pad_ver(sh, 8, 0);
+        lv_obj_clear_flag(sh, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(sh, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_flag(sh, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_style(sh, &nocsif_style_row_press, LV_STATE_PRESSED);
+        lv_obj_t *sl = lv_label_create(sh);
+        lv_label_set_text(sl, "Show");
+        lv_obj_add_style(sl, &nocsif_style_row_name, 0);
+        lv_obj_set_style_text_color(sl, NOCSIF_VIOLET, 0);
+        lv_obj_add_event_cb(sh, sfui_edit_show_cb, LV_EVENT_CLICKED, ta);
+    }
+
+    const nocsif_kb_class_t cls = d->kind == NOCSIF_SI_F_EMAIL  ? NOCSIF_KB_URL
+                                : d->kind == NOCSIF_SI_F_NUMBER ? NOCSIF_KB_NUMERIC : NOCSIF_KB_TEXT;
+    nocsif_kb_action(scr, "Save", sfui_edit_save_cb, ta);
+    nocsif_kb_attach(scr, ta, cls);
+    nocsif_nav_push(scr);
+}
+
+static void sfui_row_cb(lv_event_t *e)
+{
+    sfui_t *u = s_sfui;
+    const int k = (int)(intptr_t)lv_event_get_user_data(e);
+    if (!u || k < 0 || k >= u->form.n || u->sent) return;
+    const nocsif_signin_field_t *d = &u->form.f[k];
+    if (d->kind == NOCSIF_SI_F_CHECK) {
+        u->vals.on[k] = u->vals.on[k] ? 0 : 1;
+        sfui_show_val(u, k);
+    } else if (d->kind == NOCSIF_SI_F_CHOICE) {
+        if (!d->nopts) return;
+        int cur = 0;
+        for (int i = 0; i < d->nopts; i++) if (!strcmp(d->opt_val[i], u->vals.val[k])) { cur = i; break; }
+        snprintf(u->vals.val[k], sizeof u->vals.val[0], "%s", d->opt_val[(cur + 1) % d->nopts]);
+        sfui_show_val(u, k);
+    } else {
+        sfui_edit_open(u, k);
+    }
+}
+
+/* (Re)build the field rows from u->form. Values already typed are kept by field name. */
+static void sfui_rows(sfui_t *u, const nocsif_signin_fill_t *keep, const nocsif_signin_form_t *keep_form)
+{
+    lv_obj_clean(u->rows);
+    memset(u->val, 0, sizeof u->val);
+    u->vals.form_id = u->form.id;
+    for (int k = 0; k < u->form.n; k++) {
+        const nocsif_signin_field_t *d = &u->form.f[k];
+        snprintf(u->vals.val[k], sizeof u->vals.val[0], "%s", d->kind == NOCSIF_SI_F_SECRET ? "" : d->value);
+        u->vals.on[k] = d->checked ? 1 : 0;
+        for (int j = 0; keep && keep_form && j < keep_form->n; j++) {
+            if (strcmp(keep_form->f[j].name, d->name) || keep_form->f[j].kind != d->kind) continue;
+            if (d->kind == NOCSIF_SI_F_CHECK && strcmp(keep_form->f[j].value, d->value)) continue;
+            snprintf(u->vals.val[k], sizeof u->vals.val[0], "%s", keep->val[j]);
+            u->vals.on[k] = keep->on[j];
+            break;
+        }
+
+        lv_obj_t *row = lv_obj_create(u->rows);
+        lv_obj_remove_style_all(row);
+        lv_obj_set_width(row, lv_pct(100));
+        lv_obj_set_height(row, LV_SIZE_CONTENT);
+        lv_obj_set_flex_flow(row, LV_FLEX_FLOW_COLUMN);
+        lv_obj_set_style_pad_ver(row, 10, 0);
+        lv_obj_set_style_pad_row(row, 2, 0);
+        lv_obj_set_style_border_side(row, LV_BORDER_SIDE_BOTTOM, 0);
+        lv_obj_set_style_border_color(row, NOCSIF_EDGE, 0);
+        lv_obj_set_style_border_width(row, 1, 0);
+        lv_obj_set_style_border_opa(row, LV_OPA_COVER, 0);
+        lv_obj_add_style(row, &nocsif_style_row_press, LV_STATE_PRESSED);
+        lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_GESTURE_BUBBLE);
+        lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_add_event_cb(row, sfui_row_cb, LV_EVENT_CLICKED, (void *)(intptr_t)k);
+
+        lv_obj_t *nm = lv_label_create(row);
+        lv_label_set_long_mode(nm, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(nm, lv_pct(100));
+        lv_obj_add_style(nm, &nocsif_style_font_caption, 0);
+        lv_obj_set_style_text_color(nm, NOCSIF_STEEL, 0);
+        lv_obj_clear_flag(nm, LV_OBJ_FLAG_CLICKABLE);
+        lv_label_set_text(nm, d->label[0] ? d->label : d->name);
+
+        lv_obj_t *v = lv_label_create(row);
+        lv_label_set_long_mode(v, LV_LABEL_LONG_WRAP);   /* a long email wraps: the owner sees all of it */
+        lv_obj_set_width(v, lv_pct(100));
+        lv_obj_add_style(v, &nocsif_style_row_name, 0);
+        lv_obj_clear_flag(v, LV_OBJ_FLAG_CLICKABLE);
+        lv_label_set_text(v, "");
+        u->val[k] = v;
+        sfui_show_val(u, k);
+    }
+}
+
+static void sfui_send_cb(lv_event_t *e)
+{
+    (void)e;
+    sfui_t *u = s_sfui;
+    if (!u || u->sent) return;
+    for (int k = 0; k < u->form.n; k++) {
+        const nocsif_signin_field_t *d = &u->form.f[k];
+        if (d->required && d->kind != NOCSIF_SI_F_CHECK && d->kind != NOCSIF_SI_F_CHOICE && !u->vals.val[k][0]) {
+            nocsif_toast("Fill in the fields marked needed");
+            return;
+        }
+    }
+    if (!nocsif_signin_fill(&u->vals)) { nocsif_toast("The page changed - check the fields"); return; }
+    u->sent = true;
+    lv_obj_add_flag(u->send, LV_OBJ_FLAG_HIDDEN);
+    nocsif_toast("Sending your details");
+}
+
+static void sfui_back_async(void *arg) { lv_obj_t *scr = (lv_obj_t *)arg; if (lv_screen_active() == scr) nocsif_nav_back(); }
+
+static void sfui_tick(lv_timer_t *t)
+{
+    sfui_t *u = (sfui_t *)lv_timer_get_user_data(t);
+    if (!u) return;
+    const nocsif_signin_state_t st = nocsif_signin_state();
+    const bool conn = nocsif_wifi_connected();
+    wifi_set_label(u->status, conn ? nocsif_signin_status_str() : "not connected");
+    wifi_set_label(u->detail, conn ? nocsif_signin_detail_str() : "join the network again to sign in");
+    int8_t ci = (st == NOCSIF_SI_ONLINE || st == NOCSIF_SI_SIGNED) ? 1
+              : (st == NOCSIF_SI_CHECKING || st == NOCSIF_SI_SIGNING || st == NOCSIF_SI_SIGNIN) ? 2 : 3;
+    if (ci != u->col) {
+        u->col = ci;
+        lv_obj_set_style_text_color(u->status, ci == 1 ? NOCSIF_WHITE : ci == 2 ? NOCSIF_VIOLET : NOCSIF_GOLD, 0);
+    }
+    if (u->sent) {
+        if (nocsif_signin_fill_busy()) return;                        /* the run hasn't finished      */
+        u->sent = false;
+        if (st == NOCSIF_SI_ONLINE || st == NOCSIF_SI_SIGNED) {
+            memset(&u->vals, 0, sizeof u->vals);
+            nocsif_toast("Signed in");
+            lv_async_call(sfui_back_async, u->scr);
+            return;
+        }
+        lv_obj_clear_flag(u->send, LV_OBJ_FLAG_HIDDEN);              /* refused / failed: fix and retry */
+    }
+    /* A new form (the page changed): rebuild, keeping what was typed. */
+    const uint32_t fid = nocsif_signin_form_id();
+    if (fid && fid != u->form.id && st == NOCSIF_SI_NEEDS_INPUT) {
+        nocsif_signin_form_t *nf = heap_caps_malloc(sizeof *nf, MALLOC_CAP_SPIRAM);
+        nocsif_signin_fill_t *kv = heap_caps_malloc(sizeof *kv, MALLOC_CAP_SPIRAM);
+        nocsif_signin_form_t *kf = heap_caps_malloc(sizeof *kf, MALLOC_CAP_SPIRAM);
+        if (nf && kv && kf && nocsif_signin_form(nf)) {
+            memcpy(kv, &u->vals, sizeof *kv);
+            memcpy(kf, &u->form, sizeof *kf);
+            memcpy(&u->form, nf, sizeof u->form);
+            sfui_rows(u, kv, kf);
+        }
+        if (kv) memset(kv, 0, sizeof *kv);
+        heap_caps_free(nf); heap_caps_free(kv); heap_caps_free(kf);
+    }
+}
+
+static void sfui_deleted_cb(lv_event_t *e)
+{
+    lv_timer_t *timer = (lv_timer_t *)lv_event_get_user_data(e);
+    if (!timer) return;
+    sfui_t *u = (sfui_t *)lv_timer_get_user_data(timer);
+    lv_timer_delete(timer);
+    if (s_sfui == u) { s_sfui = NULL; s_sfui_k = -1; }
+    if (u) { memset(u, 0, sizeof *u); heap_caps_free(u); }
+}
+
+static lv_obj_t *build_signin_fill(void)
+{
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("Fill in", NULL, &content);
+    lv_obj_set_style_pad_hor(content, 26, 0);
+    lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
+    sfui_t *u = heap_caps_calloc(1, sizeof *u, MALLOC_CAP_SPIRAM);
+    if (!u || !nocsif_signin_form(&u->form)) {
+        heap_caps_free(u);
+        lv_obj_t *l = siui_label(content, &nocsif_style_row_name, NOCSIF_GOLD);
+        lv_label_set_text(l, "The page isn't asking for details right now. Go back and tap Check again.");
+        return scr;
+    }
+    u->scr = scr;
+    u->col = -1;
+
+    lv_obj_t *h = siui_label(content, &nocsif_style_font_caption, NOCSIF_STEEL);
+    char cap[160];
+    snprintf(cap, sizeof cap, "%s asks for:", u->form.host[0] ? u->form.host : "The sign-in page");
+    lv_label_set_text(h, cap);
+    u->rows = lv_obj_create(content);
+    lv_obj_remove_style_all(u->rows);
+    lv_obj_set_width(u->rows, lv_pct(100));
+    lv_obj_set_height(u->rows, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(u->rows, LV_FLEX_FLOW_COLUMN);
+    lv_obj_clear_flag(u->rows, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(u->rows, LV_OBJ_FLAG_GESTURE_BUBBLE);
+    s_sfui = u;
+    sfui_rows(u, NULL, NULL);
+
+    u->send = wifi_menu_row(content, "Sign in", NOCSIF_VIOLET, NULL, NULL, sfui_send_cb, u);
+    u->status = siui_label(content, &nocsif_style_row_name, NOCSIF_STEEL);
+    lv_obj_set_style_pad_top(u->status, 8, 0);
+    u->detail = siui_label(content, &nocsif_style_font_caption, NOCSIF_BONE);
+    lv_obj_t *foot = siui_label(content, &nocsif_style_font_caption, NOCSIF_ASH);
+    lv_obj_set_style_pad_top(foot, 10, 0);
+    lv_label_set_text(foot, "Sent once, to this page only. Nothing you type here is saved.");
+
+    lv_timer_t *timer = lv_timer_create(sfui_tick, 250, u);
+    lv_obj_add_event_cb(scr, sfui_deleted_cb, LV_EVENT_DELETE, timer);
+    sfui_tick(timer);
+    return scr;
+}
+
+static void siui_fill_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!nocsif_signin_can_fill()) { nocsif_toast("The page isn't asking for details"); return; }
+    lv_obj_t *r = build_signin_fill();
+    if (r) nocsif_nav_push(r);
 }
 
 static lv_obj_t *build_wifi_signin(void)
@@ -4127,6 +4533,8 @@ static lv_obj_t *build_wifi_signin(void)
 
     u->row_accept = wifi_menu_row(content, "Accept terms", NOCSIF_VIOLET, NULL, NULL, siui_accept_cb, u);
     lv_obj_add_flag(u->row_accept, LV_OBJ_FLAG_HIDDEN);
+    u->row_fill = wifi_menu_row(content, "Fill in", NOCSIF_VIOLET, NULL, NULL, siui_fill_cb, u);
+    lv_obj_add_flag(u->row_fill, LV_OBJ_FLAG_HIDDEN);
     wifi_menu_row(content, "Check again", NOCSIF_BONE, NULL, NULL, siui_recheck_cb, u);
     if (nocsif_trmode_active()) {
         wifi_menu_row(content, "Portal to phone", NOCSIF_BONE,
@@ -4147,10 +4555,11 @@ static lv_obj_t *build_wifi_signin(void)
     lv_obj_t *foot = siui_label(content, &nocsif_style_font_caption, NOCSIF_ASH);
     lv_obj_set_style_pad_top(foot, 10, 0);
     lv_label_set_text(foot, nocsif_trmode_active()
-        ? "Auto-accept only taps agree / continue. A page that asks for a room, name, email, code or "
-          "password is left for you: Portal to phone opens it on a device on the hotspot."
-        : "Auto-accept only taps agree / continue. A page that asks for a room, name, email, code or "
-          "password is left for you.");
+        ? "Auto-accept only taps agree / continue. A page that asks for a room, name, email or code is "
+          "left for you: Fill in types it here, or Portal to phone opens it on a device on the hotspot "
+          "(its sign-in sheet, or any http:// address) - secure https pages included."
+        : "Auto-accept only taps agree / continue. A page that asks for a room, name, email or code is "
+          "left for you: Fill in types it here. Nothing you type is saved.");
 
     lv_timer_t *timer = lv_timer_create(siui_tick, 250, u);
     lv_obj_add_event_cb(scr, siui_deleted_cb, LV_EVENT_DELETE, timer);
@@ -11161,6 +11570,26 @@ static lv_obj_t *build_wifi_portal_pick(void)
     int  n = 0;
     bool truncated = false;
     if (names && nocsif_sdcard_lock(1000)) {
+        /* The portal library is USER-populated — pages are dropped in over USB File Share — so no
+         * firmware write ever creates it "on demand". Ensure it here (where the hint points the user)
+         * and seed a one-time README, so the folder is discoverable on the card and self-documenting.
+         * The .html filter below skips README.txt, so it never shows as a selectable page. */
+        mkdir("/sd/nocsif", 0777);
+        mkdir("/sd/nocsif/wifi", 0777);
+        mkdir(UI_PORTAL_DIR, 0777);
+        struct stat rst;
+        if (stat(UI_PORTAL_DIR "/README.txt", &rst) != 0) {
+            FILE *rf = fopen(UI_PORTAL_DIR "/README.txt", "w");
+            if (rf != NULL) {
+                fputs("NocSif captive-portal pages\r\n"
+                      "===========================\r\n"
+                      "Drop .html (or .htm) files in THIS folder (/sd/nocsif/wifi/portals).\r\n"
+                      "Each one then appears in Captive Portal > Web Portal; tap it to serve it.\r\n"
+                      "The built-in notice is the fallback when no page is selected.\r\n"
+                      "Served the same way in normal mode and in Travel Router mode.\r\n", rf);
+                fclose(rf);
+            }
+        }
         DIR *d = opendir(UI_PORTAL_DIR);
         if (d != NULL) {
             struct dirent *ent;
@@ -26569,14 +26998,31 @@ static bool sc_apply_utc(int Y, int M, int D, int hh, int mm, int ss)
     return nocsif_rtc_set(&lt) == ESP_OK;
 }
 
+/* The ESP system clock is a UTC source worth writing to the RTC only once NTP has set it in THIS boot.
+ * A plausible "> 2023" value is not proof: the system time survives a CPU / USB / software reset (IDF
+ * keeps the boot time in RTC memory and counts the gap on the uncalibrated RC slow clock), so after a
+ * reset it reads as a real date yet can be minutes off. Seen 2026-12-13: an esptool reset that cut a
+ * long run left it 88 s fast, and the first pass below wrote that over a correct PCF85063A until NTP
+ * fixed it 12 s later; off-grid nothing would have. s_ntp_gen restarts at 0 every boot. */
+static bool sys_clock_ntp_now(time_t *out)
+{
+    if (nocsif_wifi_ntp_gen() == 0) return false;
+    time_t now = time(NULL);
+    if (now <= (time_t)1700000000) return false;
+    *out = now;
+    return true;
+}
+
 /* Re-apply the RTC from the best current UTC source RIGHT NOW — used whenever the effective zone
  * changes (auto-detect learns/updates the offset, a DST flip, travel, or a manual city change) so the
  * clock corrects at once instead of waiting for the next sync. The ESP system clock free-runs after
- * the first NTP sync, so this is immediate; otherwise it falls back to a fresh GNSS fix. LVGL task. */
+ * the first NTP sync, so this is immediate; otherwise it falls back to a fresh GNSS fix. With neither
+ * (e.g. the first pass after boot, before NTP), the RTC is left as it is: it is the better clock, and
+ * the next NTP sync or GNSS fix applies the zone. LVGL task. */
 static void tz_reapply_now(void)
 {
-    time_t now = time(NULL);
-    if (now > (time_t)1700000000) {                 /* system clock set by NTP → recompute local now */
+    time_t now;
+    if (sys_clock_ntp_now(&now)) {                  /* NTP set the system clock this boot → recompute local */
         struct tm u; gmtime_r(&now, &u);
         sc_apply_utc(u.tm_year + 1900, u.tm_mon + 1, u.tm_mday, u.tm_hour, u.tm_min, u.tm_sec);
         return;
@@ -33751,19 +34197,98 @@ static void car_label_snap_free_cb(lv_event_t *e)
  * NOTE: an A8 (alpha-mask + recolor) variant was tried for a cheaper blit — it rendered blank (the mask
  * recolor path didn't paint) AND was a wash on the arc anyway (there the label cost is the enlarged dirty
  * rect, not the pixel format), so it was reverted. ARGB stays. */
+/* Home fps (2026-12-21): crop a label snapshot to its ink. The fixed CAR_LABEL_W box (104 px, for deterministic
+ * wrapping) is mostly transparent beside a short name ("WiFi", "Cyber"), yet every transparent pixel was still
+ * blended AND repainted under the moving label each frame. Returns the cropped buffer (the input is freed) or
+ * the input unchanged (nothing to trim / OOM); *ox,*oy = the crop's offset inside the original. */
+static lv_draw_buf_t *car_snap_crop(lv_draw_buf_t *snap, int32_t *ox, int32_t *oy)
+{
+    *ox = 0; *oy = 0;
+    const int32_t w = snap->header.w, h = snap->header.h, st = snap->header.stride;
+    if (snap->header.cf != LV_COLOR_FORMAT_ARGB8888 || w <= 0 || h <= 0) return snap;
+    int32_t x0 = w, x1 = -1, y0 = h, y1 = -1;
+    for (int32_t y = 0; y < h; y++) {
+        const uint8_t *row = snap->data + (size_t)y * st;
+        for (int32_t x = 0; x < w; x++) {
+            if (row[x * 4 + 3] == 0) continue;      /* B,G,R,A: fully transparent */
+            if (x < x0) x0 = x;
+            if (x > x1) x1 = x;
+            if (y < y0) y0 = y;
+            y1 = y;
+        }
+    }
+    if (x1 < 0) return snap;                        /* blank: leave it */
+    const int32_t cw = x1 - x0 + 1, ch = y1 - y0 + 1;
+    if (cw == w && ch == h) return snap;
+    lv_draw_buf_t *c = lv_draw_buf_create(cw, ch, LV_COLOR_FORMAT_ARGB8888, 0);
+    if (!c) return snap;
+    for (int32_t y = 0; y < ch; y++)
+        memcpy(c->data + (size_t)y * c->header.stride, snap->data + (size_t)(y0 + y) * st + (size_t)x0 * 4, (size_t)cw * 4);
+    lv_draw_buf_destroy(snap);
+    *ox = x0; *oy = y0;
+    return c;
+}
+
 static lv_obj_t *car_make_label_cached(lv_obj_t *parent, const char *text)
 {
     lv_obj_t *lb = car_make_label(parent, text);
     lv_obj_update_layout(lb);                       /* compute size so the snapshot captures the full wrap */
     lv_draw_buf_t *snap = lv_snapshot_take(lb, LV_COLOR_FORMAT_ARGB8888);
     if (!snap) return lb;                           /* snapshot failed -> keep the live label */
+    const int32_t ext = lv_obj_get_ext_draw_size(lb);   /* the snapshot starts ext px above/left of the box */
     lv_obj_delete(lb);
+    int32_t ox, oy;
+    snap = car_snap_crop(snap, &ox, &oy);
     lv_obj_t *img = lv_image_create(parent);
     lv_image_set_src(img, snap);
+    /* the ink's offset inside the CAR_LABEL_W box, for car_label_xy: (x << 16) | y as int16s */
+    lv_obj_set_user_data(img, (void *)(uintptr_t)(((uint32_t)(uint16_t)(int16_t)(ox - ext) << 16) |
+                                                   (uint32_t)(uint16_t)(int16_t)(oy - ext)));
     lv_obj_add_event_cb(img, car_label_snap_free_cb, LV_EVENT_DELETE, snap);
     lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_remove_flag(img, LV_OBJ_FLAG_SCROLLABLE);
     return img;
+}
+
+/* Home fps (2026-12-21) — cache the planet ICON the way #270 cached its name. A drifting planet used to
+ * re-render its icon every painted frame: a glyph planet = a large icon-font glyph PLUS its blurred 7 px
+ * shadow box, a celestial = the engraving through LVGL's per-pixel image recolor. Both are per-draw ops on
+ * every planet that moves. Snapshot the live icon once to a transparent ARGB bitmap (glyph AA + halo alpha +
+ * tint baked in, cropped to its ink) and show that instead: a moving planet is then ONE plain blit of only the
+ * pixels that show. Planet children: [0] = the content column c (its [0] = the live icon, kept — planet_set_live
+ * still styles it — but c is HIDDEN while cached), [1] = the edit badge, [2] = the cached bitmap, centred on the
+ * planet with the crop's offset. The bitmap is owned by its image (car_label_snap_free_cb), so every teardown
+ * path frees it. A live-tint change re-caches (planet_set_live, rare). s_car_icon_snap = bridge `home snap=0|1`
+ * (A/B; rebuilds the carousels). */
+static bool s_car_icon_snap = true;
+static bool s_car_ab_lbl_off, s_car_ab_ic_off;   /* render A/B (bridge `home lbl= ic=`): hide names / icons */
+
+static lv_obj_t *planet_cache_img(lv_obj_t *p) { return (p && lv_obj_get_child_count(p) > 2) ? lv_obj_get_child(p, 2) : NULL; }
+
+static void planet_icon_cache(lv_obj_t *p)
+{
+    lv_obj_t *c  = p ? lv_obj_get_child(p, 0) : NULL;
+    lv_obj_t *ic = c ? lv_obj_get_child(c, 0) : NULL;
+    if (!ic) return;
+    lv_obj_t *old = planet_cache_img(p);
+    if (old) lv_obj_delete(old);                    /* frees the previous bitmap (LV_EVENT_DELETE) */
+    if (lv_obj_has_flag(c, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(c, LV_OBJ_FLAG_HIDDEN);
+    if (!s_car_icon_snap) return;                   /* A/B: the live icon draws every frame */
+    lv_draw_buf_t *snap = lv_snapshot_take(ic, LV_COLOR_FORMAT_ARGB8888);   /* includes the halo (ext draw) */
+    if (!snap) return;                              /* OOM: keep the live icon (correct, just not cached) */
+    const int32_t sw = snap->header.w, sh = snap->header.h;
+    int32_t ox, oy;
+    snap = car_snap_crop(snap, &ox, &oy);           /* fewer transparent px to read per frame */
+    lv_obj_t *img = lv_image_create(p);
+    lv_image_set_src(img, snap);
+    /* the uncropped snapshot sat centred on the planet (c is content-sized and centred, the icon its only
+     * child); offset the crop's centre by where its ink sat inside that snapshot */
+    lv_obj_align(img, LV_ALIGN_CENTER, (2 * ox + (int32_t)snap->header.w - sw) / 2,
+                                       (2 * oy + (int32_t)snap->header.h - sh) / 2);
+    lv_obj_add_event_cb(img, car_label_snap_free_cb, LV_EVENT_DELETE, snap);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_remove_flag(img, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);         /* the live icon stays styled but undrawn */
 }
 
 /* Delete a planet AND its lifted sibling label together, NULLing both. The label is no longer a child of
@@ -33837,6 +34362,14 @@ static int32_t car_label_top(const car_dial_t *d, int i, int32_t cy)
 }
 /* Does placing slot i's label at (cx,cy)/shown change anything on the panel? And fold its old + new areas
  * into u (the per-slot union) when it does. */
+/* Where slot i's label goes for a planet centred at (cx,cy): the CAR_LABEL_W box centred under the icon, plus
+ * the ink offset a CROPPED snapshot carries in its user_data (car_make_label_cached; 0 for a live label). */
+static void car_label_xy(const car_dial_t *d, int i, lv_obj_t *lb, int32_t cx, int32_t cy, int32_t *x, int32_t *y)
+{
+    uint32_t o = (uint32_t)(uintptr_t)lv_obj_get_user_data(lb);
+    *x = cx - CAR_LABEL_W / 2 + (int16_t)(o >> 16);
+    *y = car_label_top(d, i, cy) + (int16_t)(o & 0xFFFF);
+}
 static bool car_label_delta(car_dial_t *d, int i, int32_t cx, int32_t cy, bool shown, car_inv_t *u)
 {
     lv_obj_t *lb = d->lbo[i];
@@ -33844,8 +34377,10 @@ static bool car_label_delta(car_dial_t *d, int i, int32_t cx, int32_t cy, bool s
 #if NOCSIF_CAR_LABELS_MEASURE
     shown = false;
 #endif
+    if (s_car_ab_lbl_off) shown = false;
     bool was = !lv_obj_has_flag(lb, LV_OBJ_FLAG_HIDDEN);
-    int32_t nx = cx - CAR_LABEL_W / 2, ny = car_label_top(d, i, cy);
+    int32_t nx, ny;
+    car_label_xy(d, i, lb, cx, cy, &nx, &ny);
     lv_area_t cur; lv_obj_get_coords(lb, &cur);
     bool delta = (was != shown) || (shown && (cur.x1 != nx || cur.y1 != ny));
     if (!delta) return false;
@@ -33854,17 +34389,26 @@ static bool car_label_delta(car_dial_t *d, int i, int32_t cx, int32_t cy, bool s
     return true;
 }
 /* One slot's dirty-rect bookkeeping: planet p is about to sit at (nx,ny) sized sz (or hide when shown=false),
- * its label per (cx,cy,named). Queues the union only when something actually changes on the panel. */
+ * its label per (cx,cy,named). Queues the union only when something actually changes on the panel.
+ * split (Home fps 2026-12-21): queue the planet's and the label's unions as TWO rects instead of their common
+ * bounding box — the box carried the empty corners beside a (cropped, narrow) label under a 94 px planet, ~20 %
+ * of a moving slot's repaint. Only where few labels are shown (the arcs name front ±1): the full rings name every
+ * slot and keep one rect per slot, so 2n rects can never overflow LVGL's 32-slot invalidation buffer. */
 static void car_slot_inv(car_dial_t *d, int i, lv_obj_t *p, bool shown, int32_t nx, int32_t ny, int32_t sz,
-                         int32_t cx, int32_t cy, bool named)
+                         int32_t cx, int32_t cy, bool named, bool split)
 {
-    car_inv_t u = { 0 };
+    car_inv_t u = { 0 }, ul = { 0 };
     bool was = !lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN);
     lv_area_t cur; lv_obj_get_coords(p, &cur);
     bool delta = (was != shown) || (shown && (cur.x1 != nx || cur.y1 != ny));
     if (delta) { car_inv_cur(&u, p); if (shown) car_inv_next(&u, p, nx, ny, sz, sz); }
-    delta |= car_label_delta(d, i, cx, cy, shown && named, &u);
-    if (delta) car_inv_queue(d, p, &u);
+    bool ldelta = car_label_delta(d, i, cx, cy, shown && named, split ? &ul : &u);
+    if (split) {
+        if (delta)  car_inv_queue(d, p, &u);
+        if (ldelta) car_inv_queue(d, p, &ul);
+    } else if (delta || ldelta) {
+        car_inv_queue(d, p, &u);
+    }
 }
 
 /* Position the lifted name label for slot i centred under its planet (box centre cx,cy) and match its
@@ -33877,6 +34421,7 @@ static void car_label_place(car_dial_t *d, int i, int32_t cx, int32_t cy, bool s
 #if NOCSIF_CAR_LABELS_MEASURE
     shown = false;
 #endif
+    if (s_car_ab_lbl_off) shown = false;
     if (!shown) {
         if (!lv_obj_has_flag(lb, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(lb, LV_OBJ_FLAG_HIDDEN);
         return;
@@ -33886,7 +34431,9 @@ static void car_label_place(car_dial_t *d, int i, int32_t cx, int32_t cy, bool s
      * its font line-height tall (centred in the box). Keying the offset off the actual icon makes the gap
      * CONSTANT regardless of planet type — fixes the "drift far/close" as celestial vs glyph planets pass
      * through the front (the fixed 94/2 offset left glyph labels floating ~20px low). */
-    lv_obj_set_pos(lb, cx - CAR_LABEL_W / 2, car_label_top(d, i, cy));
+    int32_t x, y;
+    car_label_xy(d, i, lb, cx, cy, &x, &y);
+    lv_obj_set_pos(lb, x, y);
 }
 
 /* Position every slot for the current `front`. FLATTENED (L2/L3, 2026-10-09): planets render at ONE
@@ -33910,7 +34457,7 @@ static void car_layout(car_dial_t *d) {
             int32_t cx = d->cx + (int32_t)lroundf((float)d->R * cosf(a));
             int32_t cy = d->cy + (int32_t)lroundf((float)d->R * sinf(a));
             int32_t nx = cx - PLANET_ICON_REF / 2, ny = cy - PLANET_ICON_REF / 2;
-            car_slot_inv(d, i, p, true, nx, ny, PLANET_ICON_REF, cx, cy, true);   /* #1: one rect, queued first */
+            car_slot_inv(d, i, p, true, nx, ny, PLANET_ICON_REF, cx, cy, true, false);   /* #1: one rect, queued first */
             if (lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN);
             lv_obj_set_size(p, PLANET_ICON_REF, PLANET_ICON_REF);
             lv_obj_set_pos(p, nx, ny);
@@ -33927,7 +34474,7 @@ static void car_layout(car_dial_t *d) {
         rel -= (float)d->n * roundf(rel / (float)d->n);   /* wraps to the nearest copy, avoiding an infinite loop */
         float th = rel * CAR_DTH;
         if (fabsf(th) > CAR_OFFDEG) {
-            car_slot_inv(d, i, p, false, 0, 0, PLANET_ICON_REF, 0, 0, false);     /* #1: repaint only its last area */
+            car_slot_inv(d, i, p, false, 0, 0, PLANET_ICON_REF, 0, 0, false, true);     /* #1: repaint only its last area */
             if (!lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN)) lv_obj_add_flag(p, LV_OBJ_FLAG_HIDDEN);
             car_label_place(d, i, 0, 0, false);
             continue;
@@ -33936,7 +34483,7 @@ static void car_layout(car_dial_t *d) {
         car_pos(d, th, &cx, &cy);
         int32_t nx = cx - PLANET_ICON_REF / 2, ny = cy - PLANET_ICON_REF / 2;
         bool named = fabsf(rel) <= (float)CAR_LABEL_FRONT_SLOTS + 0.5f;        /* front-few */
-        car_slot_inv(d, i, p, true, nx, ny, PLANET_ICON_REF, cx, cy, named);    /* #1: one rect, queued first */
+        car_slot_inv(d, i, p, true, nx, ny, PLANET_ICON_REF, cx, cy, named, true);   /* #1 + split planet/label rects */
         if (lv_obj_has_flag(p, LV_OBJ_FLAG_HIDDEN)) lv_obj_remove_flag(p, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_size(p, PLANET_ICON_REF, PLANET_ICON_REF);
         lv_obj_set_pos(p, nx, ny);
@@ -34025,6 +34572,8 @@ static lv_obj_t *car_make_planet(lv_obj_t *parent, car_dial_t *d, int i) {   /* 
         lv_obj_set_style_shadow_color(ic, lv_color_black(), 0);  /* a soft dark halo, so it reads against the starfield */
         lv_obj_set_style_shadow_width(ic, 7, 0);
         lv_obj_set_style_shadow_opa(ic, LV_OPA_70, 0);
+        lv_obj_set_style_border_color(p, PLANET_RING_REST, 0);   /* = planet_set_live's rest state (no border width:
+                                                                  * only its unchanged-guard reads it) -> no re-cache */
     }
 
     /* Lifted + CACHED name label (anti-clip + fps): a SIBLING of `parent` (never clipped by the planet box),
@@ -34048,6 +34597,12 @@ static lv_obj_t *car_make_planet(lv_obj_t *parent, car_dial_t *d, int i) {   /* 
     lv_obj_center(xl);
     lv_obj_set_style_text_font(xl, &nocsif_mono_11, 0);
     lv_obj_set_style_text_color(xl, NOCSIF_WHITE, 0);
+
+    planet_icon_cache(p);                               /* Home fps: one cached bitmap = child [2], after the badge */
+    if (s_car_ab_ic_off) {                              /* render A/B only */
+        lv_obj_add_flag(c, LV_OBJ_FLAG_HIDDEN);
+        if (planet_cache_img(p)) lv_obj_add_flag(planet_cache_img(p), LV_OBJ_FLAG_HIDDEN);
+    }
     return p;
 }
 
@@ -34440,7 +34995,7 @@ static void ring_layout(void)
         int32_t cx = RING_CX + (int32_t)lroundf((float)RING_R * cosf(ar));
         int32_t cy = RING_CY + (int32_t)lroundf((float)RING_R * sinf(ar));
         int32_t nx = cx - RING_SZ / 2, ny = cy - RING_SZ / 2;
-        car_slot_inv(&s_ring, i, p, true, nx, ny, RING_SZ, cx, cy, true);   /* #1: one rect per slot, queued first */
+        car_slot_inv(&s_ring, i, p, true, nx, ny, RING_SZ, cx, cy, true, false);   /* #1: one rect per slot, queued first */
         lv_obj_set_pos(p, nx, ny);                               /* size set once at build; set_pos no-ops if unchanged */
         car_label_place(&s_ring, i, cx, cy, true);               /* lifted label rides under the planet */
     }
@@ -37180,6 +37735,26 @@ static void planet_set_live(lv_obj_t *p, bool live)
         lv_obj_set_style_border_color(p, rim, 0);
         if (ic) lv_obj_set_style_text_color(ic, live ? NOCSIF_VIOLET : NOCSIF_STEEL, 0);
     }
+    if (planet_cache_img(p)) planet_icon_cache(p);   /* a cached icon: re-bake the new tint */
+}
+
+/* Bridge `home snap=0|1` — A/B the cached planet icons: rebuild both carousels (LVGL task). */
+void nocsif_ui_home_snap(bool on)
+{
+    s_car_icon_snap = on;
+    home_apply_layout();
+    peek_apply_layout();
+}
+bool nocsif_ui_home_snap_on(void) { return s_car_icon_snap; }
+
+/* Bridge `home lbl= ic= bg=` — hide Home parts to measure what each costs per frame (-1 = leave as is). */
+void nocsif_ui_home_ab(int lbl_off, int ic_off, int bg_off)
+{
+    bool rebuild = false;
+    if (lbl_off >= 0 && (bool)lbl_off != s_car_ab_lbl_off) { s_car_ab_lbl_off = lbl_off; rebuild = true; }
+    if (ic_off  >= 0 && (bool)ic_off  != s_car_ab_ic_off)  { s_car_ab_ic_off  = ic_off;  rebuild = true; }
+    if (bg_off  >= 0) nocsif_ui_background_ab_hide(bg_off != 0);
+    if (rebuild) { home_apply_layout(); peek_apply_layout(); }
 }
 
 /* (P8 v2.4) drives the peek's show/hide info elements from the one header tick, roughly twice a second. Runs whether or not the watchface is the active screen, since touching an off-screen child is free under partial refresh; every toggle is guarded on an actual state change, so an unchanged frame never repaints. */
@@ -38546,6 +39121,13 @@ esp_err_t nocsif_ui_init(void)
     lv_timer_create(ft_report_timer_cb, FT_REPORT_MS, NULL);
 #endif
     lv_display_add_event_cb(disp, ui_render_seq_cb, LV_EVENT_RENDER_READY, NULL);   /* #1 carousel pacing */
+    lv_display_add_event_cb(disp, rp_refr_start_cb,   LV_EVENT_REFR_START,        NULL);   /* render profile */
+    lv_display_add_event_cb(disp, rp_render_start_cb, LV_EVENT_RENDER_START,      NULL);
+    lv_display_add_event_cb(disp, rp_flush_start_cb,  LV_EVENT_FLUSH_START,       NULL);
+    lv_display_add_event_cb(disp, rp_flush_finish_cb, LV_EVENT_FLUSH_FINISH,      NULL);
+    lv_display_add_event_cb(disp, rp_wait_start_cb,   LV_EVENT_FLUSH_WAIT_START,  NULL);
+    lv_display_add_event_cb(disp, rp_wait_finish_cb,  LV_EVENT_FLUSH_WAIT_FINISH, NULL);
+    lv_display_add_event_cb(disp, rp_refr_ready_cb,   LV_EVENT_REFR_READY,        NULL);
     lv_display_add_event_cb(disp, mirror_refr_start_cb, LV_EVENT_REFR_START, NULL); /* §4.8a pull capture */
     lv_display_add_event_cb(disp, mirror_refr_ready_cb, LV_EVENT_REFR_READY, NULL);
 

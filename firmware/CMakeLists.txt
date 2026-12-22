@@ -9,5 +9,8 @@ add_compile_definitions(ARP_TABLE_SIZE=64)
 # paused stream) found no mapping and was dropped until the phone re-sent. 30 s keeps those flows mapped;
 # the 512-entry table still evicts the oldest entry when full.
 add_compile_definitions(IP_NAPT_TIMEOUT_MS_UDP=30000)
+# File Share: components/fatfs overrides the SDK's fatfs to turn exFAT on (see its README.md). PlatformIO
+# re-runs CMake only when files like this one change, so keep this note here: a pull that adds or changes
+# that override must reconfigure, or the build keeps the SDK's FAT32-only component.
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(firmware)

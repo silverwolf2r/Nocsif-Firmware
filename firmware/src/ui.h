@@ -153,6 +153,26 @@ void     nocsif_ui_mirror_knob_state(int *diff, int *early);
  * lagging. Plain cached scalars, safe from any task. */
 void nocsif_ui_lvgl_tick_stats(uint32_t *avg_x10, uint32_t *max_ms);
 
+/* Home fps: carousel planet icons drawn from a cached bitmap (default on). nocsif_ui_home_snap rebuilds both
+ * carousels — LVGL task only (bridge `home snap=0|1` posts it there). */
+void nocsif_ui_home_snap(bool on);
+bool nocsif_ui_home_snap_on(void);
+
+/* Render profile since the last reset (always on, LVGL display events; see ui.c "Render profile"). All us
+ * are window sums: divide by frames. loop_us spans frames-1 gaps. Any task (plain scalars, torn reads OK). */
+typedef struct {
+    uint32_t frames, rects, px, px_max;        /* refreshes that painted; dirty rects / pixels summed */
+    uint32_t refr_us, refr_max_us;             /* whole refresh (layout + draw + flush hand-offs)      */
+    uint32_t layout_us;                        /* REFR_START -> RENDER_START (layout + area join)      */
+    uint32_t flush_cb_us, flush_wait_us;       /* synchronous flush call / blocked on the previous DMA */
+    uint32_t loop_us, win_us;                  /* refresh-to-refresh wall time / window length        */
+} nocsif_ui_render_prof_t;
+void nocsif_ui_render_prof(nocsif_ui_render_prof_t *out, bool reset);
+
+/* Home render A/B (bridge `home`): parts hidden to isolate their cost. LVGL task only. lbl = the lifted
+ * planet names, ic = the planet icons, bg = the wallpaper canvas (opaque void instead). Not persisted. */
+void nocsif_ui_home_ab(int lbl_off, int ic_off, int bg_off);
+
 /* LoRa Signal Alerts counters as JSON object MEMBERS (no surrounding braces) for the bridge `lal` command:
  * time per watch state, sweeps, catches vs alerts, strongest reading, the pre-fix rule in shadow. RAM-only,
  * fixed size. reset=true zeroes them at the watch's next tick. Reads cached values only (no NVS), any task. */

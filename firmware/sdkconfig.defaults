@@ -90,6 +90,15 @@ CONFIG_LV_MEM_SIZE_KILOBYTES=96
 # CONFIG_LV_USE_BUILTIN_MALLOC is not set
 CONFIG_LV_USE_CUSTOM_MALLOC=y
 
+# Home fps (2026-12-21): LVGL's memcpy/memset -> the C library's (ROM, word-speed on misaligned data).
+# LVGL's BUILTIN lv_memcpy falls back to a VOLATILE byte-at-a-time loop whenever source and destination
+# differ in 4-byte alignment - the common case for 3-byte RGB888 rows - and every opaque blit (the wallpaper
+# canvas under each dirty rect), every 24-bit fill and every row copy goes through it. Measured with the
+# bridge `home` render profile. (The generated sdkconfig.<env> must carry the same two lines - removals and
+# flips don't propagate from this file; see gotcha stale-sdkconfig.)
+# CONFIG_LV_USE_BUILTIN_STRING is not set
+CONFIG_LV_USE_CLIB_STRING=y
+
 # --- M4-P1: FatFs long filenames (microSD). ESP-IDF defaults to CONFIG_FATFS_LFN_NONE
 # => 8.3 names only, so f_open rejects any file whose base name is >8 chars (our
 # "nocsif_test.txt" failed to create on-device). The file-drop feature needs arbitrary

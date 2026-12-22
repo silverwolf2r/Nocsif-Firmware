@@ -83,6 +83,14 @@ static esp_err_t op_set_i32(void *a)
     return err == ESP_OK ? nvs_commit(s_nvs) : err;
 }
 
+static esp_err_t op_erase(void *a)
+{
+    kv_op_t *o = a;
+    esp_err_t err = nvs_erase_key(s_nvs, o->key);
+    if (err == ESP_ERR_NVS_NOT_FOUND) return ESP_OK;     /* already absent */
+    return err == ESP_OK ? nvs_commit(s_nvs) : err;
+}
+
 typedef struct {
     const uint8_t *salt;
     const uint8_t *hash;
@@ -174,7 +182,20 @@ esp_err_t nocsif_settings_set_i32(const char *key, int32_t val)
     return err;
 }
 
-/* ---- button bindings ---------------------------------------------------- */
+esp_err_t nocsif_settings_erase(const char *key)
+{
+    if (!s_ready) {
+        return ESP_ERR_INVALID_STATE;
+    }
+    kv_op_t o = { .key = key };
+    esp_err_t err = nocsif_flash_safe_call(op_erase, &o);
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "erase('%s') -> %s", key, esp_err_to_name(err));
+    }
+    return err;
+}
+
+/* ---- button bindings ------------------------------------------------------- */
 
 const char *nocsif_settings_fn_target(void)  { return s_fn_target;  }
 const char *nocsif_settings_pwr_double(void) { return s_pwr_double; }

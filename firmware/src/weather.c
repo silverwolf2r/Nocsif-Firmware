@@ -30,6 +30,7 @@
 #include "settings.h"
 #include "reliability.h"
 #include "flash_safe.h"               /* NOCSIF_WX_STACK_PSRAM (RAM-BUDGET 4a) */
+#include "coex.h"                     /* nocsif_viewer_dma_room — fetch beside a web-remote viewer */
 
 static const char *TAG = "nocsif_wx";
 
@@ -628,15 +629,16 @@ static void wx_task(void *arg)
          * fresh Wi-Fi link (boot's first link included), so the zone follows a trip even with no GPS fix.
          * A link that drops + returns between two polls is missed; a trip's link gap is never that short.
          * Gated on "auto timezone" (privacy); a re-check stays pending while it is off or rate-limited. */
-        /* A phone viewing the web remote depends on a thin internal-DMA pool (~7.7 KB free with the hotspot + surface
-         * up): an HTTPS fetch dips it to ~180 B for a moment, and the Wi-Fi driver then fails small allocations
-         * ("wifi:mem fail" burst) — at 10+ fps that has been followed within seconds by the radio's TX path wedging
-         * (2026-10-12 soaks). Opportunistic work waits until nobody is watching; a manual refresh still goes. */
+        /* A phone viewing the web remote: in 2026-10 the internal-DMA pool was ~7.7 KB with the hotspot + surface up,
+         * an HTTPS fetch dipped it to ~180 B, and the Wi-Fi driver's failed small allocations ("wifi:mem fail" burst)
+         * were followed within seconds by the radio's TX path wedging under mirror traffic (2026-10-12 soaks). The
+         * pool is far larger since the 2026-11/12 RAM work, so opportunistic work now waits only while it is short
+         * of room (coex.h nocsif_viewer_dma_room); a manual refresh always goes. */
         static bool was_linked;
         const bool linked = nocsif_wifi_connected();
         if (linked && !was_linked) s_ipgeo_due = true;
         was_linked = linked;
-        const bool viewed = nocsif_wifi_companion_ws_clients() > 0;
+        const bool viewed = nocsif_wifi_companion_ws_clients() > 0 && !nocsif_viewer_dma_room();
         const bool boot   = !s_tz_valid || !s_has_loc;
         if ((boot || s_ipgeo_due) && linked && !viewed && tz_auto_on()) {
             int64_t now = esp_timer_get_time();

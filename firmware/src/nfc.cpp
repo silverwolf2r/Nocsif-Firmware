@@ -519,9 +519,143 @@ static bool ensure_spi(void)
     return true;
 }
 
-/* --- NFC antenna/RF hardware self-test ---------------------------------------------
- * Checks whether the RF front-end and antenna are healthy without needing a tag present,
- * using the chip's own measurement registers, and logs a plain verdict.
+/* --- NFC range diagnostics + runtime analog overrides -------------------------------
+ * Everything here is OFF until a bridge `test` command turns it on, and nothing is persisted: a reboot
+ * restores ST's stock analog table. Overrides are layered by nocsif_rfal_analog_post(), which RFAL calls
+ * after every rfalSetAnalogConfig(), and by nfc_tune_apply_chip() for chip-level registers RFAL only
+ * writes at init. Register semantics: ST25R3916 datasheet DS12484 Rev 8 (tables cited inline).
+ * State is zero = stock, so a fresh boot behaves exactly as before. */
+static volatile uint8_t  s_tune_rxboost;  /* 1: reader RX 1st gain stage AM+PM = code 7, +5.5 dB (Table 42)   */
+static volatile uint8_t  s_tune_reg;      /* 0: auto regulator (Adjust Regulators); else manual rege (Table 92) */
+static volatile uint8_t  s_tune_lrx;      /* listen RX gain: 0 inherited, 1 full gain, 2 full + 5.5 dB boost    */
+static volatile uint8_t  s_tune_trg;      /* 0: stock peer-detect threshold (105 mV); else trg code + 1         */
+static volatile uint8_t  s_tune_ptm;      /* 0: stock PT_MOD ptm_res (5 = 17.1x); else ptm_res + 1              */
+static volatile bool     s_tune_req;      /* next worker wake applies the chip-level overrides + logs registers */
+static volatile bool     s_aat2_req;      /* next worker wake runs the 2-D AAT grid with read-backs             */
+static volatile bool     s_regsweep_req;  /* next worker wake runs the manual-regulator sweep                   */
+static volatile bool     s_fmeter_req;    /* next worker wake runs the external-field meter                     */
+static volatile uint16_t s_fmeter_s;      /* field-meter duration, seconds                                      */
+
+/* Measure Amplitude: 13.02 mVpp per LSB on one RFI pin (§4.4.8). Measure Phase: 17..163 deg (§4.4.11). */
+static inline unsigned nfc_amp_mvpp(uint8_t a) { return ((unsigned)a * 1302U) / 100U; }
+static inline int      nfc_phase_deg(uint8_t p) { return 17 + (int)(((255 - (int)p) * 146 + 127) / 255); }
+
+/* One-line register snapshot of everything that sets field strength / sensitivity. */
+static void nfc_log_regs(RfalRfST25R3916Class *r, const char *where)
+{
+    static const uint8_t regs[] = {
+        ST25R3916_REG_IO_CONF1, ST25R3916_REG_IO_CONF2, ST25R3916_REG_OP_CONTROL, ST25R3916_REG_MODE,
+        ST25R3916_REG_RX_CONF1, ST25R3916_REG_RX_CONF2, ST25R3916_REG_RX_CONF3, ST25R3916_REG_RX_CONF4,
+        ST25R3916_REG_CORR_CONF1, ST25R3916_REG_TX_DRIVER, ST25R3916_REG_PT_MOD,
+        ST25R3916_REG_FIELD_THRESHOLD_ACTV, ST25R3916_REG_FIELD_THRESHOLD_DEACTV,
+        ST25R3916_REG_REGULATOR_CONTROL, ST25R3916_REG_REGULATOR_RESULT, ST25R3916_REG_AUX_MOD,
+        ST25R3916_REG_ANT_TUNE_A, ST25R3916_REG_ANT_TUNE_B, ST25R3916_REG_AUX_DISPLAY,
+    };
+    uint8_t v[sizeof regs];
+    for (size_t i = 0; i < sizeof regs; i++) {
+        v[i] = 0;
+        r->st25r3916ReadRegister(regs[i], &v[i]);
+    }
+    ESP_LOGW(TAG, "regs[%s]: IO1=%02X IO2=%02X(aat_en=%d) OP=%02X MODE=%02X RX1=%02X RX2=%02X RX3=%02X RX4=%02X "
+                  "CORR1=%02X TXDRV=%02X PTMOD=%02X FTA=%02X FTD=%02X REGC=%02X REGR=%02X AUXMOD=%02X "
+                  "ANT=%02X/%02X AUXD=%02X",
+             where, v[0], v[1], (v[1] & ST25R3916_REG_IO_CONF2_aat_en) ? 1 : 0, v[2], v[3], v[4], v[5], v[6],
+             v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15], v[16], v[17], v[18]);
+    ESP_LOGW(TAG, "tune[%s]: rxboost=%u reg=%s%u lrx=%u trg=%s%u ptm=%s%u", where, (unsigned)s_tune_rxboost,
+             s_tune_reg ? "rege 0x" : "auto ", (unsigned)s_tune_reg,
+             (unsigned)s_tune_lrx,
+             s_tune_trg ? "code " : "stock ", s_tune_trg ? (unsigned)(s_tune_trg - 1U) : 1U,
+             s_tune_ptm ? "res " : "stock ", s_tune_ptm ? (unsigned)(s_tune_ptm - 1U) : 5U);
+}
+
+/* Listen mode (card emulation / capture / trace) wakes ONLY on the external field detector, which RFAL
+ * enables (automatic mode) once, in rfalInitialize(), and never re-asserts before rfalListenStart(). Anything
+ * that switched it off in between — the self-test's direct-TX step did — leaves listen deaf to every reader.
+ * Re-assert it right before each listen start. */
+static inline void nfc_listen_efd_auto(RfalRfST25R3916Class *r)
+{
+    r->st25r3916ChangeRegisterBits(ST25R3916_REG_OP_CONTROL, ST25R3916_REG_OP_CONTROL_en_fd_mask,
+                                   ST25R3916_REG_OP_CONTROL_en_fd_auto_efd);
+}
+
+/* Chip-level overrides (registers RFAL writes only in CHIP_INIT). Writes the stock value when an
+ * override is cleared, so toggling off really restores stock. Called only from the worker, under the
+ * SD/SPI lock: on a `test tune` request, after the regulator sweep, and after the self-test. */
+static void nfc_tune_apply_chip(RfalRfST25R3916Class *r)
+{
+    /* Peer-detection threshold — the one passive target uses to sense a reader (§4.2.10). Stock
+     * CHIP_INIT: 105 mV activation / 75 mV deactivation. Codes: 0=75 1=105 2=150 3=205 ... 7=800 mV. */
+    uint8_t ta = s_tune_trg ? (uint8_t)(s_tune_trg - 1U) : 1U;
+    uint8_t td = (ta > 0U) ? (uint8_t)(ta - 1U) : 0U;
+    r->st25r3916ChangeRegisterBits(ST25R3916_REG_FIELD_THRESHOLD_ACTV, ST25R3916_REG_FIELD_THRESHOLD_ACTV_trg_mask,
+                                   (uint8_t)(ta << ST25R3916_REG_FIELD_THRESHOLD_ACTV_trg_shift));
+    r->st25r3916ChangeRegisterBits(ST25R3916_REG_FIELD_THRESHOLD_DEACTV, ST25R3916_REG_FIELD_THRESHOLD_DEACTV_trg_mask,
+                                   (uint8_t)(td << ST25R3916_REG_FIELD_THRESHOLD_ACTV_trg_shift));
+
+    /* Passive-target load modulation: RFO resistance in the MODULATED state (Tables 80/81). Stock 0x51 =
+     * unmodulated 2.0x / modulated 17.1x (inverse polarity). pt_res stays as stock — in passive target it
+     * also sets the generated field (Table 24 note 2). Higher ptm_res = more modulation contrast. */
+    uint8_t ptm = s_tune_ptm ? (uint8_t)(s_tune_ptm - 1U) : 5U;
+    r->st25r3916ChangeRegisterBits(ST25R3916_REG_PT_MOD, ST25R3916_REG_PT_MOD_ptm_res_mask,
+                                   (uint8_t)(ptm << ST25R3916_REG_PT_MOD_ptm_res_shift));
+
+    /* VDD_RF regulator: auto = Adjust Regulators (VDD_TX - 250 mV, §4.4.10) or manual rege (Table 92;
+     * 3.3 V mode: 0xC=3.1 V .. 0xF=3.4 V). Manual also sets VDD_A/VDD_D to the same value (Table 90). */
+    if (s_tune_reg) {
+        r->st25r3916ChangeRegisterBits(ST25R3916_REG_REGULATOR_CONTROL,
+                                       ST25R3916_REG_REGULATOR_CONTROL_reg_s | ST25R3916_REG_REGULATOR_CONTROL_rege_mask,
+                                       (uint8_t)(ST25R3916_REG_REGULATOR_CONTROL_reg_s |
+                                                 (s_tune_reg << ST25R3916_REG_REGULATOR_CONTROL_rege_shift)));
+    } else {
+        uint8_t rc = 0;
+        r->st25r3916ReadRegister(ST25R3916_REG_REGULATOR_CONTROL, &rc);
+        if (rc & ST25R3916_REG_REGULATOR_CONTROL_reg_s) {
+            uint16_t mv = 0;
+            r->st25r3916AdjustRegulators(&mv);   /* back to stock automatic mode */
+        }
+    }
+}
+
+/* RFAL post-hook (declared weak in rfal_rfst25r3916_analogConfig.cpp): runs after every analog config
+ * RFAL applies, so the receiver-gain overrides survive RFAL re-applying ST's table on each mode change.
+ * Returns at once when no override is set (stock behaviour, no extra SPI traffic). */
+extern "C" void nocsif_rfal_analog_post(RfalRfST25R3916Class *r, rfalAnalogConfigId id)
+{
+    if (r == NULL || (s_tune_rxboost | s_tune_lrx | s_tune_reg | s_tune_trg | s_tune_ptm) == 0U) {
+        return;
+    }
+    /* A chip re-init (rail power-cycle) re-applies ST's CHIP_INIT values: put the chip-level overrides back
+     * so a range test can't silently fall back to stock halfway through. (rfalCalibrate, which runs after
+     * this, leaves the regulator alone when reg_s=1, i.e. when a manual override is set.) */
+    if (id == (rfalAnalogConfigId)(RFAL_ANALOG_CONFIG_TECH_CHIP | RFAL_ANALOG_CONFIG_CHIP_INIT) &&
+        (s_tune_reg | s_tune_trg | s_tune_ptm) != 0U) {
+        nfc_tune_apply_chip(r);
+    }
+    const uint8_t g1_mask  = (uint8_t)(ST25R3916_REG_RX_CONF3_rg1_am_mask | ST25R3916_REG_RX_CONF3_rg1_pm_mask);
+    const uint8_t g1_boost = (uint8_t)((7U << ST25R3916_REG_RX_CONF3_rg1_am_shift) |
+                                       (7U << ST25R3916_REG_RX_CONF3_rg1_pm_shift));   /* code 7 = +5.5 dB */
+    const bool     listen = (id & RFAL_ANALOG_CONFIG_POLL_LISTEN_MODE_MASK) != 0U;
+    const uint16_t tech   = (uint16_t)(id & RFAL_ANALOG_CONFIG_TECH_MASK);
+    const uint16_t dir    = (uint16_t)(id & RFAL_ANALOG_CONFIG_DIRECTION_MASK);
+
+    /* Reader mode: every poll RX config writes RX_CONF3=0x00 (full gain, no boost) — add the boost after. */
+    if (s_tune_rxboost && !listen && tech != RFAL_ANALOG_CONFIG_TECH_CHIP && dir == RFAL_ANALOG_CONFIG_RX) {
+        r->st25r3916ChangeRegisterBits(ST25R3916_REG_RX_CONF3, g1_mask, g1_boost);
+    }
+
+    /* Card emulation: ST's table never sets RX_CONF3/4 for listen, so emulation inherits whatever the
+     * last read left — or the reset default 0xD8 (-15 dB AM+PM) if no read ran since bring-up. Set it. */
+    if (s_tune_lrx && id == (rfalAnalogConfigId)(RFAL_ANALOG_CONFIG_TECH_CHIP | RFAL_ANALOG_CONFIG_CHIP_LISTEN_ON)) {
+        r->st25r3916ChangeRegisterBits(ST25R3916_REG_RX_CONF3, g1_mask, (s_tune_lrx == 2U) ? g1_boost : 0U);
+        r->st25r3916WriteRegister(ST25R3916_REG_RX_CONF4, 0x00);           /* full gain, stages 2/3 + digitizer */
+        r->st25r3916ExecuteCommand(ST25R3916_CMD_RESET_RXGAIN);          /* loads RX_CONF4 into AGC (Table 43) */
+    }
+}
+
+/* --- M6-P1 NFC hardware self-test -------------------------------------------------
+ * Answers "is the NFC front-end / antenna healthy?" WITHOUT a tag, using the chip's
+ * built-in measurement hardware. Prints a structured report + a plain-English verdict.
+ * Runs autonomously at boot via -DNOCSIF_NFC_BOOT_SELFTEST=1 (logs over serial only).
  *
  * It reads the internal supply rails, then drives the carrier both through RFAL's normal
  * field-on path and via a raw register write, measuring the antenna amplitude before and
@@ -571,6 +705,7 @@ static void hw_selftest(void)
     r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_A, &anta);
     r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_B, &antb);
     ESP_LOGW(TAG, "5) driver cfg : TX_DRIVER=0x%02X ANT_TUNE_A=0x%02X ANT_TUNE_B=0x%02X", txdrv, anta, antb);
+    nfc_log_regs(r, "selftest");
 
     /* 6) Turn the carrier on the same way a real scan would (through RFAL's field-on
      *    call, which needs poller mode set first). Poll the AUX register quickly to catch
@@ -614,7 +749,14 @@ static void hw_selftest(void)
     r->st25r3916ReadRegister(ST25R3916_REG_OP_CONTROL, &op_d);
     r->st25r3916ReadRegister(ST25R3916_REG_REGULATOR_RESULT, &regres_d);
     bool ilim_d = (regres_d & ST25R3916_REG_REGULATOR_RESULT_i_lim) != 0;
-    r->st25r3916WriteRegister(ST25R3916_REG_OP_CONTROL, ST25R3916_REG_OP_CONTROL_en);
+    /* Carrier off and back to the state step 4 saw — with the external field detector in RFAL's automatic
+     * mode. Writing plain `en` here (as this used to) left en_fd = efd_off until the next chip re-init, so
+     * every card emulation / capture / trace started after a self-test (bridge `health`, `test nfc`) was
+     * deaf to readers at any distance: RFAL's listen mode only wakes on the field detector (2026-12-13). */
+    r->st25r3916WriteRegister(ST25R3916_REG_OP_CONTROL,
+                              (uint8_t)((op_off & (uint8_t)~(ST25R3916_REG_OP_CONTROL_tx_en |
+                                                             ST25R3916_REG_OP_CONTROL_en_fd_mask)) |
+                                        ST25R3916_REG_OP_CONTROL_en_fd_auto_efd));
     ESP_LOGW(TAG, "7) direct TX  : amp=0x%02X OP_CTRL=0x%02X AUX(or)=0x%02X tx_seen=%d i_lim=%d REGRES=0x%02X",
              amp_d, op_d, aux_or_d, tx_seen_d, ilim_d, regres_d);
 
@@ -661,6 +803,9 @@ static void hw_selftest(void)
         ESP_LOGW(TAG, "  TX driver / antenna / analog-config fault: no carrier came up.");
     }
     ESP_LOGW(TAG, "=====================================================");
+    if (s_tune_reg) {
+        nfc_tune_apply_chip(r);   /* step 2's Adjust Regulators reset a manual regulator override */
+    }
 }
 
 /* AAT antenna-tuning sweep (diagnostic for the weak-coupling question): with the field on and a
@@ -738,6 +883,205 @@ static void hw_aat_sweep(void)
     ESP_LOGW(TAG, "  amp span  : A-sweep=%d  B-sweep=%d  (0..255 amplitude units)", span_a, span_b);
     ESP_LOGW(TAG, "  VERDICT   : span near 0 -> varactors do nothing here = AAT dead end (HW limit);");
     ESP_LOGW(TAG, "              large span -> varactors live; a tuned cap may lift weak-card coupling.");
+    ESP_LOGW(TAG, "==========================================================");
+}
+
+/* 2-D AAT grid (bridge `test aat2`), with read-backs. The board is ST's AAT reference topology (LilyGo
+ * schematic: tunable caps C99/C100/C101 on AAT_A/AAT_B), so the fixed parts alone are not expected to
+ * resonate — yet the 1-D sweep above moves nothing. This settles whether the D/A outputs are really
+ * driving: it re-asserts aat_en (the D/As only drive while en=1 and aat_en=1, §4.2.3), logs IO_CONF2 /
+ * OP_CONTROL, walks a 5x5 A x B grid with 20 ms settle + register read-back, then holds each extreme for
+ * 300 ms in case the bias network is slow. Amplitude in mVpp at RFI, phase in degrees (90 = resonance). */
+static void hw_aat2_sweep(void)
+{
+    RfalRfST25R3916Class *r = s_reader;
+    if (r == NULL || s_nfc == NULL) { return; }
+    ESP_LOGW(TAG, "==== NFC AAT GRID (range diag) — keep cards away from the watch ====");
+
+    s_nfc->rfalNfcaPollerInitialize();
+    ReturnCode fon = r->rfalFieldOnAndStartGT();
+    if (fon != ERR_NONE) {
+        ESP_LOGW(TAG, "  field-on handshake failed (fon=%d) — aborting", (int)fon);
+        r->rfalFieldOff();
+        return;
+    }
+    r->st25r3916SetRegisterBits(ST25R3916_REG_IO_CONF2, ST25R3916_REG_IO_CONF2_aat_en);
+    nfc_log_regs(r, "aat-grid");
+
+    uint8_t a0 = 0, b0 = 0;
+    r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_A, &a0);
+    r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_B, &b0);
+
+    static const uint8_t pts[] = { 0x00, 0x40, 0x80, 0xC0, 0xFF };
+    uint8_t amp_lo = 0xFF, amp_hi = 0, ph_lo = 0xFF, ph_hi = 0;
+    bool readback_ok = true;
+    for (size_t ia = 0; ia < sizeof pts; ia++) {
+        char line[160];
+        size_t lp = 0;
+        for (size_t ib = 0; ib < sizeof pts; ib++) {
+            r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_A, pts[ia]);
+            r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_B, pts[ib]);
+            vTaskDelay(pdMS_TO_TICKS(20));
+            uint8_t ra = 0, rb = 0, amp = 0, ph = 0;
+            r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_A, &ra);
+            r->st25r3916ReadRegister(ST25R3916_REG_ANT_TUNE_B, &rb);
+            if (ra != pts[ia] || rb != pts[ib]) { readback_ok = false; }
+            r->st25r3916MeasureAmplitude(&amp);
+            r->st25r3916MeasurePhase(&ph);
+            if (amp < amp_lo) { amp_lo = amp; }
+            if (amp > amp_hi) { amp_hi = amp; }
+            if (ph < ph_lo) { ph_lo = ph; }
+            if (ph > ph_hi) { ph_hi = ph; }
+            lp += (size_t)snprintf(line + lp, sizeof line - lp, " B%02X:%02X/%02X", pts[ib], amp, ph);
+        }
+        ESP_LOGW(TAG, "  A=0x%02X (amp/phase):%s", pts[ia], line);
+    }
+    for (int e = 0; e < 2; e++) {
+        uint8_t v = e ? 0xFF : 0x00;
+        r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_A, v);
+        r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_B, v);
+        vTaskDelay(pdMS_TO_TICKS(300));
+        uint8_t amp = 0, ph = 0;
+        r->st25r3916MeasureAmplitude(&amp);
+        r->st25r3916MeasurePhase(&ph);
+        ESP_LOGW(TAG, "  hold A=B=0x%02X 300 ms: amp=0x%02X (%u mVpp) phase=0x%02X (%d deg)",
+                 v, amp, nfc_amp_mvpp(amp), ph, nfc_phase_deg(ph));
+    }
+    r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_A, a0);
+    r->st25r3916WriteRegister(ST25R3916_REG_ANT_TUNE_B, b0);
+    nfc_log_regs(r, "aat-grid-end");
+    r->rfalFieldOff();
+
+    ESP_LOGW(TAG, "  grid: amp 0x%02X..0x%02X (%u..%u mVpp)  phase 0x%02X..0x%02X (%d..%d deg)  readback=%s",
+             amp_lo, amp_hi, nfc_amp_mvpp(amp_lo), nfc_amp_mvpp(amp_hi), ph_lo, ph_hi,
+             nfc_phase_deg(ph_hi), nfc_phase_deg(ph_lo), readback_ok ? "ok" : "MISMATCH");
+    ESP_LOGW(TAG, "  (RFAL's AAT targets amp 196 / phase 128 = 90 deg; a live varactor moves both visibly)");
+    ESP_LOGW(TAG, "==========================================================");
+}
+
+/* Regulator sweep (bridge `test nfcreg`): carrier on, compare auto (Adjust Regulators = VDD_TX - 250 mV,
+ * §4.4.10) against manual rege 3.1..3.4 V (Table 92, 3.3 V mode), logging VDD_RF under load, i_lim (the
+ * 350 mArms limiter) and the antenna amplitude/phase. Restores auto (or the active override) after. */
+static void hw_reg_sweep(void)
+{
+    RfalRfST25R3916Class *r = s_reader;
+    if (r == NULL || s_nfc == NULL) { return; }
+    ESP_LOGW(TAG, "==== NFC REGULATOR SWEEP (range diag) — keep cards away from the watch ====");
+
+    s_nfc->rfalNfcaPollerInitialize();
+    ReturnCode fon = r->rfalFieldOnAndStartGT();
+    if (fon != ERR_NONE) {
+        ESP_LOGW(TAG, "  field-on handshake failed (fon=%d) — aborting", (int)fon);
+        r->rfalFieldOff();
+        return;
+    }
+    uint16_t vdd = r->st25r3916MeasureVoltage(ST25R3916_REG_REGULATOR_CONTROL_mpsv_vdd);
+    ESP_LOGW(TAG, "  VDD (= VDD_TX) = %u mV", (unsigned)vdd);
+
+    for (int step = 0; step < 5; step++) {
+        uint8_t code = 0;
+        if (step == 0) {
+            uint16_t mv = 0;
+            r->st25r3916AdjustRegulators(&mv);
+        } else {
+            code = (uint8_t)(0x0BU + (unsigned)step);   /* 0xC=3.1 V, 0xD=3.2, 0xE=3.3, 0xF=3.4 */
+            r->st25r3916ChangeRegisterBits(ST25R3916_REG_REGULATOR_CONTROL,
+                                           ST25R3916_REG_REGULATOR_CONTROL_reg_s | ST25R3916_REG_REGULATOR_CONTROL_rege_mask,
+                                           (uint8_t)(ST25R3916_REG_REGULATOR_CONTROL_reg_s |
+                                                     (code << ST25R3916_REG_REGULATOR_CONTROL_rege_shift)));
+        }
+        vTaskDelay(pdMS_TO_TICKS(10));
+        uint16_t vrf = r->st25r3916MeasureVoltage(ST25R3916_REG_REGULATOR_CONTROL_mpsv_vdd_rf);
+        uint16_t va  = r->st25r3916MeasureVoltage(ST25R3916_REG_REGULATOR_CONTROL_mpsv_vdd_a);
+        uint8_t amp = 0, ph = 0, rr = 0;
+        r->st25r3916MeasureAmplitude(&amp);
+        r->st25r3916MeasurePhase(&ph);
+        r->st25r3916ReadRegister(ST25R3916_REG_REGULATOR_RESULT, &rr);
+        if (step == 0) {
+            ESP_LOGW(TAG, "  auto       : VDD_RF=%u VDD_A=%u mV  amp=0x%02X (%u mVpp) phase=%d deg  i_lim=%d REGR=0x%02X",
+                     vrf, va, amp, nfc_amp_mvpp(amp), nfc_phase_deg(ph),
+                     (rr & ST25R3916_REG_REGULATOR_RESULT_i_lim) ? 1 : 0, rr);
+        } else {
+            ESP_LOGW(TAG, "  rege 0x%X %u.%u V: VDD_RF=%u VDD_A=%u mV  amp=0x%02X (%u mVpp) phase=%d deg  i_lim=%d",
+                     code, (unsigned)(24U + code - 5U) / 10U, (unsigned)(24U + code - 5U) % 10U, vrf, va,
+                     amp, nfc_amp_mvpp(amp), nfc_phase_deg(ph), (rr & ST25R3916_REG_REGULATOR_RESULT_i_lim) ? 1 : 0);
+        }
+    }
+    nfc_tune_apply_chip(r);   /* back to auto, or to the active `test tune reg=` override */
+    r->rfalFieldOff();
+    ESP_LOGW(TAG, "==========================================================");
+}
+
+/* External-field meter (bridge `test fieldmeter`): how strong a READER's field is at the watch. With our
+ * own transmitter OFF, the external field detector compares RFI1 against a threshold (§4.2.10); step the
+ * collision-avoidance threshold (rfe: 25..800 mVpp, the finest scale) upward and report the highest level
+ * that still trips efd_o. Deliberately NOT Measure Amplitude: that command switches our own TX on (§4.4.8)
+ * and so can never see a reader. Card emulation senses a reader through the peer-detection threshold
+ * (trg, stock 105 mV), so a reading under ~105 mV means emulation cannot even wake at that distance.
+ * Releases the shared SPI lock between samples so SD/LoRa are not fenced for the whole run. */
+static void hw_field_meter(uint16_t secs)
+{
+    RfalRfST25R3916Class *r = s_reader;
+    if (r == NULL) { return; }
+    static const uint8_t  codes[] = { 0x8, 0x9, 0xA, 0xB, 0x0, 0xC, 0x1, 0xD, 0x2, 0xE, 0x3, 0xF, 0x4, 0x5, 0x6, 0x7 };
+    static const uint16_t mvs[]   = {  25,  33,  47,  64,  75,  90, 105, 125, 150, 175, 205, 250, 290, 400, 560, 800 };
+    const int n = (int)(sizeof codes);
+
+    r->rfalFieldOff();
+    uint8_t op0 = 0, fta0 = 0, ftd0 = 0;
+    r->st25r3916ReadRegister(ST25R3916_REG_OP_CONTROL, &op0);
+    r->st25r3916ReadRegister(ST25R3916_REG_FIELD_THRESHOLD_ACTV, &fta0);
+    r->st25r3916ReadRegister(ST25R3916_REG_FIELD_THRESHOLD_DEACTV, &ftd0);
+    r->st25r3916WriteRegister(ST25R3916_REG_OP_CONTROL,
+                              (uint8_t)(ST25R3916_REG_OP_CONTROL_en | ST25R3916_REG_OP_CONTROL_en_fd_manual_efd_ca));
+    vTaskDelay(pdMS_TO_TICKS(5));
+    ESP_LOGW(TAG, "==== NFC FIELD METER %us — bring the watch up to a reader; level = reader field at RFI1 ====",
+             (unsigned)secs);
+
+    int last = -2, maxlvl = -1;
+    unsigned samples = 0, hits = 0;
+    uint32_t t0 = xTaskGetTickCount(), lastlog = 0;
+    while ((xTaskGetTickCount() - t0) < pdMS_TO_TICKS((uint32_t)secs * 1000U)) {
+        int lvl = -1;
+        for (int i = 0; i < n; i++) {
+            r->st25r3916ChangeRegisterBits(ST25R3916_REG_FIELD_THRESHOLD_ACTV,
+                                           ST25R3916_REG_FIELD_THRESHOLD_ACTV_rfe_mask, codes[i]);
+            r->st25r3916ChangeRegisterBits(ST25R3916_REG_FIELD_THRESHOLD_DEACTV,
+                                           ST25R3916_REG_FIELD_THRESHOLD_DEACTV_rfe_mask, codes[i]);
+            vTaskDelay(pdMS_TO_TICKS(1));
+            uint8_t aux = 0;
+            r->st25r3916ReadRegister(ST25R3916_REG_AUX_DISPLAY, &aux);
+            if (aux & ST25R3916_REG_AUX_DISPLAY_efd_o) { lvl = i; } else { break; }
+        }
+        samples++;
+        if (lvl >= 0) { hits++; }
+        if (lvl > maxlvl) { maxlvl = lvl; }
+        uint32_t now = xTaskGetTickCount();
+        if (lvl != last || (now - lastlog) >= pdMS_TO_TICKS(1000)) {
+            if (lvl < 0) {
+                ESP_LOGW(TAG, "  field: none (< 25 mVpp)");
+            } else if (lvl == n - 1) {
+                ESP_LOGW(TAG, "  field: >= 800 mVpp");
+            } else {
+                ESP_LOGW(TAG, "  field: %u..%u mVpp%s", mvs[lvl], mvs[lvl + 1],
+                         (mvs[lvl] >= 105) ? "" : "  (below the 105 mV emulation wake threshold)");
+            }
+            last = lvl;
+            lastlog = now;
+        }
+        nocsif_sdcard_unlock();
+        vTaskDelay(pdMS_TO_TICKS(200));
+        while (!nocsif_sdcard_lock(1000)) { /* the caller expects the lock held on return */ }
+    }
+
+    r->st25r3916WriteRegister(ST25R3916_REG_FIELD_THRESHOLD_ACTV, fta0);
+    r->st25r3916WriteRegister(ST25R3916_REG_FIELD_THRESHOLD_DEACTV, ftd0);
+    r->st25r3916WriteRegister(ST25R3916_REG_OP_CONTROL, op0);
+    if (maxlvl < 0) {
+        ESP_LOGW(TAG, "  max: none (< 25 mVpp) over %u samples", samples);
+    } else {
+        ESP_LOGW(TAG, "  max: >= %u mVpp; field seen in %u/%u samples", mvs[maxlvl], hits, samples);
+    }
     ESP_LOGW(TAG, "==========================================================");
 }
 
@@ -1937,6 +2281,7 @@ static void classic_reader_capture(void)
     while ((int32_t)(xTaskGetTickCount() - deadline) < 0 &&
            s_cap.pair_count < NOCSIF_NFC_CAP_MAX_PAIRS) {
 
+        nfc_listen_efd_auto(r);   /* field detector on, or listen never sees the reader */
         ReturnCode ls = r->rfalListenStart(RFAL_LM_MASK_NFCA, &confA, NULL, NULL,
                                            rxBuf, (uint16_t)(sizeof rxBuf * 8U), &rxLen);
         if (ls != ERR_NONE) {
@@ -3197,6 +3542,14 @@ static void do_read(void)
     s_selftest_req = false;
     bool aat = s_aat_req;
     s_aat_req = false;
+    bool aat2 = s_aat2_req;            /* range diagnostics (bridge `test aat2|nfcreg|fieldmeter|tune`) */
+    s_aat2_req = false;
+    bool regsweep = s_regsweep_req;
+    s_regsweep_req = false;
+    bool fmeter = s_fmeter_req;
+    s_fmeter_req = false;
+    bool tune = s_tune_req;
+    s_tune_req = false;
     bool capture = s_capture_req;
     s_capture_req = false;
     bool nested = s_nested_req;      /* consumed by identify_and_read during the scan; cleared below */
@@ -3226,6 +3579,17 @@ static void do_read(void)
         if (aat) {
             /* AAT antenna sweep (bridge `test aat`): manages its own field + caps; no normal read. */
             hw_aat_sweep();
+        } else if (aat2) {
+            hw_aat2_sweep();
+        } else if (regsweep) {
+            hw_reg_sweep();
+        } else if (fmeter) {
+            hw_field_meter(s_fmeter_s);
+        } else if (tune) {
+            /* Runtime overrides: chip-level registers now; RX-gain overrides take effect the next time RFAL
+             * applies an analog config (next read or the next emulation listen window). */
+            nfc_tune_apply_chip(s_reader);
+            nfc_log_regs(s_reader, "tune");
         } else if (capture) {
             /* Reader-auth capture (bridge `test capture`): listen/card-emulation mode; no normal read. */
             classic_reader_capture();
@@ -5029,6 +5393,7 @@ static void trace_loop(void)
         if (!nocsif_sdcard_lock(1000)) { vTaskDelay(pdMS_TO_TICKS(60)); continue; }
 
         r->rfalFieldOff();   /* listen mode is passive — do not energize the field */
+        nfc_listen_efd_auto(r);   /* field detector on, or listen never sees the reader */
         ReturnCode ls = r->rfalListenStart(RFAL_LM_MASK_NFCA, &confA, NULL, NULL,
                                            rxBuf, (uint16_t)(sizeof rxBuf * 8U), &rxLenBits);
         if (ls != ERR_NONE) {
@@ -5836,6 +6201,7 @@ static void emu_loop(void)
     uint16_t rxLenBits = 0;
     uint32_t lastState = 0xFFFFFFFFU;
     bool     listenFailed = false;
+    bool     regsLogged = false;   /* range diag: one register snapshot per session, right after listen arms */
     uint8_t  maxLmState = 0;   /* W5-E2b diag: highest rfalLmState reached across the session — pinpoints
                                 * where selection stalls. 0x02 IDLE (field only) < 0x03 READY_A (watch
                                 * answered REQA, in anticollision) < 0x06 ACTIVE_A (reader SELECTed us). */
@@ -5852,6 +6218,7 @@ static void emu_loop(void)
         if (!nocsif_sdcard_lock(1000)) { vTaskDelay(pdMS_TO_TICKS(60)); continue; }
 
         r->rfalFieldOff();   /* listen mode is passive — do not energize the field */
+        nfc_listen_efd_auto(r);   /* field detector on, or listen never sees the reader */
         ReturnCode ls = r->rfalListenStart(RFAL_LM_MASK_NFCA, &confA, NULL, NULL,
                                            rxBuf, (uint16_t)(sizeof rxBuf * 8U), &rxLenBits);
         if (ls != ERR_NONE) {
@@ -5861,6 +6228,10 @@ static void emu_loop(void)
             break;
         }
         r->rfalSetFDTListen(1172);   /* ~86 us ISO14443A PICC FDT grid for the application reply */
+        if (!regsLogged) {
+            regsLogged = true;
+            nfc_log_regs(r, "emu-listen");   /* receiver gain / thresholds / PT_MOD as the reader will meet them */
+        }
 
         /* W5-E2b: fast mode (bus held + bare-metal GPSPI3, ~6 us/op) is entered ONLY once the reader has
          * SELECTED us (ACTIVE_A), NOT across the whole window. Anticollision/selection is driven by RFAL's
@@ -6071,6 +6442,78 @@ void nocsif_nfc_request_aat_sweep(void)
     if (s_task != NULL) {
         xTaskNotifyGive(s_task);
     }
+}
+
+void nocsif_nfc_request_aat_grid(void)
+{
+    s_aat2_req = true;             /* consumed by the next do_read() (see hw_aat2_sweep) */
+    if (s_task != NULL) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void nocsif_nfc_request_reg_sweep(void)
+{
+    s_regsweep_req = true;         /* consumed by the next do_read() (see hw_reg_sweep) */
+    if (s_task != NULL) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+void nocsif_nfc_request_field_meter(unsigned secs)
+{
+    if (secs < 3U)  { secs = 3U; }
+    if (secs > 60U) { secs = 60U; }
+    s_fmeter_s   = (uint16_t)secs;
+    s_fmeter_req = true;           /* consumed by the next do_read() (see hw_field_meter) */
+    if (s_task != NULL) {
+        xTaskNotifyGive(s_task);
+    }
+}
+
+bool nocsif_nfc_set_tune(int rxboost, int reg_mv, int lrx, int trg_mv, int ptm, char *msg, size_t msglen)
+{
+    /* NOCSIF_NFC_TUNE_KEEP (-2) = leave that override as it is. Validate everything before changing anything. */
+    static const uint16_t trg_mvs[] = { 75, 105, 150, 205, 290, 400, 560, 800 };   /* trg codes 0..7 (§4.5.52) */
+    int trg_code = -1;
+    if (trg_mv > 0) {
+        for (int i = 0; i < 8; i++) { if (trg_mvs[i] == trg_mv) { trg_code = i; } }
+    }
+    const char *bad = NULL;
+    if (rxboost != NOCSIF_NFC_TUNE_KEEP && rxboost != 0 && rxboost != 1) {
+        bad = "rxboost: 0|1";
+    } else if (reg_mv != NOCSIF_NFC_TUNE_KEEP && reg_mv != 0 && (reg_mv < 3100 || reg_mv > 3400 || (reg_mv % 100) != 0)) {
+        bad = "reg: 0 (auto) or 3100|3200|3300|3400 mV";
+    } else if (lrx != NOCSIF_NFC_TUNE_KEEP && (lrx < 0 || lrx > 2)) {
+        bad = "lrx: 0 (inherited)|1 (full gain)|2 (full gain + 5.5 dB)";
+    } else if (trg_mv != NOCSIF_NFC_TUNE_KEEP && trg_mv != 0 && trg_code < 0) {
+        bad = "trg: 0 (stock 105) or 75|105|150|205|290|400|560|800 mV";
+    } else if (ptm != NOCSIF_NFC_TUNE_KEEP && (ptm < -1 || ptm > 15)) {
+        bad = "ptm: -1 (stock 5) or 0..15";
+    }
+    if (bad != NULL) {
+        if (msg != NULL && msglen > 0) { snprintf(msg, msglen, "%s", bad); }
+        return false;
+    }
+    if (rxboost != NOCSIF_NFC_TUNE_KEEP) { s_tune_rxboost = (uint8_t)rxboost; }
+    if (reg_mv  != NOCSIF_NFC_TUNE_KEEP) { s_tune_reg = reg_mv ? (uint8_t)(0x5 + (reg_mv - 2400) / 100) : 0U; }
+    if (lrx     != NOCSIF_NFC_TUNE_KEEP) { s_tune_lrx = (uint8_t)lrx; }
+    if (trg_mv  != NOCSIF_NFC_TUNE_KEEP) { s_tune_trg = trg_mv ? (uint8_t)(trg_code + 1) : 0U; }
+    if (ptm     != NOCSIF_NFC_TUNE_KEEP) { s_tune_ptm = (ptm >= 0) ? (uint8_t)(ptm + 1) : 0U; }
+    if (msg != NULL && msglen > 0) {
+        /* reg: rege code -> mV (Table 92, 3.3 V mode: code 5 = 2400 mV, +100 mV/step); 0 = auto. */
+        unsigned reg_now = s_tune_reg ? 2400U + 100U * ((unsigned)s_tune_reg - 5U) : 0U;
+        unsigned trg_now = s_tune_trg ? trg_mvs[s_tune_trg - 1U] : 105U;
+        int      ptm_now = s_tune_ptm ? (int)s_tune_ptm - 1 : 5;
+        snprintf(msg, msglen, "rxboost=%u reg=%u%s lrx=%u trg=%u mV%s ptm=%d%s (not saved; reboot = stock)",
+                 (unsigned)s_tune_rxboost, reg_now, s_tune_reg ? " mV" : " (auto)", (unsigned)s_tune_lrx,
+                 trg_now, s_tune_trg ? "" : " (stock)", ptm_now, s_tune_ptm ? "" : " (stock)");
+    }
+    s_tune_req = true;             /* chip-level registers are written by the worker, under the SPI lock */
+    if (s_task != NULL) {
+        xTaskNotifyGive(s_task);
+    }
+    return true;
 }
 
 void nocsif_nfc_request_nested_probe(void)

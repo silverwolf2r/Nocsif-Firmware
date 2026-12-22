@@ -148,9 +148,10 @@ void nocsif_sdfs_info(bool *present, uint64_t *total, uint64_t *free_bytes)
     nocsif_sdfs_release();
 }
 
-void nocsif_sdfs_geometry(uint32_t *cluster_bytes, uint32_t *fat_bytes)
+void nocsif_sdfs_geometry(uint32_t *cluster_bytes, uint32_t *fat_bytes, const char **fs_name)
 {
     *cluster_bytes = *fat_bytes = 0;
+    *fs_name = "";
     sdmmc_card_t *card = nocsif_sdcard_card();
     if (card == NULL) return;
     if (nocsif_sdfs_claim()) return;                        /* File Share has it */
@@ -167,6 +168,8 @@ void nocsif_sdfs_geometry(uint32_t *cluster_bytes, uint32_t *fat_bytes)
 #endif
             *cluster_bytes = (uint32_t)fs->csize * ss;
             *fat_bytes     = (uint32_t)fs->fsize * ss;
+            *fs_name = fs->fs_type == FS_EXFAT ? "exfat" : fs->fs_type == FS_FAT32 ? "fat32"
+                     : fs->fs_type == FS_FAT16 ? "fat16" : fs->fs_type == FS_FAT12 ? "fat12" : "";
         }
         nocsif_sdcard_unlock();
     }

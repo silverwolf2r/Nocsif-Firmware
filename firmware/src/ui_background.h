@@ -52,9 +52,11 @@ void nocsif_ui_background_shooting_stars_init(void);
  * masks exist yet (no-op). LVGL task, under the port lock. */
 void nocsif_ui_background_raise_corner_masks(void);
 
-/* (section 4.1 theme) The wallpaper style — the base artwork painted onto the always-
- * opaque background. The chosen style is persisted to NVS and loaded at init; changing
- * it repaints the existing render-once canvas at runtime rather than rebuilding it. */
+/* Render A/B: hide the wallpaper canvas (opaque void ground instead). Diagnostics, not persisted. LVGL task. */
+void nocsif_ui_background_ab_hide(bool hide);
+
+/* §4.1 Theme — wallpaper STYLE: the base composition painted on the (always-opaque) void ground.
+ * The active style is persisted (NVS); seeded at init. Repaints the render-once canvas at runtime. */
 typedef enum {
     NOCSIF_WP_ORRERY = 0,      /* the original: antique orbital rings plus engraved stars */
     NOCSIF_WP_SUN,             /* an engraved radiant sun: sunburst rays, coronae, and a star field */

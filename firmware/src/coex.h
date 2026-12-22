@@ -21,6 +21,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 
@@ -81,3 +82,16 @@ static inline size_t nocsif_int_dma_free(void)
 #define NOCSIF_RADIO_MIN_DMA_LORA   12288
 #define NOCSIF_RADIO_MIN_DMA_FLOOR  24576
 #define NOCSIF_RADIO_MIN_DMA_USB    8192
+
+/* ---- background work beside the web remote (2026-12-21) ------------------------------------------- *
+ * While a phone views the companion, the jobs that used to wait for the viewer to leave (the opportunistic weather /
+ * IP-geo HTTPS fetch, the Governor's GPS wake) run when the int-DMA pool has this much room: an HTTPS fetch takes
+ * ~7.5 KB of it for a moment, and in 2026-10 (a ~7.7 KB pool with the hotspot + surface up) that dip made the Wi-Fi
+ * driver fail its own small allocations and the TX path wedge under mirror traffic. With room to spare the dip is
+ * harmless; without it they still wait, as before. */
+#define NOCSIF_VIEWER_MIN_DMA_FREE     20480
+#define NOCSIF_VIEWER_MIN_DMA_LARGEST  8192
+static inline bool nocsif_viewer_dma_room(void)
+{
+    return nocsif_int_dma_free() >= NOCSIF_VIEWER_MIN_DMA_FREE && nocsif_int_dma_largest() >= NOCSIF_VIEWER_MIN_DMA_LARGEST;
+}

@@ -52,6 +52,9 @@ void nocsif_signin_check(bool accept);
  * may just have completed the sign-in. */
 void nocsif_signin_recheck_soon(void);
 
+/* Changes whenever the station link comes up or goes down (RAM, safe to poll): "still the same network". */
+uint32_t nocsif_signin_link_id(void);
+
 nocsif_signin_state_t nocsif_signin_state(void);
 bool        nocsif_signin_blocked(void);        /* a sign-in page is in the way of this link     */
 bool        nocsif_signin_online(void);         /* checked: internet reachable                   */
@@ -65,6 +68,58 @@ const char *nocsif_signin_needs_str(void);      /* NEEDS_INPUT: the fields it as
 bool        nocsif_signin_can_accept(void);     /* blocked by a terms form the watch can submit  */
 /* The strings are published copy-on-write: a pointer stays stable for a few more updates — copy it into a
  * label / buffer right away, don't hold it. */
+
+/* ---- Fill in on the watch (NEEDS_INPUT) ------------------------------------------------------------ *
+ * When a sign-in page asks for typed details, the engine publishes the fields a person would fill in
+ * (hidden fields and buttons are not shown: the engine adds them itself). The owner's values go back with
+ * nocsif_signin_fill(): the engine re-opens the page, puts each value into the field of the same name,
+ * submits once and checks the internet. Values live only in RAM for that one run and are wiped after it;
+ * nothing is ever saved. */
+#define NOCSIF_SI_FORM_MAX   8      /* fields shown                                       */
+#define NOCSIF_SI_OPTS_MAX   8      /* choices kept per select / radio group              */
+#define NOCSIF_SI_VAL_MAX    96
+typedef enum {
+    NOCSIF_SI_F_TEXT = 0,
+    NOCSIF_SI_F_EMAIL,
+    NOCSIF_SI_F_NUMBER,             /* number / tel: a keypad                              */
+    NOCSIF_SI_F_SECRET,             /* password / PIN type: masked                         */
+    NOCSIF_SI_F_CHECK,              /* checkbox                                           */
+    NOCSIF_SI_F_CHOICE,             /* select or radio group                              */
+} nocsif_signin_fkind_t;
+
+typedef struct {
+    uint8_t kind;                   /* nocsif_signin_fkind_t                               */
+    bool    required;
+    bool    checked;                /* CHECK: default (terms-like boxes come pre-ticked)   */
+    uint8_t nopts;                  /* CHOICE: options kept                                */
+    char    name[48];               /* the page's field name: values are matched by it     */
+    char    label[40];              /* what the page calls it                              */
+    char    value[NOCSIF_SI_VAL_MAX];   /* default text / the default choice's value        */
+    char    opt_val[NOCSIF_SI_OPTS_MAX][40];
+    char    opt_txt[NOCSIF_SI_OPTS_MAX][40];
+} nocsif_signin_field_t;
+
+typedef struct {
+    uint32_t id;                    /* bumps each time a form is published                 */
+    char     host[96];
+    int      n;
+    nocsif_signin_field_t f[NOCSIF_SI_FORM_MAX];
+} nocsif_signin_form_t;            /* ~6 KB: keep it in PSRAM                              */
+
+typedef struct {
+    uint32_t form_id;               /* the form these values were typed for                */
+    char     val[NOCSIF_SI_FORM_MAX][NOCSIF_SI_VAL_MAX];   /* text kinds; CHOICE: the option value */
+    int8_t   on[NOCSIF_SI_FORM_MAX];                       /* CHECK: 1 / 0                  */
+} nocsif_signin_fill_t;
+
+/* Copy the published form (false when none: not NEEDS_INPUT). Any task; short lock. */
+bool nocsif_signin_form(nocsif_signin_form_t *out);
+bool     nocsif_signin_can_fill(void);   /* NEEDS_INPUT with a form published: offer "Fill in"  */
+uint32_t nocsif_signin_form_id(void);    /* the published form's id (0 = none): RAM, safe to poll */
+/* Submit the owner's values for the published form (copied; the caller should wipe its copy). Starts a
+ * run; false when there is no form, it was replaced, the link is down, or a fill is already on its way. */
+bool nocsif_signin_fill(const nocsif_signin_fill_t *vals);
+bool nocsif_signin_fill_busy(void);       /* handed over and not finished yet: wait for the result */
 
 /* Alerts: the last event and a counter that bumps when a new one is raised. */
 uint32_t            nocsif_signin_event_gen(void);

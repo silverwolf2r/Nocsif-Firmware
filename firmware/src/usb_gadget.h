@@ -123,18 +123,15 @@ const char *nocsif_usb_gadget_fail_reason(void);
  * to accept data — this is the precondition for playing back a macro. */
 bool nocsif_usb_gadget_hid_ready(void);
 
-/* File Share (MSC) host state, used by the P4.5.4 switching indicator. MSC gives
- * no device-visible signal for "the host has actually mounted the filesystem" —
- * the esp_tinyusb MSC helper owns the SCSI layer, so a host read or mount is
- * invisible to application code. So instead this is gated on real host
- * enumeration (tud_mounted) plus a short settle window meant to cover the host
- * OS's own mount latency (roughly 5s on Windows — a heuristic, not a genuine
- * mount callback). Only meaningful while mode() == MSC and state() == ON:
- *   NONE      not sharing, or no host has enumerated the drive yet -> "waiting for host"
- *   SETTLING  host enumerated, still inside the settle window -> "preparing..."
- *   READY     settle window has elapsed; assume the drive is mounted -> "/sd on host"
- * Safe to call from the LVGL task: just a state read plus a monotonic latch. Poll
- * it from the UI. */
+/* File Share (MSC) host state, for the P4.5.4 switching indicator. The drive is usable on the PC only
+ * once the host OS has mounted it, and Windows's FAT32 mount reads the volume's WHOLE first FAT first
+ * (tens of MB on a big card with small clusters — Explorer waits on it). The (vendored) MSC storage layer
+ * counts the host's reads and learns the FAT's size from the host's own boot-sector reads, so:
+ *   NONE      not sharing, or no host has enumerated the drive yet       -> "waiting for host";
+ *   SETTLING  enumerated; the host is still reading its way to a mount   -> "preparing… NN%";
+ *   READY     the FAT scan finished, or the host read and went quiet     -> "/sd on host".
+ * A host that reads nothing is READY after ~5 s (the old settle window). Meaningful only while
+ * mode()==MSC && state()==ON. LVGL-safe: a telemetry snapshot + latches. Poll it from the UI. */
 typedef enum {
     NOCSIF_USB_MSC_HOST_NONE = 0,
     NOCSIF_USB_MSC_HOST_SETTLING,
@@ -142,16 +139,19 @@ typedef enum {
 } nocsif_usb_msc_host_t;
 nocsif_usb_msc_host_t nocsif_usb_gadget_msc_host(void);
 
-/* Deterministically claims the microSD for app-side FAT access (moves USB-MSC
- * ownership to MOUNT_APP), so firmware can read a file from /sd. Doesn't rely on
- * the host ejecting the drive, which is unreliable (see the P3 handoff note).
- * Blocks for up to timeout_ms waiting for the switch to confirm via the
- * mount-point getter. Returns:
- *   ESP_OK                 claimed; FAT is mounted for the app
- *   ESP_ERR_INVALID_STATE  MSC storage isn't up (CDC-only mode, or the gadget is off)
- *   ESP_ERR_TIMEOUT        the switch didn't confirm in time
- * While claimed, a connected host will see the drive report "no media" —
- * expected behavior. */
+/* How much of the volume's FAT the host has read this File Share session, 0..99 (%), or -1 while
+ * unknown (not sharing, layout not learned yet, or the host has not started reading the FAT). This is
+ * the Windows mount scan, so it is the PC's "drive not open yet" progress. LVGL-safe. */
+int nocsif_usb_gadget_msc_progress(void);
+
+/* Deterministically claim the microSD for app-side FAT access (USB-MSC ownership ->
+ * MOUNT_APP), so firmware can read a file from /sd. Does NOT rely on a host eject (which is
+ * unreliable — see the P3 handoff note). Blocks up to timeout_ms for the switch to confirm
+ * via the mount-point getter. Returns:
+ *   ESP_OK               claimed (FAT mounted for the app)
+ *   ESP_ERR_INVALID_STATE MSC storage not up (CDC-only or gadget off)
+ *   ESP_ERR_TIMEOUT      switch did not confirm in time
+ * NOTE: while claimed, a connected host sees the drive as "no media" — expected. */
 esp_err_t nocsif_usb_gadget_claim_sd(uint32_t timeout_ms);
 
 /* Hands the microSD back to the host (moves USB-MSC ownership to MOUNT_USB). Best-effort. */

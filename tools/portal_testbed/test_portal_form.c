@@ -182,6 +182,121 @@ static void t_js_only(void)
     free(h);
 }
 
+/* P2 fill-in pages: verdicts, what auto mode would tick, and the page-level "can't do it here" flags. */
+static void t_fill_pages(void)
+{
+    printf("fill-in pages\n");
+    int fi, si;
+    CHECK(run("plan_email.html", &fi, &si) == PF_V_INPUT, "plan_email verdict");
+    const pf_form_t *f = &s_pg->forms[fi < 0 ? 0 : fi];
+    int plan = field_idx(0, "plan"), em = field_idx(0, "email"), terms = field_idx(0, "terms"), news = field_idx(0, "news");
+    CHECK(plan >= 0 && f->f[plan].type == PF_T_SELECT && !strcmp(f->f[plan].value, "free1h"), "select default");
+    int nplan = 0;
+    for (int i = 0; i < s_pg->nopts; i++) if (s_pg->opts[i].field == plan) nplan++;
+    CHECK(nplan == 2, "two plan options (got %d)", nplan);
+    CHECK(em >= 0 && !strcmp(f->f[em].label, "Email address"), "email label");
+    CHECK(terms >= 0 && pf_auto_checked(&f->f[terms]), "terms box pre-ticked for the owner");
+    CHECK(news >= 0 && !pf_auto_checked(&f->f[news]), "offers box NOT pre-ticked");
+    pf_fill_t fill;
+    pf_fill_init(&fill);
+    if (em >= 0) fill.value[em] = "bench@example.com";
+    if (plan >= 0) fill.value[plan] = "day";
+    int s3 = -1;
+    for (int i = 0; i < f->nfields; i++) if (f->f[i].type == PF_T_RADIO && !strcmp(f->f[i].value, "3")) s3 = i;
+    if (s3 >= 0) fill.checked[s3] = 1;
+    if (terms >= 0) fill.checked[terms] = 1;
+    if (news >= 0) fill.checked[news] = 0;
+    pf_build_body(s_pg, fi, si, &fill, true, s_body, sizeof s_body);
+    CHECK_STR(s_body, "tok=7f3a9c&plan=day&email=bench%40example.com&stay=3&terms=on");
+    CHECK(!s_pg->captcha && !s_pg->social, "plan_email: no robot check / social");
+
+    CHECK(run("terms_then_code_1.html", &fi, &si) == PF_V_ACCEPT, "terms_then_code step 1 is a click-through");
+    CHECK(run("terms_then_code_2.html", &fi, &si) == PF_V_INPUT, "terms_then_code step 2 asks for the code");
+
+    CHECK(run("member_login.html", &fi, &si) == PF_V_INPUT, "member_login verdict");
+    int pin = field_idx(0, "pin");
+    CHECK(pin >= 0 && s_pg->forms[0].f[pin].type == PF_T_PASSWORD, "PIN is a masked field");
+    CHECK(pin >= 0 && !strcmp(s_pg->forms[0].f[pin].label, "PIN"), "PIN label");
+
+    run("captcha.html", &fi, &si);
+    CHECK(s_pg->captcha, "robot check detected");
+    run("social_login.html", &fi, &si);
+    CHECK(s_pg->social && s_pg->nforms == 0, "social sign-in detected, no form");
+
+    static const char *const plain[] = { "click_through.html", "checkbox_terms.html", "multi_form.html",
+        "two_step_1.html", "radio_select.html", "room_lastname.html", "email_gate.html", "voucher.html", NULL };
+    for (int i = 0; plain[i]; i++) {
+        run(plain[i], &fi, &si);
+        CHECK(!s_pg->captcha && !s_pg->social, "%s: no robot check / social flag", plain[i]);
+    }
+}
+
+/* Travel Router phone relay: HTTPS pages served to a phone over plain HTTP. */
+static char s_seen[512];
+static void seen_cb(const char *host, int port, bool tls, void *ctx)
+{
+    (void)ctx;
+    char one[128];
+    snprintf(one, sizeof one, "%s%s:%d,", tls ? "s:" : "", host, port);
+    strcat(s_seen, one);
+}
+
+static void t_relay_rewrite(void)
+{
+    printf("relay rewrite\n");
+    char b[1400];
+    snprintf(b, sizeof b,
+             "<meta http-equiv=\"Content-Security-Policy\" content=\"upgrade-insecure-requests; default-src https:\">"
+             "<a href=\"https://portal.bench.test/terms?x=1\">t</a> <form action='HTTPS://Portal.Bench.Test/accept'>"
+             "<script src=\"https://cdn.bench.test/app.js\" integrity=\"sha384-abc\"></script>"
+             "var api = \"https:\\/\\/api.bench.test:8443\\/v1\"; go('https://ise.bench.test:8443/portal?a=b');"
+             "<a href=\"http://legacy.bench.test:8080/x\">l</a> // not http://plain.example/ nor http://p80.example:80/");
+    s_seen[0] = '\0';
+    size_t n0 = strlen(b);
+    size_t n = pf_https_downgrade(b, n0, seen_cb, NULL);
+    /* 5 https -> http (-5), ports :8443 x2 (-10), :8080 (-5), :80 (-3) */
+    CHECK(n == n0 - 23, "shortened by 23 (%u -> %u)", (unsigned)n0, (unsigned)n);
+    CHECK(strlen(b) == n, "terminated");
+    CHECK(!strstr(b, "https:/") && !strstr(b, "HTTPS:/"), "no https link left: %s", b);
+    CHECK(strstr(b, "<a href=\"http://portal.bench.test/terms?x=1\">") != NULL, "link downgraded");
+    CHECK(strstr(b, "action='http://Portal.Bench.Test/accept'") != NULL, "upper-case scheme downgraded");
+    CHECK(strstr(b, "\"http:\\/\\/api.bench.test\\/v1\"") != NULL, "escaped JSON URL downgraded, port dropped");
+    CHECK(strstr(b, "go('http://ise.bench.test/portal?a=b')") != NULL, "https port dropped");
+    CHECK(strstr(b, "\"http://legacy.bench.test/x\"") != NULL, "http port dropped");
+    CHECK(strstr(b, " data-sri0=\"sha384-abc\"") != NULL && !strstr(b, "integrity="), "integrity renamed");
+    CHECK(strstr(b, "Content-Security-Ignore") && !strstr(b, "Security-Policy"), "CSP meta neutralised");
+    CHECK(strstr(b, "relay-allows-http-request") && !strstr(b, "upgrade-insecure"), "upgrade-insecure-requests neutralised");
+    CHECK(strstr(b, "http://plain.example/") != NULL && strstr(b, "http://p80.example/") != NULL, "plain http kept");
+    CHECK_STR(s_seen, "s:portal.bench.test:0,s:Portal.Bench.Test:0,s:cdn.bench.test:0,s:api.bench.test:8443,"
+                      "s:ise.bench.test:8443,legacy.bench.test:8080,");
+    char e[16] = "https:/";
+    s_seen[0] = '\0';
+    CHECK(pf_https_downgrade(e, strlen(e), seen_cb, NULL) == 7 && !s_seen[0], "a cut-off scheme is left alone");
+    char e2[32] = "x https://h.test:443/";
+    s_seen[0] = '\0';
+    n = pf_https_downgrade(e2, strlen(e2), seen_cb, NULL);
+    CHECK_STR(e2, "x http://h.test/");
+    CHECK_STR(s_seen, "s:h.test:0,");
+    char e3[32] = "https://h.test:99999/";
+    s_seen[0] = '\0';
+    pf_https_downgrade(e3, strlen(e3), seen_cb, NULL);
+    CHECK_STR(e3, "http://h.test:99999/");
+
+    char o[256];
+    CHECK(pf_cookie_downgrade("sess=a1b2; Path=/; Secure; HttpOnly; SameSite=None", o, sizeof o), "cookie kept");
+    CHECK_STR(o, "sess=a1b2; Path=/; HttpOnly");
+    CHECK(pf_cookie_downgrade("id=7;secure;samesite=none;partitioned;Max-Age=60", o, sizeof o), "packed attrs");
+    CHECK_STR(o, "id=7; Max-Age=60");
+    CHECK(pf_cookie_downgrade("lang=en; SameSite=Lax", o, sizeof o), "plain cookie");
+    CHECK_STR(o, "lang=en; SameSite=Lax");
+    CHECK(pf_cookie_downgrade("secure=1; Path=/", o, sizeof o), "a cookie NAMED secure stays");
+    CHECK_STR(o, "secure=1; Path=/");
+    CHECK(!pf_cookie_downgrade("__Host-csrf=zz; Path=/; Secure", o, sizeof o), "__Host- stays on the watch");
+    CHECK(!pf_cookie_downgrade("__Secure-x=1; Secure", o, sizeof o), "__Secure- stays on the watch");
+    char small[12];
+    CHECK(!pf_cookie_downgrade("token=0123456789abcdef; Path=/", small, sizeof small), "a cookie that doesn't fit is not cut");
+}
+
 static void t_classifiers(void)
 {
     printf("classifiers\n");
@@ -240,6 +355,8 @@ int main(int argc, char **argv)
     t_room_lastname();
     t_email_voucher();
     t_js_only();
+    t_fill_pages();
+    t_relay_rewrite();
     t_classifiers();
     t_urls();
     t_jar();

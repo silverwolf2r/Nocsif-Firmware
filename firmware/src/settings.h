@@ -38,6 +38,8 @@ esp_err_t nocsif_settings_get_str(const char *key, char *out, size_t len, const 
 esp_err_t nocsif_settings_set_str(const char *key, const char *val);
 int32_t   nocsif_settings_get_i32(const char *key, int32_t dflt);
 esp_err_t nocsif_settings_set_i32(const char *key, int32_t val);
+/* Remove a key, so the next get_* returns its caller's default (absent already = ESP_OK). */
+esp_err_t nocsif_settings_erase(const char *key);
 
 /* ---- button bindings: cached in RAM, safe to read on the LVGL task -------- */
 

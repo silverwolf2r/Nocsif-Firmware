@@ -87,6 +87,8 @@ typedef struct {
     bool      js_form_submit;       /* script calls form.submit() (a link/div acts as the button)  */
     bool      js_api;               /* script signs in via fetch / XMLHttpRequest / $.post …       */
     bool      has_accept_text;      /* a link or button outside any form reads as accept/continue  */
+    bool      captcha;              /* a robot check (reCAPTCHA / hCaptcha / Turnstile / "captcha") */
+    bool      social;               /* "continue with Facebook / Google / Apple", OAuth links       */
 } pf_page_t;
 
 typedef enum {
@@ -111,6 +113,9 @@ typedef struct {
     int8_t      checked[PF_MAX_FIELDS];
 } pf_fill_t;
 void pf_fill_init(pf_fill_t *fill);
+
+/* What auto mode sends for a checkbox: already ticked, required, or a Terms / Policy box (never marketing). */
+bool pf_auto_checked(const pf_field_t *x);
 
 /* Build the urlencoded body a browser would send for form `form_idx` submitted with control `submit_idx`.
  * auto_mode ticks Terms / Policy checkboxes (and required ones) the way a person accepting would; it
@@ -139,6 +144,25 @@ void pf_jar_add(char *jar, size_t jarsz, const char *set_cookie);
 
 /* Append "name=value&" (form-urlencoded, space as '+'). */
 void pf_urlenc_append(char *dst, size_t dstsz, const char *name, const char *val);
+
+/* ---- Travel Router phone relay (relay.c): serving an HTTPS sign-in page to a phone over plain HTTP ---- *
+ * The phone talks plain HTTP to the watch; the watch fetches the venue's page over HTTPS. So every link the
+ * phone gets has to stay on http:// (or the phone tries HTTPS to the watch, which has no certificate for it). */
+
+/* In place, on a page / script / style / redirect target the relay passes to the phone:
+ *   "https://host[:port]" (any case, and the JSON-escaped "https:\/\/") -> "http://host";
+ *   "http://host:port" -> "http://host" (the phone can only reach the watch on port 80);
+ *   integrity="…" attributes are renamed (the rewritten files would fail their hash);
+ *   a Content-Security-Policy <meta> and "upgrade-insecure-requests" are neutralised.
+ * seen(host, port, tls) reports where each rewritten link really points (port 0 = the scheme's default), so the
+ * relay can fetch it from there. Returns the new length (never longer); buf[ret] = 0 when ret < len. */
+typedef void (*pf_seen_fn)(const char *host, int port, bool tls, void *ctx);
+size_t pf_https_downgrade(char *buf, size_t len, pf_seen_fn seen, void *ctx);
+
+/* A Set-Cookie value made acceptable to a phone on plain HTTP: drops the Secure, SameSite=None and
+ * Partitioned attributes. Returns false for a cookie a browser refuses on HTTP whatever the attributes
+ * (__Secure- / __Host- names) or one that doesn't fit: the relay keeps those on the watch only. */
+bool pf_cookie_downgrade(const char *in, char *out, size_t outsz);
 
 #ifdef __cplusplus
 }

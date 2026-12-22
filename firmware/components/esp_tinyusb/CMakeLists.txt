@@ -11,6 +11,12 @@ set(srcs
 set(priv_req "")
 set(req fatfs vfs)
 
+# NocSif: the File Share read-ahead + host-read telemetry in storage_sdmmc.c use esp_timer and sdmmc's
+# esp_private/sdmmc_common.h (sdmmc_read_sectors_dma). Declared here, unconditionally: ESP-IDF resolves
+# component requirements in an early pass where the Kconfig-gated MSC/SDMMC block below is not taken,
+# so a requirement added inside it never reaches the compile line.
+list(APPEND priv_req esp_timer sdmmc)
+
 # USB-PHY driver
 # For IDF 6.x and later, usb_phy driver is moved from usb to esp_hw_support
 if(IDF_VERSION VERSION_LESS "6.0.0")

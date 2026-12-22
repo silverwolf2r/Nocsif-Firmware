@@ -242,6 +242,8 @@ class Bridge:
                         frags.append(msg["b"])   # a raw binary chunk (see _read_loop)
                     elif "e" in msg:
                         entries.append(msg["e"])
+                    elif "f" in msg:
+                        entries.append(msg["f"])   # per-field lines (wifi a=signin_form)
                     elif "chk" in msg:
                         checks.append(msg["chk"])
                     if msg.get("end"):

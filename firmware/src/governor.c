@@ -29,6 +29,7 @@
 #include "imu.h"
 #include "settings.h"
 #include "reliability.h"
+#include "coex.h"             /* nocsif_viewer_dma_room — GPS cycle beside a web-remote viewer */
 
 static const char *TAG = "gov";
 
@@ -267,10 +268,12 @@ static void gps_tick(void)
             s_gps_still_skip = false;
             break;
         }
-        /* Not while a phone is viewing the web remote: switching the GNSS rail on / off (I2C + the worker's bring-up
-         * allocations) has coincided with the radio's TX path wedging under mirror traffic (2026-10-12 soaks); the
-         * cycle simply runs once the viewer leaves (the idle counter keeps counting). */
-        if (s_gps_idle_s >= GOV_GPS_S(s_gps_min) && nocsif_wifi_companion_ws_clients() == 0) {
+        /* Beside a phone viewing the web remote only with int-DMA room to spare (coex.h): in 2026-10, on a ~7.7 KB
+         * pool, switching the GNSS rail on / off (I2C + the worker's bring-up allocations) coincided with the radio's
+         * TX path wedging under mirror traffic; short of room the cycle still waits for the viewer to leave (the
+         * idle counter keeps counting). */
+        if (s_gps_idle_s >= GOV_GPS_S(s_gps_min) &&
+            (nocsif_wifi_companion_ws_clients() == 0 || nocsif_viewer_dma_room())) {
             if (s_had_fix && nocsif_imu_still_ms() >= GOV_STILL_GATE_MS) {
                 if (!s_gps_still_skip) ESP_LOGI(TAG, "gps: cycle skipped — watch still for %us (position unchanged)",
                                                 (unsigned)(nocsif_imu_still_ms() / 1000u));
@@ -334,18 +337,29 @@ static void gps_tick(void)
  * driving the watch over the hotspot needs no router link, so while a viewer is connected FROM the hotspot the
  * station is dropped (a deliberate drop: nothing rescans or rejoins) and the radio serves the phone alone; it
  * is re-joined GOV_PHONE_BACK_S after the last hotspot viewer left. Never while sharing the uplink, never in
- * Travel Router mode, and never over a drop the owner made. */
+ * Travel Router mode, and never over a drop the owner made.
+ * 2026-12-21: the failure above was the 2-static-TX-buffer set's; with >= 4 static TX buffers (enough to ride out the
+ * router's 3 s stall) the router link stays up beside a hotspot viewer, so the watch keeps its internet (weather,
+ * time, notifications) while the phone drives it. Mode (bridge `wifi park=`): 0 never, 1 auto (only on a < 4 TX
+ * set — the default), 2 always. */
 #define GOV_PHONE_PARK_S  3u
 #define GOV_PHONE_BACK_S  20u
 static int      s_phone_park = 1;
 static bool     s_phone_parked;
 static uint32_t s_phone_s, s_nophone_s;
-int  nocsif_gov_phone_park(int on) { if (on == 0 || on == 1) s_phone_park = on; return s_phone_park; }
+int  nocsif_gov_phone_park(int on) { if (on >= 0 && on <= 2) s_phone_park = on; return s_phone_park; }
 bool nocsif_gov_phone_parked(void) { return s_phone_parked; }
+
+static bool phone_park_wanted(void)
+{
+    if (s_phone_park == 2) return true;
+    if (s_phone_park == 0) return false;
+    return nocsif_wifi_static_tx_bufs() < 4;     /* the set this boot's esp_wifi_init used */
+}
 
 static void phone_park_tick(bool linked)
 {
-    const bool viewer = s_phone_park && nocsif_wifi_companion_active() && !nocsif_gateway_share_active() &&
+    const bool viewer = phone_park_wanted() && nocsif_wifi_companion_active() && !nocsif_gateway_share_active() &&
                         !nocsif_trmode_active() && nocsif_wifi_companion_ap_viewers() > 0;
     if (viewer) {
         s_nophone_s = 0;

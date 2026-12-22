@@ -84,6 +84,15 @@ void nocsif_ble_request_scan_bg(void);
  * callable from any task. */
 void nocsif_ble_bg_hold(bool hold);
 bool nocsif_ble_bg_held(void);
+/* LITE background scan: while the web remote is in use (true) a background-owned scan runs a short window every few
+ * hundred ms (~10 % duty) instead of NimBLE's 50 % default, so the alerts keep working beside the companion; false
+ * restores the normal timing. Only applies when nocsif_ble_bg_lite_on() (mode 1, the default); mode 0 = the 2026-10
+ * behaviour (the caller holds the scan off instead). Idempotent; any task. */
+void nocsif_ble_bg_lite(bool lite);
+bool nocsif_ble_bg_lite_on(void);
+bool nocsif_ble_scan_lite(void);              /* a scan is running with the lite timing */
+/* Bridge A/B (runtime, not saved): mode 0|1, window / interval in ms; -1 leaves one as it is. */
+void nocsif_ble_bg_lite_tune(int mode, int win_ms, int itvl_ms);
 
 /* Leaves a BLE screen: quiesces the screen's transient scan/recon but keeps the controller
  * resident — it's never torn down at runtime, since the reserved block can't be re-claimed once

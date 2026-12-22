@@ -14,7 +14,9 @@
  *   portal -> fetch the page (<= 5 hops) -> pick a form
  *        terms form and policy allows (or the owner tapped Sign in) -> submit -> re-probe -> SIGNED,
  *        or walk the next page (<= 4 steps)
- *        typed-info form -> NEEDS_INPUT (never auto-submitted)    script-only / none -> FAILED
+ *        typed-info form -> NEEDS_INPUT (never auto-submitted); the owner fills it in on the watch
+ *        (nocsif_signin_fill) -> one submit with their values, wiped after the run
+ *        script-only / robot check / social account / none -> FAILED
  *   re-check every 15 min while a portal is (or was) in the way of this link: sessions expire.
  *
  * Every published result is tagged with the link generation it was computed for; a link drop or re-join
@@ -79,6 +81,7 @@ static const char *TAG = "signin";
 #define SI_F_ACCEPT   0x01u   /* the owner asked to accept now                                   */
 #define SI_F_MANUAL   0x02u   /* owner-started: show CHECKING, no alert                          */
 #define SI_F_QUIET    0x04u   /* re-check: keep the last state on screen until there's a result   */
+#define SI_F_FILL     0x08u   /* submit the owner's typed values (nocsif_signin_fill)             */
 #define SI_F_QUEUED   0x80u
 
 /* ---- published state (RAM; tiny statics, strings in PSRAM) --------------------------------- *
@@ -113,10 +116,17 @@ typedef struct {
     char *page; int page_len;   /* [SI_PAGE_CAP]                                               */
     char *small;                /* [SI_SMALL_CAP]                                              */
     pf_page_t *pg;
+    nocsif_signin_fill_t fill;  /* the owner's values for this run (wiped when it ends)        */
 } si_work_t;
 
 static si_pub_t  *s_p;          /* PSRAM, init                                                 */
 static si_work_t *s_w;          /* PSRAM, first run                                            */
+static nocsif_signin_form_t *s_form;   /* PSRAM, init: the published fill-in form (n = 0: none)  */
+static nocsif_signin_fill_t *s_fill;   /* PSRAM, init: values handed over, waiting for the run    */
+static volatile bool         s_fill_ready;
+static volatile bool         s_fill_running;   /* a run is sending the owner's values now          */
+static bool                  s_redact;     /* typed details went out this run: log no URL query */
+static uint32_t              s_form_seq, s_form_sig;
 static const char s_empty[] = "";
 
 static volatile nocsif_signin_state_t s_state;
@@ -171,6 +181,9 @@ static void pub(uint32_t gen, nocsif_signin_state_t st, const char *detail)
     si_text_t *e = txt_begin();
     if (gen != s_link_gen) { xSemaphoreGive(s_tlock); return; }
     if (detail) scpy(e->detail, sizeof e->detail, detail);
+    if (st == NOCSIF_SI_ONLINE || st == NOCSIF_SI_SIGNED || st == NOCSIF_SI_FAILED || st == NOCSIF_SI_OFFLINE ||
+        st == NOCSIF_SI_NONE)
+        s_form->n = 0;   /* the page no longer asks for details: retire the form (fills for it are refused) */
     txt_flip((int)st);
 }
 
@@ -273,7 +286,10 @@ static int si_follow(uint32_t gen, const char *url, bool post, const char *body,
     for (int hop = 0; hop <= SI_MAX_HOPS; hop++) {
         if (!live(gen)) return -1;
         st = si_http(w->hop, post, body, referer, true, w->page, SI_PAGE_CAP, &w->page_len, SI_TIMEOUT_MS);
-        ESP_LOGI(TAG, "%s %s -> %d (%d B)", post ? "POST" : "GET", w->hop, st, w->page_len);
+        /* A GET form puts the owner's typed details in the query: never log it. */
+        const char *q = s_redact ? strchr(w->hop, '?') : NULL;
+        ESP_LOGI(TAG, "%s %.*s%s -> %d (%d B)", post ? "POST" : "GET", q ? (int)(q - w->hop) : (int)strlen(w->hop),
+                 w->hop, q ? "?(typed details)" : "", st, w->page_len);
         if (!is_redirect(st) || !w->loc[0]) break;
         pf_url_join(w->hop, w->loc, w->tmp, sizeof w->tmp);
         scpy(w->hop, sizeof w->hop, w->tmp);
@@ -376,7 +392,13 @@ static det_t si_detect(uint32_t gen, bool *have_page)
 }
 
 /* ---- sign-in ----------------------------------------------------------------------------------- */
-typedef enum { SR_ABORT, SR_SIGNED, SR_INPUT, SR_NOSUBMIT, SR_SCRIPT, SR_NOFORM, SR_FETCH, SR_STILL } sr_t;
+typedef enum {
+    SR_ABORT, SR_SIGNED, SR_INPUT, SR_NOSUBMIT, SR_SCRIPT, SR_NOFORM, SR_FETCH, SR_STILL,
+    SR_REFUSED,     /* the owner's details went in and the page asked again                         */
+    SR_CHANGED,     /* the form the owner filled in isn't on the page any more                      */
+    SR_CAPTCHA,     /* a robot check: not on a watch                                                */
+    SR_SOCIAL,      /* sign in with a social account: not on a watch                                */
+} sr_t;
 
 /* NEEDS_INPUT summary: the labels of the fields the owner has to type. */
 static void make_needs(const pf_form_t *f, char *out, size_t outsz)
@@ -392,10 +414,163 @@ static void make_needs(const pf_form_t *f, char *out, size_t outsz)
     }
 }
 
-static sr_t si_signin(uint32_t gen, bool submit, bool have_page)
+/* ---- fill in on the watch ------------------------------------------------------------------------ */
+static int fill_kind(uint8_t t)
+{
+    switch (t) {
+    case PF_T_TEXT: case PF_T_TEXTAREA: return NOCSIF_SI_F_TEXT;
+    case PF_T_EMAIL:                    return NOCSIF_SI_F_EMAIL;
+    case PF_T_TEL: case PF_T_NUMBER:    return NOCSIF_SI_F_NUMBER;
+    case PF_T_PASSWORD:                 return NOCSIF_SI_F_SECRET;
+    case PF_T_CHECKBOX:                 return NOCSIF_SI_F_CHECK;
+    case PF_T_RADIO: case PF_T_SELECT:  return NOCSIF_SI_F_CHOICE;
+    default:                            return -1;   /* hidden / buttons: the engine sends those itself */
+    }
+}
+
+/* A field name as a person would read it: "guest_last" -> "Guest last". */
+static void pretty_name(const char *name, char *out, size_t n)
+{
+    size_t o = 0;
+    bool sp = false;
+    for (const char *p = name; *p && o + 2 < n; p++) {
+        char c = *p;
+        if (c == '_' || c == '-' || c == '.' || c == '[' || c == ']' || c == ' ') { sp = o > 0; continue; }
+        if (sp) out[o++] = ' ';
+        sp = false;
+        if (o == 0 && c >= 'a' && c <= 'z') c = (char)(c - 32);
+        out[o++] = c;
+    }
+    out[o] = '\0';
+}
+
+static void add_opt(nocsif_signin_field_t *o, const char *val, const char *txt_)
+{
+    if (o->nopts >= NOCSIF_SI_OPTS_MAX) return;
+    scpy(o->opt_val[o->nopts], sizeof o->opt_val[0], val);
+    scpy(o->opt_txt[o->nopts], sizeof o->opt_txt[0], txt_ && txt_[0] ? txt_ : val);
+    o->nopts++;
+}
+
+/* Publish the fields of form `fi` a person fills in (the sign-in task only; readers copy under the lock). */
+static void form_publish(uint32_t gen, const pf_page_t *pg, int fi)
+{
+    const pf_form_t *f = &pg->forms[fi];
+    xSemaphoreTake(s_tlock, portMAX_DELAY);
+    if (gen != s_link_gen) { xSemaphoreGive(s_tlock); return; }
+    nocsif_signin_form_t *o = s_form;
+    const uint32_t old_id = o->n > 0 ? o->id : 0;
+    memset(o, 0, sizeof *o);
+    scpy(o->host, sizeof o->host, txt()->host);
+    for (int j = 0; j < f->nfields && o->n < NOCSIF_SI_FORM_MAX; j++) {
+        const pf_field_t *x = &f->f[j];
+        int k = fill_kind(x->type);
+        if (k < 0 || !x->name[0]) continue;
+        if (x->type == PF_T_RADIO) {                       /* one row per group, its buttons as choices */
+            bool seen = false;
+            for (int i = 0; i < j && !seen; i++) seen = f->f[i].type == PF_T_RADIO && !strcmp(f->f[i].name, x->name);
+            if (seen) continue;
+        }
+        nocsif_signin_field_t *d = &o->f[o->n++];
+        d->kind = (uint8_t)k;
+        d->required = x->required;
+        scpy(d->name, sizeof d->name, x->name);
+        if (x->type == PF_T_RADIO || !x->label[0] || !strcmp(x->label, x->name))
+            pretty_name(x->name, d->label, sizeof d->label);   /* a radio's own label names one choice */
+        else
+            scpy(d->label, sizeof d->label, x->label);
+        if (k == NOCSIF_SI_F_CHECK) {
+            d->checked = pf_auto_checked(x);               /* terms ticked, marketing not            */
+            scpy(d->value, sizeof d->value, x->value);    /* tells same-name boxes apart            */
+        } else if (x->type == PF_T_RADIO) {
+            int def = -1;
+            for (int i = j; i < f->nfields; i++) {
+                const pf_field_t *r = &f->f[i];
+                if (r->type != PF_T_RADIO || strcmp(r->name, x->name)) continue;
+                add_opt(d, r->value[0] ? r->value : "on", r->label);
+                if (r->checked && def < 0) def = d->nopts - 1;
+            }
+            if (d->nopts) scpy(d->value, sizeof d->value, d->opt_val[def < 0 ? 0 : def]);
+        } else if (x->type == PF_T_SELECT) {
+            for (int i = 0; i < pg->nopts; i++)
+                if (pg->opts[i].form == fi && pg->opts[i].field == j) add_opt(d, pg->opts[i].value, pg->opts[i].text);
+            scpy(d->value, sizeof d->value, x->value);
+        } else if (!x->sensitive || x->type != PF_T_PASSWORD) {
+            scpy(d->value, sizeof d->value, x->value);    /* a page's own default text              */
+        }
+    }
+    /* Same fields as the form already up (a re-check fetched the page again): keep its id, so values the
+     * owner is typing right now still go through. */
+    uint32_t sig = 2166136261u;
+    for (int k = 0; k < o->n; k++) { sig = sig * 31u + fnv1a(o->f[k].name) + o->f[k].kind; if (o->f[k].kind == NOCSIF_SI_F_CHECK) sig += fnv1a(o->f[k].value); }
+    o->id = (old_id && sig == s_form_sig) ? old_id : ++s_form_seq;
+    s_form_sig = sig;
+    xSemaphoreGive(s_tlock);
+}
+
+/* Put the owner's values (w->fill, typed for the published form) onto form `fi` of the page just fetched.
+ * False if a field the owner filled in is missing (the page changed). */
+static bool fill_map(const pf_page_t *pg, int fi, pf_fill_t *out)
+{
+    const si_work_t *w = s_w;
+    const pf_form_t *f = &pg->forms[fi];
+    const nocsif_signin_form_t *o = s_form;   /* written only by this task */
+    pf_fill_init(out);
+    for (int k = 0; k < o->n; k++) {
+        const nocsif_signin_field_t *d = &o->f[k];
+        bool found = false;
+        for (int j = 0; j < f->nfields; j++) {
+            const pf_field_t *x = &f->f[j];
+            if (strcmp(x->name, d->name) || fill_kind(x->type) != d->kind) continue;
+            if (x->type == PF_T_RADIO) {
+                out->checked[j] = strcmp(x->value[0] ? x->value : "on", w->fill.val[k]) ? 0 : 1;
+                found = true;
+            } else if (x->type == PF_T_CHECKBOX) {
+                if (strcmp(x->value, d->value)) continue;
+                out->checked[j] = w->fill.on[k] ? 1 : 0;
+                found = true;
+                break;
+            } else {
+                out->value[j] = w->fill.val[k];
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+/* Submit form `fi` (body already in w->body). typed = it carries the owner's details: never logged. */
+static int si_submit(uint32_t gen, int fi, int sx, bool typed)
+{
+    si_work_t *w = s_w;
+    const pf_form_t *f = &w->pg->forms[fi];
+    char *action = w->tmp;
+    pf_url_join(w->cur, f->action, action, PF_URL_MAX);
+    if (!f->post) {   /* GET form: the body replaces the action's query */
+        char *q = strchr(action, '?'); if (q) *q = '\0';
+        char *h = strchr(action, '#'); if (h) *h = '\0';
+        size_t n = strlen(action);
+        snprintf(action + n, PF_URL_MAX - n, "%s%s", w->body[0] ? "?" : "", w->body);
+    }
+    char ref[PF_URL_MAX];                         /* referer = the page the form was on */
+    scpy(ref, sizeof ref, w->cur);
+    if (typed)
+        ESP_LOGI(TAG, "submit form %d/%d %s with typed details (%u B, not logged)", fi, sx,
+                 f->post ? "POST" : "GET", (unsigned)strlen(w->body));
+    else
+        ESP_LOGI(TAG, "submit form %d/%d %s %s body=%.160s", fi, sx, f->post ? "POST" : "GET", action,
+                 f->post ? w->body : "-");
+    if (typed) s_redact = true;   /* for the rest of the run: a GET form leaves the details in w->cur */
+    return si_follow(gen, action, f->post, f->post ? w->body : NULL, ref);   /* copies action first */
+}
+
+static sr_t si_signin(uint32_t gen, bool submit, bool have_page, bool fill)
 {
     si_work_t *w = s_w;
     int stubs = 0, submits = 0;
+    bool filled = false, captcha = false;
     for (int step = 0; step < SI_MAX_STEPS + SI_MAX_STUBS; step++) {
         if (!live(gen)) return SR_ABORT;
         if (!have_page) {
@@ -406,6 +581,7 @@ static sr_t si_signin(uint32_t gen, bool submit, bool have_page)
         }
         have_page = false;
         pf_parse(w->page, (size_t)w->page_len, w->pg);
+        captcha = captcha || w->pg->captcha;
         int fi = -1, sx = -1;
         pf_verdict_t v = pf_pick(w->pg, &fi, &sx);
         if (v == PF_V_NONE) {
@@ -413,41 +589,45 @@ static sr_t si_signin(uint32_t gen, bool submit, bool have_page)
                 stubs++;
                 pf_url_join(w->cur, w->loc, w->tmp, sizeof w->tmp);
                 scpy(w->cur, sizeof w->cur, w->tmp);
-                ESP_LOGI(TAG, "stub page -> %s", w->cur);
+                if (!s_redact) ESP_LOGI(TAG, "stub page -> %s", w->cur);
                 continue;
             }
-            if (submits) return SR_STILL;
+            if (submits && !filled) return captcha ? SR_CAPTCHA : SR_STILL;
+            if (filled) return SR_STILL;
+            if (w->pg->social && !w->pg->nforms) return SR_SOCIAL;
+            if (w->pg->captcha) return SR_CAPTCHA;
             return (w->pg->js_api || w->pg->js_form_submit || w->pg->has_accept_text) ? SR_SCRIPT : SR_NOFORM;
         }
+        bool typed = false;
         if (v == PF_V_INPUT) {
-            char nb[SI_NEEDS_MAX];
-            make_needs(&w->pg->forms[fi], nb, sizeof nb);
-            si_text_t *e = txt_begin();
-            if (gen == s_link_gen) scpy(e->needs, sizeof e->needs, nb);
-            txt_flip(-1);
-            return SR_INPUT;
+            if (w->pg->captcha) return SR_CAPTCHA;   /* the owner would type it all for nothing */
+            if (!fill || filled) {
+                char nb[SI_NEEDS_MAX];
+                make_needs(&w->pg->forms[fi], nb, sizeof nb);
+                form_publish(gen, w->pg, fi);
+                si_text_t *e = txt_begin();
+                if (gen == s_link_gen) scpy(e->needs, sizeof e->needs, nb);
+                txt_flip(-1);
+                return filled ? SR_REFUSED : SR_INPUT;
+            }
+            /* The owner's details, for the form they were typed into. */
+            pf_fill_t pfv;
+            if (!fill_map(w->pg, fi, &pfv)) {
+                form_publish(gen, w->pg, fi);
+                return SR_CHANGED;
+            }
+            pf_build_body(w->pg, fi, sx, &pfv, true, w->body, sizeof w->body);
+            filled = typed = true;
+            pub(gen, NOCSIF_SI_SIGNING, "sending your details");
+        } else {
+            s_can_accept = true;
+            if (!submit) return SR_NOSUBMIT;
+            if (submits >= SI_MAX_STEPS) return SR_STILL;
+            pf_build_body(w->pg, fi, sx, NULL, true, w->body, sizeof w->body);
+            pub(gen, NOCSIF_SI_SIGNING, "accepting the terms");
         }
-        s_can_accept = true;
-        if (!submit) return SR_NOSUBMIT;
-        if (submits >= SI_MAX_STEPS) return SR_STILL;
 
-        /* Submit the terms form. */
-        const pf_form_t *f = &w->pg->forms[fi];
-        pf_build_body(w->pg, fi, sx, NULL, true, w->body, sizeof w->body);
-        char *action = w->tmp;
-        pf_url_join(w->cur, f->action, action, PF_URL_MAX);
-        if (!f->post) {   /* GET form: the body replaces the action's query */
-            char *q = strchr(action, '?'); if (q) *q = '\0';
-            char *h = strchr(action, '#'); if (h) *h = '\0';
-            size_t n = strlen(action);
-            snprintf(action + n, PF_URL_MAX - n, "%s%s", w->body[0] ? "?" : "", w->body);
-        }
-        char ref[PF_URL_MAX];                         /* referer = the page the form was on */
-        scpy(ref, sizeof ref, w->cur);
-        pub(gen, NOCSIF_SI_SIGNING, "accepting the terms");
-        ESP_LOGI(TAG, "submit form %d/%d %s %s body=%.160s", fi, sx, f->post ? "POST" : "GET", action,
-                 f->post ? w->body : "-");
-        int st = si_follow(gen, action, f->post, f->post ? w->body : NULL, ref);   /* copies action first */
+        int st = si_submit(gen, fi, sx, typed);
         submits++;
         if (!live(gen)) return SR_ABORT;
         have_page = (st == 200 && w->page_len > 0);   /* walk the next page of a multi-step sign-in */
@@ -457,7 +637,7 @@ static sr_t si_signin(uint32_t gen, bool submit, bool have_page)
         if (have_page && submits < SI_MAX_STEPS) {
             int nfi, nsx;
             pf_parse(w->page, (size_t)w->page_len, w->pg);
-            next_step = pf_pick(w->pg, &nfi, &nsx) == PF_V_ACCEPT;
+            next_step = pf_pick(w->pg, &nfi, &nsx) != PF_V_NONE;   /* another form: terms or details */
         }
         if (si_confirm(gen, next_step ? 1 : 2)) return SR_SIGNED;
         if (!live(gen)) return SR_ABORT;
@@ -489,7 +669,7 @@ static void online_edge(void)
     nocsif_weather_request_refresh(false);
 }
 
-static void si_run(uint32_t flags)
+static void si_run_once(uint32_t flags, bool fill)
 {
     const uint32_t gen = s_link_gen;
     const bool manual = (flags & (SI_F_MANUAL | SI_F_ACCEPT)) != 0;
@@ -523,7 +703,7 @@ static void si_run(uint32_t flags)
         if (gen != s_link_gen) { xSemaphoreGive(s_tlock); return; }
         s_portal_seen = true;
         s_can_accept = false;
-    s_net_here = -1;
+        s_net_here = -1;
         scpy(e->url, sizeof e->url, s_w->cur);
         pf_host_of(s_w->cur, e->host, sizeof e->host);
         e->needs[0] = '\0';
@@ -536,13 +716,14 @@ static void si_run(uint32_t flags)
     const bool submit = (flags & SI_F_ACCEPT) || policy;
     ESP_LOGI(TAG, "sign-in page at %s (auto=%d net=%d submit=%d)", s_w->cur, s_auto, net_ok, submit);
 
-    sr_t r = si_signin(gen, submit, have_page);
+    sr_t r = si_signin(gen, submit, have_page, fill);
     bool needs_owner = true;
     switch (r) {
     case SR_ABORT:
         return;
     case SR_SIGNED:
-        pub(gen, NOCSIF_SI_SIGNED, (flags & SI_F_ACCEPT) ? "terms accepted - online" : "accepted the terms automatically");
+        pub(gen, NOCSIF_SI_SIGNED, fill ? "signed in - online"
+                                 : (flags & SI_F_ACCEPT) ? "terms accepted - online" : "accepted the terms automatically");
         if (!manual) raise_evt(gen, NOCSIF_SI_EVT_ACCEPTED);
         online_edge();
         needs_owner = false;
@@ -567,7 +748,19 @@ static void si_run(uint32_t flags)
                                                                        : "couldn't open the secure sign-in page");
         break;
     case SR_STILL:
-        pub(gen, NOCSIF_SI_FAILED, "accepted, but still no internet");
+        pub(gen, NOCSIF_SI_FAILED, fill ? "sent, but still no internet" : "accepted, but still no internet");
+        break;
+    case SR_REFUSED:
+        pub(gen, NOCSIF_SI_NEEDS_INPUT, "the page didn't accept those details");
+        break;
+    case SR_CHANGED:
+        pub(gen, NOCSIF_SI_NEEDS_INPUT, "the page changed - check the fields again");
+        break;
+    case SR_CAPTCHA:
+        pub(gen, NOCSIF_SI_FAILED, "page has a robot check - finish it on a phone");
+        break;
+    case SR_SOCIAL:
+        pub(gen, NOCSIF_SI_FAILED, "page wants a social account - use a phone");
         break;
     }
     if (needs_owner && !manual && !s_evt_sent && gen == s_link_gen) {
@@ -575,6 +768,38 @@ static void si_run(uint32_t flags)
         raise_evt(gen, NOCSIF_SI_EVT_NEEDED);
     }
     timer_once(s_t_recheck, recheck_us());
+}
+
+/* One run. A fill run takes the owner's values for itself; whatever happens, they (and every buffer the
+ * request touched: body, URLs, the reply page) are wiped when it ends. */
+static void si_run(uint32_t flags)
+{
+    bool fill = false;
+    if (si_alloc()) {
+        xSemaphoreTake(s_tlock, portMAX_DELAY);
+        if ((flags & SI_F_FILL) && s_fill_ready && s_fill->form_id == s_form->id && s_form->n > 0) {
+            memcpy(&s_w->fill, s_fill, sizeof s_w->fill);
+            fill = true;
+            s_fill_running = true;
+        }
+        memset(s_fill, 0, sizeof *s_fill);
+        s_fill_ready = false;
+        xSemaphoreGive(s_tlock);
+    }
+    si_run_once(flags, fill);
+    s_redact = false;
+    s_fill_running = false;
+    if (fill && s_w) {
+        si_work_t *w = s_w;
+        memset(&w->fill, 0, sizeof w->fill);
+        memset(w->body, 0, sizeof w->body);
+        memset(w->cur, 0, sizeof w->cur);
+        memset(w->hop, 0, sizeof w->hop);
+        memset(w->tmp, 0, sizeof w->tmp);
+        memset(w->loc, 0, sizeof w->loc);
+        memset(w->page, 0, SI_PAGE_CAP);
+        w->page_len = 0;
+    }
 }
 
 static void si_task(void *arg)
@@ -621,7 +846,14 @@ void nocsif_signin_init(void)
     if (s_inited) return;
     s_tlock = xSemaphoreCreateMutex();
     s_p = heap_caps_calloc(1, sizeof *s_p, MALLOC_CAP_SPIRAM);
-    if (!s_p || !s_tlock) { ESP_LOGW(TAG, "alloc failed - sign-in checks off"); heap_caps_free(s_p); s_p = NULL; return; }
+    s_form = heap_caps_calloc(1, sizeof *s_form, MALLOC_CAP_SPIRAM);
+    s_fill = heap_caps_calloc(1, sizeof *s_fill, MALLOC_CAP_SPIRAM);
+    if (!s_p || !s_tlock || !s_form || !s_fill) {
+        ESP_LOGW(TAG, "alloc failed - sign-in checks off");
+        heap_caps_free(s_p); heap_caps_free(s_form); heap_caps_free(s_fill);
+        s_p = NULL; s_form = NULL; s_fill = NULL;
+        return;
+    }
     scpy(s_p->t[0].detail, sizeof s_p->t[0].detail, "not connected");
     s_check = nocsif_settings_get_i32(K_CHECK, 1) != 0;
     s_auto  = nocsif_settings_get_i32(K_AUTO, 1) != 0;
@@ -645,6 +877,9 @@ void nocsif_signin_link_up(void)
     s_evt_sent = false;
     s_can_accept = false;
     s_net_here = -1;
+    s_form->n = 0;
+    memset(s_fill, 0, sizeof *s_fill);
+    s_fill_ready = false;
     scpy(e->ssid, sizeof e->ssid, nocsif_wifi_saved_ssid());
     e->url[0] = e->host[0] = e->needs[0] = '\0';
     scpy(e->detail, sizeof e->detail, check ? "checking soon" : "not checked (off)");
@@ -664,12 +899,17 @@ void nocsif_signin_link_down(void)
     s_portal_seen = false;
     s_can_accept = false;
     s_net_here = -1;
+    s_form->n = 0;
+    memset(s_fill, 0, sizeof *s_fill);
+    s_fill_ready = false;
     e->url[0] = e->host[0] = e->needs[0] = '\0';
     scpy(e->detail, sizeof e->detail, "not connected");
     txt_flip(NOCSIF_SI_NONE);
 }
 
 void nocsif_signin_check(bool accept) { si_kick(SI_F_MANUAL | (accept ? SI_F_ACCEPT : 0)); }
+
+uint32_t nocsif_signin_link_id(void) { return s_link_gen; }
 
 void nocsif_signin_recheck_soon(void)
 {
@@ -716,6 +956,41 @@ const char *nocsif_signin_ssid_str(void)   { return s_p ? txt()->ssid   : s_empt
 const char *nocsif_signin_needs_str(void)  { return s_p ? txt()->needs  : s_empty; }
 
 bool nocsif_signin_can_accept(void) { return s_can_accept && nocsif_signin_blocked(); }
+
+bool nocsif_signin_can_fill(void)
+{
+    return s_form && s_form->n > 0 && s_state == NOCSIF_SI_NEEDS_INPUT && nocsif_wifi_connected();
+}
+
+uint32_t nocsif_signin_form_id(void) { return (s_form && s_form->n > 0) ? s_form->id : 0; }
+
+bool nocsif_signin_fill_busy(void) { return s_fill_ready || s_fill_running; }
+
+bool nocsif_signin_form(nocsif_signin_form_t *out)
+{
+    if (!s_inited || !out || s_state != NOCSIF_SI_NEEDS_INPUT) return false;
+    if (xSemaphoreTake(s_tlock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    bool ok = s_form->n > 0;
+    if (ok) memcpy(out, s_form, sizeof *out);
+    xSemaphoreGive(s_tlock);
+    return ok;
+}
+
+bool nocsif_signin_fill(const nocsif_signin_fill_t *vals)
+{
+    if (!s_inited || !vals || !nocsif_wifi_connected() || nocsif_reliability_safe_mode()) return false;
+    if (xSemaphoreTake(s_tlock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
+    /* The form is current while it's published (n > 0): a background re-check of the same page keeps it. */
+    bool ok = s_form->n > 0 && vals->form_id == s_form->id && !s_fill_ready && !s_fill_running;
+    if (ok) {
+        memcpy(s_fill, vals, sizeof *s_fill);
+        for (int k = 0; k < NOCSIF_SI_FORM_MAX; k++) s_fill->val[k][NOCSIF_SI_VAL_MAX - 1] = '\0';
+        s_fill_ready = true;
+    }
+    xSemaphoreGive(s_tlock);
+    if (ok) si_kick(SI_F_FILL | SI_F_ACCEPT | SI_F_MANUAL);
+    return ok;
+}
 
 uint32_t            nocsif_signin_event_gen(void)  { return s_evt_gen; }
 nocsif_signin_evt_t nocsif_signin_event_kind(void) { return (nocsif_signin_evt_t)s_evt_kind; }
