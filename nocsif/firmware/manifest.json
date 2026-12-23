@@ -1,17 +1,17 @@
 {
-  "version": "ae6e1b7",
-  "build": "2026-12-13T07:25:30Z",
+  "version": "4c394cc",
+  "build": "2026-12-23T12:21:14Z",
   "file": "firmware.bin",
-  "size": 3453840,
-  "sha256": "2b781d40dff6a43f72f3f40ecda8d72af48cd0fbe436b4fc6143d43620a469d1",
-  "notes": "Android phones on the device link: detection, a keyboard-map rule so the on-screen keyboard behaves, and working media keys.",
-  "source": "ae6e1b7",
+  "size": 3496656,
+  "sha256": "e5e903a71c39167ad9a5049a16a6fe63d3f772550d8a1943bebe0410cbbfb559",
+  "notes": "File Share opens near-instantly (exFAT + read-ahead, real mount progress); Wi-Fi sign-in pages filled on the watch with an https portal to the phone and fixed captive-portal DNS; smoother web remote over the hotspot and faster Home screen; Travel Router headroom readout + tuning; NFC self-test no longer leaves emulation deaf, plus range diagnostics; boot fixes for a stuck I2C bus and pre-NTP RTC time.",
+  "source": "4c394cc",
   "parts": [
     {
       "file": "bootloader.bin",
       "offset": "0x0",
       "size": 22368,
-      "sha256": "627c6fc5ddc270d1abce9e08fbaf4a60d2cf2c83a893044b9661b85c74d82f30"
+      "sha256": "e9df4e251e6f35d0303490b7eb6b0e9ddcc64d75b957d4469b7f002b8f66daee"
     },
     {
       "file": "partitions.bin",
@@ -28,8 +28,8 @@
     {
       "file": "firmware.bin",
       "offset": "0x20000",
-      "size": 3453840,
-      "sha256": "2b781d40dff6a43f72f3f40ecda8d72af48cd0fbe436b4fc6143d43620a469d1"
+      "size": 3496656,
+      "sha256": "e5e903a71c39167ad9a5049a16a6fe63d3f772550d8a1943bebe0410cbbfb559"
     }
   ]
 }
