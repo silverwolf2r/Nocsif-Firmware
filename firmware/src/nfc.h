@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include "esp_err.h"
+#include "nfc_ul.h"   /* UL path result types (nocsif_ul_pwd_result_t / nocsif_ul_tear_result_t) */
 
 #ifdef __cplusplus
 extern "C" {
@@ -169,6 +170,12 @@ typedef struct {
     uint8_t  mf_sectors_total;        /* sectors in the tag (16 = 1K, 40 = 4K, 5 = Mini)  */
     uint8_t  mf_sectors_found;        /* sectors whose key the dictionary recovered       */
 
+    /* #4 — Saflok/dormakaba MFC 1K: the UID-derived sector-0 key opened the "basic access" record,
+     * decrypted into saflok_decoded[17] (ui.c parses the fields at render). RAM only (not persisted). */
+    bool     saflok_present;          /* a Saflok 1K record was derived + decrypted        */
+    bool     saflok_checksum_ok;      /* the decoded record's checksum validated           */
+    uint8_t  saflok_decoded[17];      /* decrypted basic-access record (nocsif_saflok_parse) */
+
     /* T18 — Type-4 (ISO-DEP) NDEF message, read straight off the tag's NDEF file and placed in
      * the last-read dump at [ndef_off, ndef_off+ndef_len). ndef_present marks that the UI should
      * decode those bytes with the shared NDEF record renderer (not the T2T/NFC-V CC+TLV walk). */
@@ -176,14 +183,24 @@ typedef struct {
     uint16_t ndef_off;
     uint16_t ndef_len;
 
-    /* EMV (contactless payment card) read-out — set only when a Type-4 / ISO-DEP card answered the EMV
-     * application-select flow (SELECT PPSE -> SELECT AID). PRIVACY: scheme + application label ONLY.
-     * The read deliberately stops at SELECT AID, so the PAN / expiry / cardholder name are never
-     * requested from the card and no such field exists here to display, persist, or export.
-     * Module-owned, no hardware access. */
+    /* EMV (contactless payment card) read-out — set when a Type-4 / ISO-DEP card answered the EMV
+     * application flow (SELECT PPSE -> SELECT AID [-> GPO -> READ RECORD]). The owner authorised a
+     * FULL read of their OWN cards for testing, so beyond scheme/label/AID we also run GET PROCESSING
+     * OPTIONS + READ RECORD and parse the account data (PAN / expiry / name). DEVICE-LOCAL: these
+     * fields exist to DISPLAY on-screen only — the card data is never logged, exported over the
+     * bridge, or sent anywhere. Module-owned, runs on the NFC worker under the SD lock. */
     bool     emv_present;
     char     emv_scheme[16];          /* "Visa" / "Mastercard" / "Amex" / ... from the AID (RID)      */
     char     emv_label[24];           /* Application Label (TLV 50 / 9F12), e.g. "VISA CREDIT"        */
+    uint8_t  emv_aid[16];             /* the selected application AID (RID + PIX) — public, non-account */
+    uint8_t  emv_aid_len;             /* 0 = none captured                                            */
+    uint8_t  emv_app_count;           /* application entries (4F) the PPSE directory listed (0/1 = one)*/
+    uint16_t emv_fci_tags[8];         /* data-object tag IDs the SELECT-AID FCI advertised (IDs only)  */
+    uint8_t  emv_fci_tag_count;       /* how many of emv_fci_tags[] are populated                      */
+    bool     emv_full;                /* GPO + READ RECORD completed and account data was parsed       */
+    char     emv_pan[24];             /* PAN digits, no separators (UI groups 4-4-4-4). Owner's card.  */
+    char     emv_expiry[8];           /* "MM/YY"                                                       */
+    char     emv_name[28];            /* cardholder name (5F20 / Track 1), printable-ASCII only        */
 
     /* iCLASS / PicoPass (PC1/PC2/PC7) — set only when the PicoPass probe activated a card
      * (family == NOCSIF_NFC_FAM_PICOPASS). The ST25R3916 reads these over the ISO15693 PHY with
@@ -233,13 +250,16 @@ typedef struct {
     bool     plus_present;
     uint8_t  plus_sl;             /* 1,2,3 security level; 0xFF = Plus, SL undetermined             */
 
-    /* T6 — Ultralight-C default-key 3DES AUTHENTICATE outcome, NTAG read counter, READ_SIG.
-     * ulc_auth:   0 n/a, 1 UL-C present but the factory 3DES key did NOT open it (custom key),
-     *             2 the factory default key completed the mutual authenticate.
+    /* T6 — Ultralight-C 3DES AUTHENTICATE outcome, NTAG read counter, READ_SIG.
+     * ulc_auth:   0 n/a, 1 UL-C present but neither the factory nor a dictionary key opened it,
+     *             2 the factory default key completed the mutual authenticate,
+     *             3 a known DICTIONARY key (not the factory default) completed it — ulc_key_idx says which.
+     * ulc_key_idx: KD_ULC index of the key that authenticated when ulc_auth==3, else -1.
      * ntag_counter: 24-bit NFC read counter (READ_CNT 0x39), valid when ntag_counter_present.
      * sig_state:  0 n/a, 1 blank/absent signature, 2 a 32-byte originality signature was returned
      *             (surfaced as present/well-formed — NOT an EC public-key chain verify). */
     uint8_t  ulc_auth;
+    int16_t  ulc_key_idx;
     bool     ntag_counter_present;
     uint32_t ntag_counter;
     uint8_t  sig_state;
@@ -268,6 +288,11 @@ void nocsif_nfc_scan_stop(void);
 
 /* Current read-flow state (the UI drives its screen off this). No hardware access. */
 nocsif_nfc_scan_state_t nocsif_nfc_scan_state(void);
+
+/* W4b card-present hint while WAITING: -1 unknown (no failed cycle yet), 0 nothing answered any HF
+ * technology, 1 a card answered a tech but the read did not complete (positioning / unsupported).
+ * The failure-path presence probe also surfaces the detail on the Read screen text. No hardware access. */
+int nocsif_nfc_card_present(void);
 
 /* Clone-grade snapshot of the last completed read. Never NULL; .present stays false until
  * the first successful activation. No hardware access — safe on the LVGL task. */
@@ -392,6 +417,8 @@ typedef struct {
     int8_t   last_sector;         /* sector the key[] below belongs to (-1 = none)          */
     uint8_t  key[6];              /* last recovered 6-byte key, MSB first                   */
     char     verdict[56];         /* short device-class verdict for the screen              */
+    bool     no_card;             /* NOCARD because no Classic engaged (wait + re-arm) vs. a reason
+                                     that must not loop, e.g. a card with no anchor key (false)   */
 } nocsif_nfc_nested_t;
 
 /* Current nested-recovery state (the Key Recovery screen drives its panel off this). No HW access. */
@@ -406,6 +433,54 @@ void nocsif_nfc_request_nested_recover(void);
 /* Run the nested solver's baked known-answer self-test (TL3/TL4 proof, no card). Verdict logged over
  * serial and reflected in nocsif_nfc_nested_state(). Trigger over the bridge with `test nested-solve`. */
 void nocsif_nfc_request_nested_selftest(void);
+
+/* Run the darkside (TL16) solver's baked known-answer self-test (no card). Pure compute — dispatched to
+ * the NFC worker (like solve / nested-solve) so the ~105 s key search never blocks the bridge/LVGL/UI
+ * task and trips the task-watchdog. Verdict logged over serial. Trigger with `test darkside-solve`. */
+void nocsif_nfc_request_darkside_selftest(void);
+
+/* ---- TL5 — hardnested nonce COLLECTION (hardened cards; recovery runs off-watch) ----
+ *
+ * A HARDENED MIFARE Classic answers with an unpredictable nonce, so the weak-PRNG classic nested attack
+ * (above) cannot recover its keys — only the ciphertext-only Meijer–Verdult "hardnested" attack can, and
+ * that solve is infeasible on the ESP32-S3 (~1.4 GB working set, SIMD bit-slicing). So, exactly like a
+ * Flipper Zero, the watch only COLLECTS the encrypted nonces and the owner cracks them off-watch on a
+ * PC / Proxmark3. Given ONE known sector key (from the dictionary or a prior recovery), the worker
+ * repeatedly authenticates to that anchor block and issues a nested auth to a chosen target block,
+ * capturing the target's encrypted nonce + its raw parity bits, and serializes them into a byte-for-byte
+ * Proxmark3 "hardnested" nonce file (`hf mf hardnested ... -w` / `-r`; see nfc_hardnested_collect.h). NO
+ * on-watch cracking and NO CRYPTO1 math. Non-blocking: the setter signals the worker; poll the state and,
+ * on DONE, fetch the file via nocsif_nfc_hardnested_blob() (the desktop bridge streams it out as base64).
+ * Both the collection and the fetch are driven over the bridge (`nfc.hardnested`). */
+typedef enum {
+    NOCSIF_NFC_HARDNESTED_IDLE = 0,   /* no run yet / cleared                                   */
+    NOCSIF_NFC_HARDNESTED_RUNNING,    /* capturing nonces (the field loop is live)              */
+    NOCSIF_NFC_HARDNESTED_DONE,       /* finished — the nonce file is ready to fetch            */
+    NOCSIF_NFC_HARDNESTED_NOCARD,     /* no MIFARE Classic in the field / bad UID               */
+    NOCSIF_NFC_HARDNESTED_NOKEY,      /* the supplied known key did not open the anchor block   */
+    NOCSIF_NFC_HARDNESTED_NOMEM,      /* could not allocate the PSRAM nonce buffer              */
+    NOCSIF_NFC_HARDNESTED_ERR,        /* ran but captured no usable nonces (coupling / target)  */
+} nocsif_nfc_hardnested_state_t;
+
+/* Drive hardnested nonce collection over the Classic card in the field. `anchor_block` is a block of a
+ * sector whose key is already known; `anchor_keytype` 0=KeyA / 1=KeyB, `anchor_key` the 6-byte key.
+ * `target_block` / `target_keytype` name the hardened key to capture nonces for. `count` nonces are
+ * collected (rounded to even, clamped to [2, NOCSIF_HARDNESTED_MAX_NONCES]). Non-blocking. */
+void nocsif_nfc_request_hardnested_collect(uint8_t anchor_block, uint8_t anchor_keytype,
+                                           const uint8_t anchor_key[6],
+                                           uint8_t target_block, uint8_t target_keytype,
+                                           uint32_t count);
+
+/* Current hardnested collection state (no hardware access). */
+nocsif_nfc_hardnested_state_t nocsif_nfc_hardnested_state(void);
+
+/* Nonces captured so far (live) and the requested total. No hardware access. */
+uint32_t nocsif_nfc_hardnested_collected(void);
+uint32_t nocsif_nfc_hardnested_target(void);
+
+/* The serialized Proxmark3 nonce file. Valid only when the state is DONE; returns false otherwise.
+ * The buffer is owned by the NFC module (PSRAM) and stays valid until the next collection is armed. */
+bool nocsif_nfc_hardnested_blob(const uint8_t **out, size_t *len);
 
 /* ---- TL18 — Auto-recover orchestration ("autopwn"): UI-pollable state + result ----
  *
@@ -434,6 +509,8 @@ typedef struct {
     uint8_t dict_sectors;      /* sectors the dictionary opened (phase 1)                     */
     uint8_t nested_sectors;    /* ADDITIONAL sectors the nested solver recovered (phase 2)    */
     uint8_t sectors_found;     /* total recovered keys (dict + nested)                        */
+    uint8_t sectors_scanned;   /* #6 LIVE progress: sectors processed so far (drives the bar) */
+    uint32_t keys_tried;       /* #6 LIVE progress: dictionary auth attempts so far           */
     bool    nested_ran;        /* the nested phase was attempted                              */
     bool    complete;          /* every sector's key recovered                                */
     char    verdict[112];      /* plain-English outcome + the honest darkside/hardnested note */
@@ -448,6 +525,23 @@ const nocsif_nfc_autopwn_t *nocsif_nfc_last_autopwn(void);
 /* Drive autopwn over the Classic card in the field (dictionary -> nested -> dump). Non-blocking /
  * LVGL-callback-safe (signals the worker). Trigger over the bridge with `test autopwn`. */
 void nocsif_nfc_request_autopwn(void);
+
+/* Fire the TL16 darkside (parity-oracle) recovery STRAIGHT at the Classic card in the field, skipping
+ * autopwn's big-dictionary grind — a fast, repeatable way to exercise the attack on-card. On success
+ * the recovered key is learned into the dictionary. Non-blocking (signals the worker). Trigger over
+ * the bridge with `test darkside`. */
+void nocsif_nfc_request_darkside(void);
+
+/* Drive the Fudan FM11RF08S / FM11RF08 backdoor-auth dump + attempted real-key recovery against
+ * the Classic card in the field. Non-blocking / LVGL-callback-safe. Trigger over the bridge
+ * with `nfc fm11`. If the card is NOT a Fudan clone, the handler falls back to the normal
+ * dictionary dump path inside the worker (so the readout still reflects whatever was in field).
+ * The result lands in nocsif_nfc_last_fm11(). Orchestration: nfc_fm11rf08s.c (reuses the
+ * existing nocsif_nested_solve static path; no new CRYPTO1 math). */
+void nocsif_nfc_request_fm11(void);
+
+struct nocsif_fm11_result_s;   /* defined in nfc_fm11rf08s.h (nocsif_fm11_result_t) */
+const struct nocsif_fm11_result_s *nocsif_nfc_last_fm11(void);
 
 /* ---- K2 — recovered-key auto-fold ("backend automatic") -------------------------------------------
  *
@@ -545,14 +639,21 @@ bool nocsif_nfc_ndef_write(const uint8_t *msg, uint16_t len, nocsif_nfc_family_t
  * "Magic" tags are blank reprogrammable cards whose normally read-only manufacturer block (block 0:
  * UID / BCC / SAK / ATQA) can be rewritten, so a read or saved dump can be copied onto them for
  * authorized testing of the operator's own credentials. The classes differ only in HOW block 0 opens:
- *   - gen1a : a backdoor wake (7-bit 0x40 -> 0x43) unlocks direct, un-authenticated block R/W.
- *   - gen2  : block 0 is writable directly after an ordinary CRYPTO1 sector-0 auth (CUID / FUID).
- *   - gen3  : a manufacturer command rewrites the UID (vendor-command family).
- *   - gen4  : a configurable GTU / GDM shadow driven by the CF <pwd> ... command set.
- *   - super : an ISO14443-4 (APDU) configurable card.
- * This increment fully drives gen1a (backdoor) and gen2 (auth + block-0 write) for UID write, clone
- * and wipe; the others are detected + reported (the heavier config path is left to the desktop tools).
- * All getters are module-owned and take NO hardware access (safe on the LVGL task). */
+ *   - gen1a   : a backdoor wake (7-bit 0x40 -> 0x43) unlocks direct, un-authenticated block R/W.
+ *   - gen2    : block 0 is writable directly after an ordinary CRYPTO1 sector-0 auth (CUID / FUID).
+ *   - gen3    : a plain NFC-A "APDU" (no backdoor wake) rewrites block 0 directly; an optional,
+ *               caller-only, irreversible UID lock is a separate request (see below).
+ *   - gen4 GTU: a configurable shadow driven by the CF <pwd> ... command set (detect + report only).
+ *   - gen4 GDM: a CRYPTO1 "magic auth" (like a sector auth, but command 0x80 / block 0 / key all-
+ *               zero) opens the backdoor, then the ordinary encrypted WRITE drives block 0 (and,
+ *               sector by sector, the rest of the card); the class's own extended config/hidden-
+ *               block commands are left to the desktop tools, like gen4 GTU.
+ *   - super   : a password-less raw-frame UID burn (knock + per-byte UID + a HLTA that commits it);
+ *               one-time, no unlock/relock pair to drive.
+ * gen1a / gen2 / gen3 / gen4 GDM / super all drive UID write, clone (gen1a/gen2/gen4-GDM only — the
+ * others' backdoor only ever touches block 0) and wipe; gen4 GTU is detected + reported only (the
+ * heavier config path is left to the desktop tools). All getters are module-owned and take NO
+ * hardware access (safe on the LVGL task). */
 typedef enum {
     NOCSIF_NFC_MAGIC_NONE = 0,    /* not a magic tag / not yet probed                        */
     NOCSIF_NFC_MAGIC_GEN1A,       /* backdoor (0x40 / 0x43) — direct block read/write        */
@@ -580,7 +681,7 @@ typedef enum {
 typedef struct {
     bool     present;                     /* a probe has completed                               */
     nocsif_nfc_magic_class_t cls;         /* detected class (NONE = nothing magic answered)       */
-    bool     uid_writable;                /* a UID / block-0 write path exists (gen1a / gen2)      */
+    bool     uid_writable;                /* a UID / block-0 write path exists (all but gen4 GTU)  */
     char     name[16];                    /* short badge text: "gen1a" / "gen2" / "gen4 GTU" ...  */
     char     detail[72];                  /* one-line plain description for the Magic screen       */
     uint8_t  uid[NOCSIF_NFC_UID_MAX];     /* UID the probe ran against (UI matches it to a read)  */
@@ -609,6 +710,13 @@ const nocsif_nfc_magic_t *nocsif_nfc_last_magic(void);
  * bad request, or while a write is already running. */
 bool nocsif_nfc_magic_write(nocsif_nfc_magic_op_t op, nocsif_nfc_magic_class_t cls,
                             const uint8_t *blocks, uint16_t nBlocks, bool verify);
+
+/* Permanently lock a gen3 (APDU) magic tag's UID (90 FD 11 11 00) — irreversible. A request of its
+ * own, separate from nocsif_nfc_magic_write(): a UID write never auto-locks, so this only runs when
+ * a caller (the bridge's `magic-gen3-lock` test verb) asks for it by name. Non-blocking / LVGL-
+ * callback-safe; reuses the write-engine result — poll nocsif_nfc_write_state() and read
+ * nocsif_nfc_last_write(). Returns false in safe mode or while a write is already running. */
+bool nocsif_nfc_request_magic_gen3_lock(void);
 
 /* ---- Card emulation / listen-mode engine (EM2/EM3/EM4/EM7/EM8) ----------------------
  *
@@ -980,6 +1088,53 @@ void nocsif_nfc_trace_clear(void);
 nocsif_nfc_trace_state_t nocsif_nfc_trace_state(void);
 /* Cached counters + path for the last / running trace. Never NULL. No hardware access — LVGL-safe. */
 const nocsif_nfc_trace_t *nocsif_nfc_trace_data(void);
+
+/* ---- UL — MIFARE Ultralight / NTAG21x parallel path: detect + dump + attacks ---------------
+ *
+ * A protocol family separate from MIFARE Classic (no CRYPTO1): 4-byte pages, READ (0x30), and an
+ * OPTIONAL 32-bit password checked with PWD_AUTH (0x1B -> 16-bit PACK). The UL logic lives in
+ * nfc_ul.{c,h} (hardware-agnostic); nfc.cpp routes the activated tag to it from the read dispatch
+ * when the SAK marks a Type-2 tag, and drives these two bridge-triggered attacks on the worker:
+ *   (a) nocsif_nfc_request_ul_pwd — recover the 32-bit password by dictionary (built-in defaults)
+ *       or an OPTIONAL bounded, interruptible brute walk; the PACK is captured on success.
+ *   (b) nocsif_nfc_request_ul_tearoff — one EEPROM tear-off (write-interrupt) run against a target
+ *       page: issue a WRITE (0xA2) and cut the field a parameterised number of microseconds later,
+ *       to roll back a one-way counter / OTP page or clear a lock / config protection bit.
+ * Both run exactly like the other NFC attacks (set a request flag, wake the worker, publish a
+ * UI-pollable result). All getters are module-owned and take NO hardware access (LVGL-task-safe). */
+typedef enum {
+    NOCSIF_NFC_UL_IDLE = 0,    /* no run yet / cleared                                   */
+    NOCSIF_NFC_UL_RUNNING,     /* driving the exchange on the worker (several seconds)   */
+    NOCSIF_NFC_UL_DONE,        /* finished — read the result snapshot                    */
+    NOCSIF_NFC_UL_NOCARD,      /* no UL / NTAG (Type-2) tag in the field                 */
+    NOCSIF_NFC_UL_UNSUPPORTED, /* a Type-2 tag, but the family has no 32-bit PWD_AUTH     */
+} nocsif_nfc_ul_state_t;
+
+/* Attack (a): recover the 32-bit PWD_AUTH password. `brute` false = the built-in default dictionary;
+ * true = a bounded, interruptible incremental walk of brute_count candidates from brute_start (clamped
+ * to NOCSIF_UL_BRUTE_MAX). Non-blocking / LVGL-callback-safe. Hold a UL/NTAG tag to the front. Poll
+ * nocsif_nfc_ul_pwd_state(); on DONE read nocsif_nfc_last_ul_pwd(). Bridge: `test ul-pwd`. */
+void nocsif_nfc_request_ul_pwd(bool brute, uint32_t brute_start, uint32_t brute_count);
+
+/* Attack (b): one EEPROM tear-off run. `page` is the target (e.g. the OTP / counter page, or a lock /
+ * config page); `data` is the 4 bytes the torn WRITE carries; `tear_us` is the delay after the WRITE
+ * command before the field is cut (the parameter to sweep); `cycles` is how many tear attempts (>=1).
+ * Reads the page before + after and reports whether it moved. Non-blocking / LVGL-callback-safe. Poll
+ * nocsif_nfc_ul_tear_state(); on DONE read nocsif_nfc_last_ul_tear(). Bridge: `test ul-tear`. */
+void nocsif_nfc_request_ul_tearoff(uint8_t page, const uint8_t data[4], uint32_t tear_us, uint32_t cycles);
+
+/* Ask a running UL attack (brute walk / multi-cycle tear) to stop at the next candidate / cycle. */
+void nocsif_nfc_request_ul_cancel(void);
+
+/* Current UL-password-recovery state (the UI / bridge polls this). No hardware access. */
+nocsif_nfc_ul_state_t nocsif_nfc_ul_pwd_state(void);
+/* Live + final PWD_AUTH recovery result. Never NULL. No hardware access — LVGL-task-safe. */
+const nocsif_ul_pwd_result_t *nocsif_nfc_last_ul_pwd(void);
+
+/* Current UL tear-off state (the UI / bridge polls this). No hardware access. */
+nocsif_nfc_ul_state_t nocsif_nfc_ul_tear_state(void);
+/* Live + final tear-off result. Never NULL. No hardware access — LVGL-task-safe. */
+const nocsif_ul_tear_result_t *nocsif_nfc_last_ul_tear(void);
 
 #ifdef __cplusplus
 }

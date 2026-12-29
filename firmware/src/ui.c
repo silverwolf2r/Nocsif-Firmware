@@ -77,6 +77,8 @@
 #include "governor.h"        /* §4.6 P1: WiFi power policy — parked/wake + the Connectivity settings rows */
 #include "radio_state.h"     /* RAM Phase 2 §4.13: shared live radio-state accessor (CC tiles + labels) */
 #include "nfc.h"             /* M6-P1: NFC (ST25R3916) read-tag worker + live UID/status */
+#include "saflok.h"          /* #4: Saflok MFC 1K field parse for the read-result card */
+#include "nfc_cards.h"       /* #5: supported-cards framework — one-line card-system identity */
 #include "ndef.h"            /* WR5/6/7/8/19: NDEF record serialisers for the compose screen */
 #include "mfkey32.h"         /* TL2/P3: NOCSIF_MFKEY_MIN_PAIRS for the capture Solve-key button gate */
 #include "nfc_store.h"       /* SV16: durable saved-tag store (NVS index + /sd/nfc dumps + .nfc) */
@@ -203,8 +205,10 @@ static const char *TAG = "ui";
  * shows/hides the bolt promptly. The reads are a few I2C bytes and only run while the screen is on. */
 #define UI_HEADER_BATT_EVERY 4    /* 4 * 500 ms = ~2 s */
 
-/* The left inset for content laid out here in ui.c (the Time readout), matching ui_nav's LIST_INSET so its left edge lines up with the menu rows below it. */
-#define UI_LIST_INSET  26
+/* Left inset for content laid out in ui.c (Time readout) — matches ui_nav's LIST_INSET so
+ * the readout's left edge lines up with the menu rows below it. Both resolve to the one
+ * shared corner-safe token (NOCSIF_CONTENT_INSET, ui_nav.h). */
+#define UI_LIST_INSET  NOCSIF_CONTENT_INSET
 
 /* the last touch point, written by the indev's read_cb, on the LVGL task */
 static int32_t s_last_x, s_last_y;
@@ -1714,6 +1718,7 @@ static lv_obj_t *build_saved_phones(void);  /* M7: saved-phone list (bonded peer
 static void add_config_row(lv_obj_t *list, const char *icon, const char *name,
                            nocsif_live_getter_t tag_getter, lv_event_cb_t cb);
 static lv_obj_t *tools_btn(lv_obj_t *parent, const char *text, lv_color_t bg, lv_event_cb_t cb);
+static lv_obj_t *tools_btn_wide(lv_obj_t *parent, const char *text, lv_color_t bg, lv_event_cb_t cb);
 static lv_obj_t *build_ble_hid(void);       /* M7 HID: BLE keyboard — type + DuckyScript (ble.hid) */
 static lv_obj_t *build_controllers(void);   /* composite BLE HID controllers hub (controllers) */
 static lv_obj_t *build_ctrl_kbd(void);      /* controllers: real BLE keyboard (ctrl.kbd) */
@@ -1920,7 +1925,7 @@ static const app_t k_screens[] = {
     APP_DESC(k_app_nfc_read),            /* nfc.read   — Read Tag (PSRAM app state; code stays in ui.c) */
     /* M6-P3 — full NFC app tree (drilled from the NFC hub + from the Read result). */
     { "nfc.write",      "Write Tag",     NOCSIF_ICON_NOTE,  build_nfc_write,      NULL, true },
-    { "nfc.saved",      "Saved Tags",    NOCSIF_ICON_DRIVE, build_nfc_saved,      NULL, true },
+    { "nfc.saved",      "Saved",         NOCSIF_ICON_DRIVE, build_nfc_saved,      NULL, true },
     { "nfc.tools",      "NFC Tools",     NOCSIF_ICON_RADIO, build_nfc_tools,      NULL, true },
     APP_DESC(k_app_nfc_settings),   /* nfc.settings — NFC Settings (PSRAM app state) */
     { "nfc.emulating",  "Emulating",     NOCSIF_ICON_CAST,  build_nfc_emulating,  NULL, true },
@@ -5135,7 +5140,7 @@ static lv_obj_t *build_wifi_grab(void)
     lv_label_set_text(s_grab_hint, "pick the plugged-in PC's operating system");
 
     nocsif_band(content, "START ON");
-    lv_obj_t *list = nocsif_menu_list(content);
+    lv_obj_t *list = nocsif_menu_list_fit(content);   /* content is pad_hor-inset: fit, don't overflow the right corner */
     s_grab_starts[0] = wifi_menu_row(list, "Windows", NOCSIF_BONE, NULL, NULL, grab_start_win_cb,   NULL);
     s_grab_starts[1] = wifi_menu_row(list, "macOS",   NOCSIF_BONE, NULL, NULL, grab_start_mac_cb,   NULL);
     s_grab_starts[2] = wifi_menu_row(list, "Linux",   NOCSIF_BONE, NULL, NULL, grab_start_linux_cb, NULL);
@@ -16110,6 +16115,8 @@ typedef struct {
 typedef struct {
     bool              used;
     char              name[24];
+    char              note[NOCSIF_NFC_STORE_NOTE_MAX];      /* SV5:  owner note (may be empty)      */
+    char              folder[NOCSIF_NFC_STORE_FOLDER_MAX];  /* SV12: folder/label ("" = unfiled)    */
     nocsif_nfc_info_t info;
     uint16_t          emulated;    /* SV15: ×emulated counter */
     nfc_stamp_t       stamp;       /* RD17: read time + GPS (owner metadata)  */
@@ -16129,6 +16136,8 @@ static void nfc_saved_to_rec(int i, nocsif_nfc_saved_rec_t *r)
     memset(r, 0, sizeof *r);
     r->id       = s_nfc_saved[i].id;
     snprintf(r->name, sizeof r->name, "%s", s_nfc_saved[i].name);
+    snprintf(r->note, sizeof r->note, "%s", s_nfc_saved[i].note);       /* SV5  */
+    snprintf(r->folder, sizeof r->folder, "%s", s_nfc_saved[i].folder); /* SV12 */
     r->info     = s_nfc_saved[i].info;
     r->emulated = s_nfc_saved[i].emulated;
     r->source   = s_nfc_saved[i].source;
@@ -16144,6 +16153,8 @@ static void nfc_rec_to_saved(int i, const nocsif_nfc_saved_rec_t *r)
     s_nfc_saved[i].used = true;
     s_nfc_saved[i].id   = r->id;
     snprintf(s_nfc_saved[i].name, sizeof s_nfc_saved[i].name, "%s", r->name);
+    snprintf(s_nfc_saved[i].note, sizeof s_nfc_saved[i].note, "%s", r->note);       /* SV5  */
+    snprintf(s_nfc_saved[i].folder, sizeof s_nfc_saved[i].folder, "%s", r->folder); /* SV12 */
     s_nfc_saved[i].info     = r->info;
     s_nfc_saved[i].emulated = r->emulated;
     s_nfc_saved[i].source   = r->source;
@@ -16226,6 +16237,8 @@ static int nfc_saved_commit(int existing_idx, const char *name, const nocsif_nfc
     if (existing_idx >= 0 && existing_idx < NFC_SAVED_MAX && s_nfc_saved[existing_idx].used) {
         r.id       = s_nfc_saved[existing_idx].id;
         r.emulated = s_nfc_saved[existing_idx].emulated;     /* keep the ×emulated count on an update  */
+        snprintf(r.note,   sizeof r.note,   "%s", s_nfc_saved[existing_idx].note);   /* SV5  keep note   */
+        snprintf(r.folder, sizeof r.folder, "%s", s_nfc_saved[existing_idx].folder); /* SV12 keep folder */
     }
     snprintf(r.name, sizeof r.name, "%s", (name && name[0]) ? name : "tag");
     if (stamp) {
@@ -16472,6 +16485,8 @@ typedef struct {
     int         shown;        /* last scan state the panel rendered (-1 = none)   */
     int         saved_match;  /* saved-library index of the current read, -1 = none */
     nfc_stamp_t stamp;        /* RD17: time / GPS captured for the current read    */
+    int         shown_found;  /* mf_sectors_found last rendered; re-render on a rise (post-recovery, #3) */
+    bool        refresh_only; /* current render is a post-recovery refresh, not a new read (keep the stamp) */
 } nr_t;
 static nr_t *s_nr;
 
@@ -16496,8 +16511,11 @@ typedef struct { const nocsif_nfc_info_t *info; const nfc_stamp_t *stamp; } nfc_
 static bool nfc_classic_keys_incomplete(const nocsif_nfc_info_t *in)
 {
     if (in == NULL || !in->present) return false;
+    /* Classic family = NFC-A, not ISO-DEP (SAK bit6 0x20 clear) and SAK bit3 (0x08) set — the
+     * 1K/4K/Mini marker, matching the read-path classify at nfc.cpp:4510. (Was 0x60, a bit no
+     * Classic SAK ever sets, so the "Recover keys" button never appeared on a real MIFARE Classic.) */
     bool classic = (in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak &&
-                    !(in->sak & 0x20U) && (in->sak & 0x60U) != 0x00U);
+                    !(in->sak & 0x20U) && (in->sak & 0x08U) != 0x00U);
     return classic && (in->mf_sectors_total == 0 || in->mf_sectors_found < in->mf_sectors_total);
 }
 
@@ -16589,23 +16607,10 @@ static void nr_emulate_cb(lv_event_t *e)
     if (!nfc_stage_src(in)) return;   /* present the tag just read */
     app_drill("nfc.emulating");
 }
-/* RD20/RD23 — Copy / Clone. A MIFARE Classic (incl. a magic clone target) routes to the Magic
- * screen (block-0 / UID-changeable path); T2T / NFC-V go to the generic block editor (write engine). */
-static void nr_magic_cb(lv_event_t *e) { (void)e; app_drill("nfc.magic"); }
-static void nr_copy_cb(lv_event_t *e)
-{
-    (void)e;
-    const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
-    if (!in->present) { nocsif_toast("read a tag first"); return; }
-    if (!nfc_stage_src(in)) return;   /* clone source = this read */
-    bool classic = (in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak &&
-                    !(in->sak & 0x20U) && (in->sak & 0x08U));
-    if (classic) { app_drill("nfc.magic"); return; }     /* Classic clone = magic block-0 path */
-    lv_obj_t *root = nocsif_app_open(&k_app_nfc_write, NULL);
-    if (root) nocsif_nav_push(root);
-}
-/* RD — Share moved to the Saved-tag screen (export belongs with a persisted tag). The Read result no
- * longer offers it; nr_share_cb was removed with the button. */
+/* RD / #3 — Copy (normal clone) + Magic (UID/block-0 clone) MOVED off the Read result into the NFC
+ * Tools menu (nfc_tools_copy_cb / nfc_tools_magic_cb in build_nfc_tools), cloning the LAST-READ tag;
+ * the Read result stays lean. The Saved-tag detail screen keeps its own Clone / Copy-to-magic for a
+ * persisted tag. nr_copy_cb / nr_magic_cb were removed with the buttons, like Share (nr_share_cb). */
 static void nr_again_cb(lv_event_t *e)   { (void)e; if (s_nr) s_nr->shown = -1; nocsif_nfc_scan_start(); }
 
 /* RD18 — overwrite the matching saved tag with this fresh read (vs. Save, which adds a copy). */
@@ -16633,7 +16638,7 @@ static const char *nfc_plain_decode(const nocsif_nfc_info_t *in)
     switch (in->family) {
     case NOCSIF_NFC_FAM_A:
         if (in->sak & 0x20U)            return "Smartcard " NOCSIF_NDASH " application-based (ISO-DEP).";
-        if ((in->sak & 0x60U) == 0x00U) return "Rewritable NFC Forum tag (NDEF).";
+        if ((in->sak & 0x08U) == 0x00U) return "Rewritable NFC Forum tag (NDEF).";
         return "Sector-keyed card (MIFARE Classic / CRYPTO1).";
     case NOCSIF_NFC_FAM_B:      return "ISO14443-B card.";
     case NOCSIF_NFC_FAM_F:      return "FeliCa card (NFC-F).";
@@ -16679,7 +16684,7 @@ nocsif_nfc_emu_feas_t nocsif_nfc_emulation_feasibility(const nocsif_nfc_info_t *
 
     /* NFC-A. */
     bool isodep  = info->has_atqa_sak && (info->sak & 0x20U);
-    bool classic = info->has_atqa_sak && !(info->sak & 0x20U) && (info->sak & 0x60U) != 0x00U;
+    bool classic = info->has_atqa_sak && !(info->sak & 0x20U) && (info->sak & 0x08U) != 0x00U;
 
     if (isodep) {
         /* DESFire / Plus / EMV / generic ISO-DEP: a reader needs the live application exchange, which the
@@ -16990,6 +16995,352 @@ static void nfc_render_caps(lv_obj_t *parent, const uint8_t *dump, size_t len,
     }
 }
 
+/* ---- MIFARE Application Directory (MAD) decode -------------------------------------------
+ * A MAD-formatted Classic card (hotel / access / transit systems use it) carries a 2-byte
+ * application id per sector so a reader knows which sector holds which application. NXP AN10787:
+ * the sector-0 trailer GPB (block 3, byte 9) flags it (DA bit 0x80) and names the version (ADV,
+ * low 2 bits); MAD1 covers sectors 1..15 (sector-0 blocks 1-2), MAD2 adds sectors 17..39 (sector-16
+ * blocks 64-66). The public MAD read key A0A1A2A3A4A5 is a standard dictionary key, so a dictionary
+ * dump already captured these blocks. Reads the captured image only — no hardware, non-destructive. */
+
+/* A short neutral label for the well-known reserved AIDs + function-cluster anchors. Leaves `out`
+ * empty for an AID we don't recognise (the raw hex still shows), so the card is never mislabelled. */
+static void nfc_mad_aid_label(uint16_t aid, char *out, size_t cap)
+{
+    out[0] = '\0';
+    switch (aid) {                       /* reserved administrative AIDs */
+    case 0x0000: snprintf(out, cap, "free");             return;
+    case 0x0001: snprintf(out, cap, "defect");           return;
+    case 0x0002: snprintf(out, cap, "reserved");         return;
+    case 0x0003: snprintf(out, cap, "directory cont.");  return;
+    case 0x0004: snprintf(out, cap, "card holder info"); return;
+    case 0x0005: snprintf(out, cap, "not applicable");   return;
+    default: break;
+    }
+    const char *c = NULL;                /* function-cluster anchors (AID high byte) */
+    switch (aid >> 8) {
+    case 0x00:                       c = "card admin";       break;
+    case 0x08:                       c = "airline";          break;
+    case 0x09:                       c = "ferry";            break;
+    case 0x10:                       c = "rail";             break;
+    case 0x18:                       c = "city transit";     break;
+    case 0x20: case 0x21: case 0x28: c = "access / security"; break;
+    case 0x38:                       c = "e-purse";          break;
+    case 0x40:                       c = "academic";         break;
+    case 0x58:                       c = "bus";              break;
+    default: break;
+    }
+    if (c) snprintf(out, cap, "%s", c);
+}
+
+static void nfc_mad_row(lv_obj_t *parent, uint8_t sector, uint16_t aid)
+{
+    char key[12], lab[24], val[48];
+    snprintf(key, sizeof key, "Sector %u", sector);
+    nfc_mad_aid_label(aid, lab, sizeof lab);
+    if (lab[0]) snprintf(val, sizeof val, "%04X  " NOCSIF_DOT "  %s", aid, lab);
+    else        snprintf(val, sizeof val, "%04X", aid);
+    nr_field(parent, key, val);
+}
+
+static void nfc_render_mad(lv_obj_t *parent, const uint8_t *dump, size_t len)
+{
+    if (len < 64) return;                               /* need sector 0 (blocks 0..3) in the image */
+    uint8_t gpb = dump[57];                             /* sector-0 trailer GPB (block 3, byte 9)   */
+    if ((gpb & 0x80u) == 0u) return;                    /* DA bit clear -> card is not MAD-formatted */
+    uint8_t adv = (uint8_t)(gpb & 0x03u);               /* ADV: 1 = MAD1, 2 = MAD2                   */
+
+    nfc_section(parent, "MAD (application directory)");
+    char l[48];
+    snprintf(l, sizeof l, "v%u%s", adv, (adv == 2) ? " " NOCSIF_DOT " 4K" : "");
+    nr_field(parent, "Directory", l);
+    uint8_t cps = (uint8_t)(dump[17] & 0x3Fu);          /* info byte -> card-publisher sector, 0 = none */
+    if (cps) { snprintf(l, sizeof l, "sector %u", cps); nr_field(parent, "Publisher", l); }
+
+    int shown = 0;
+    for (uint8_t s = 1; s <= 15; s++) {                 /* MAD1: sector-0 block 1 (s1-7) + block 2 (s8-15) */
+        size_t off = (s <= 7) ? (size_t)(16 + 2 + (s - 1) * 2) : (size_t)(32 + (s - 8) * 2);
+        if (off + 1 >= len) break;
+        uint16_t aid = (uint16_t)(dump[off] | (dump[off + 1] << 8));
+        if (aid == 0x0000u) continue;                   /* free sector -> skip (keeps the list tight) */
+        nfc_mad_row(parent, s, aid); shown++;
+    }
+    if (adv == 2 && len >= 1072) {                      /* MAD2: sector-16 blocks 64-66 cover s17-39 */
+        for (uint8_t s = 17; s <= 39; s++) {
+            size_t off = (s <= 23) ? (size_t)(1024 + 2 + (s - 17) * 2)
+                       : (s <= 31) ? (size_t)(1040 + (s - 24) * 2)
+                                   : (size_t)(1056 + (s - 32) * 2);
+            if (off + 1 >= len) break;
+            uint16_t aid = (uint16_t)(dump[off] | (dump[off + 1] << 8));
+            if (aid == 0x0000u) continue;
+            nfc_mad_row(parent, s, aid); shown++;
+        }
+    }
+    if (shown == 0) nr_field(parent, "Sectors", "all free / unassigned");
+}
+
+/* ---- Per-type headline: the richest decoded data, FIRST, when a read completes ----------
+ * The owner's ask: a hotel / access keycard or a payment card should show everything the reader
+ * can extract on first read, front and centre — not one terse line. Dispatched right after the
+ * plain-English decode, before the generic UID / Tech / Memory rows. A tag is only one of these. */
+
+/* EMV / payment — every NON-sensitive selection-data field: scheme, label, AID(s), and the FCI data
+ * objects the card advertised. The read deliberately stops at SELECT AID (see emv_read), so there is
+ * no PAN / expiry / cardholder name to show; the closing line says so, so a sparse card doesn't read
+ * as a failed read. */
+static void nr_render_emv(lv_obj_t *parent, const nocsif_nfc_info_t *in)
+{
+    nfc_section(parent, "PAYMENT CARD");
+    char l[96];
+
+    /* Account data, front and centre (owner authorised a full read of their OWN cards). The reader
+     * groups the PAN 4-4-4-4; expiry is MM/YY; the name shows when the card carried one. */
+    if (in->emv_pan[0]) {
+        char g[28]; size_t gi = 0;
+        for (size_t i = 0; in->emv_pan[i] && gi + 2 < sizeof g; i++) {
+            if (i && (i % 4u) == 0u) g[gi++] = ' ';
+            g[gi++] = in->emv_pan[i];
+        }
+        g[gi] = '\0';
+        nr_field(parent, "Card number", g);
+    }
+    if (in->emv_expiry[0]) nr_field(parent, "Expiry", in->emv_expiry);
+    if (in->emv_name[0])        nr_field(parent, "Name", in->emv_name);
+    else if (in->emv_full)      nr_field(parent, "Name", "not on card");   /* honest: issuer dropped 5F20 */
+
+    if (in->emv_scheme[0]) nr_field(parent, "Scheme", in->emv_scheme);
+    if (in->emv_label[0])  nr_field(parent, "Application", in->emv_label);
+    if (in->emv_aid_len) {
+        size_t p = 0;
+        for (uint8_t i = 0; i < in->emv_aid_len && p + 2 < sizeof l; i++)
+            p += (size_t)snprintf(l + p, sizeof l - p, "%02X", in->emv_aid[i]);
+        l[p] = '\0';
+        nr_field(parent, "AID", l);
+    }
+    if (in->emv_app_count > 1) {
+        snprintf(l, sizeof l, "%u on card", in->emv_app_count);
+        nr_field(parent, "Applications", l);
+    }
+    if (in->emv_fci_tag_count) {
+        size_t p = 0;
+        for (uint8_t i = 0; i < in->emv_fci_tag_count && p + 5 < sizeof l; i++)
+            p += (size_t)snprintf(l + p, sizeof l - p, (i ? " %X" : "%X"), (unsigned)in->emv_fci_tags[i]);
+        l[p] = '\0';
+        nr_field(parent, "Data objects", l);
+    }
+    /* When the application read didn't return account data (e.g. a card that gates GPO on full
+     * terminal data), say so — it's a technical stop, not a privacy one. No note on a full read. */
+    if (!in->emv_full) {
+        lv_obj_t *pr = lv_label_create(parent);
+        lv_label_set_text(pr, "selection data only " NOCSIF_DOT " card did not return application records");
+        nocsif_label_font_scaled(pr, &nocsif_mono_11);
+        lv_obj_set_style_text_color(pr, NOCSIF_STEEL, 0);
+        lv_obj_set_width(pr, lv_pct(100));
+        lv_label_set_long_mode(pr, LV_LABEL_LONG_WRAP);
+        lv_obj_set_style_pad_top(pr, 2, 0);
+    }
+}
+
+/* Is Classic block `b` a sector trailer? 1K-style (4-block sectors) for blocks 0..127, which covers a
+ * 1K fully and a 4K's lower 32 sectors; the 4K's 8 big sectors (16-block) are treated as data (their
+ * trailers hold keys = non-printable, so they don't produce false ASCII/room hits). */
+static bool nfc_classic_is_trailer(uint16_t b) { return b < 128 && (b % 4u) == 3u; }
+
+/* Hotel / access keycard semantic hints. The major systems (Saflok/dormakaba, VingCard/ASSA ABLOY,
+ * Onity) use proprietary — and on recent cards encrypted/scrambled — layouts, so rather than print a
+ * possibly-WRONG room number from a guessed offset, this names the likely system from the MAD as a
+ * CANDIDATE, surfaces any printable-ASCII and short numeric runs in the unlocked data as candidate
+ * room/text, and shows a compact hex of the first unlocked data blocks so the exact format can be
+ * confirmed against the owner's real card. Everything here is labelled candidate / heuristic. */
+static void nfc_render_hotel(lv_obj_t *parent, const uint8_t *dump, size_t len, const nocsif_nfc_info_t *in)
+{
+    if (in->mf_sectors_found == 0 || in->ndef_present) return;   /* nothing unlocked / it's an NDEF tag */
+
+    const char *sys = NULL;                              /* system guess from the MAD access clusters */
+    if (len >= 64 && (dump[57] & 0x80u)) {
+        for (uint8_t s = 1; s <= 15 && !sys; s++) {
+            size_t off = (s <= 7) ? (size_t)(16 + 2 + (s - 1) * 2) : (size_t)(32 + (s - 8) * 2);
+            if (off + 1 >= len) break;
+            uint8_t cl = (uint8_t)((dump[off] | (dump[off + 1] << 8)) >> 8);
+            if (cl == 0x20u || cl == 0x21u || cl == 0x28u) sys = "access-control (MAD)";
+        }
+    }
+
+    char best_txt[20] = {0}; size_t best_txt_len = 0;    /* longest printable run in the data blocks */
+    char best_num[10] = {0};                             /* first standalone 3-6 ASCII-digit run      */
+    char best_bcd[8]  = {0};                             /* first isolated packed-BCD room value      */
+    uint16_t nblk = in->block_count ? in->block_count : (uint16_t)(len / 16);
+    for (uint16_t b = 1; b < nblk && (size_t)(b + 1) * 16u <= len; b++) {
+        if (nfc_classic_is_trailer(b)) continue;
+        const uint8_t *p = dump + (size_t)b * 16;
+        size_t run = 0, rb = 0, rs = 0, rbs = 0;
+        for (size_t i = 0; i < 16; i++) {
+            if (p[i] >= 0x20 && p[i] <= 0x7E) { if (run == 0) rs = i; run++; if (run > rb) { rb = run; rbs = rs; } }
+            else run = 0;
+        }
+        if (rb >= 4 && rb > best_txt_len) {
+            size_t c = rb < sizeof best_txt - 1 ? rb : sizeof best_txt - 1;
+            memcpy(best_txt, p + rbs, c); best_txt[c] = '\0'; best_txt_len = c;
+        }
+        if (!best_num[0]) {                              /* first standalone 3-6 ASCII-digit run */
+            size_t nd = 0, nds = 0;
+            for (size_t i = 0; i <= 16 && !best_num[0]; i++) {
+                bool dig = (i < 16 && p[i] >= '0' && p[i] <= '9');
+                if (dig) { if (nd == 0) nds = i; nd++; }
+                else { if (nd >= 3 && nd <= 6) { memcpy(best_num, p + nds, nd); best_num[nd] = '\0'; } nd = 0; }
+            }
+        }
+        /* Many access cards store the room/folio as packed BCD, not ASCII — a 2-byte field whose four
+         * nibbles are all 0-9, sitting isolated between 0x00 padding (e.g. 02 57 -> "257"). Catch the
+         * first such value in a plausible room range; the ASCII scan above misses it. Still a candidate. */
+        if (!best_bcd[0]) {
+            for (size_t i = 0; i + 1 < 16; i++) {
+                uint8_t a = p[i], c = p[i + 1];
+                bool allbcd   = ((a >> 4) <= 9u) && ((a & 0x0Fu) <= 9u) && ((c >> 4) <= 9u) && ((c & 0x0Fu) <= 9u);
+                bool isolated = (i == 0 || p[i - 1] == 0x00u) && (i + 2 >= 16 || p[i + 2] == 0x00u);
+                if (allbcd && isolated) {
+                    unsigned val = (unsigned)((a >> 4) * 1000u + (a & 0x0Fu) * 100u + (c >> 4) * 10u + (c & 0x0Fu));
+                    if (val >= 1u && val <= 9999u) { snprintf(best_bcd, sizeof best_bcd, "%u", val); break; }
+                }
+            }
+        }
+    }
+
+    nfc_section(parent, "KEYCARD (candidate)");
+    if (sys)               nr_field(parent, "System", sys);
+    else                   nr_field(parent, "System", "unknown layout");
+    if (best_num[0])       nr_field(parent, "Room?", best_num);
+    else if (best_bcd[0])  nr_field(parent, "Room? (BCD)", best_bcd);
+    if (best_txt[0])       nr_field(parent, "Text?", best_txt);
+
+    /* Compact raw hex of the first few non-zero unlocked data blocks (bounded), for identifying the
+     * format from the owner's real card. */
+    int shown = 0;
+    for (uint16_t b = 1; b < nblk && shown < 4 && (size_t)(b + 1) * 16u <= len; b++) {
+        if (nfc_classic_is_trailer(b)) continue;
+        const uint8_t *p = dump + (size_t)b * 16;
+        bool zero = true;
+        for (int i = 0; i < 16; i++) if (p[i]) { zero = false; break; }
+        if (zero) continue;
+        char v[52]; size_t q = 0;
+        for (int i = 0; i < 16 && q + 3 < sizeof v; i++) q += (size_t)snprintf(v + q, sizeof v - q, "%02X", p[i]);
+        v[q] = '\0';
+        char k[10]; snprintf(k, sizeof k, "blk %u", (unsigned)b);
+        nr_field(parent, k, v);
+        shown++;
+    }
+
+    lv_obj_t *note = lv_label_create(parent);
+    lv_label_set_text(note, "heuristic " NOCSIF_DOT " room / format needs confirming against your card");
+    nocsif_label_font_scaled(note, &nocsif_mono_11);
+    lv_obj_set_style_text_color(note, NOCSIF_STEEL, 0);
+    lv_obj_set_width(note, lv_pct(100));
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_pad_top(note, 2, 0);
+}
+
+/* #4 — Saflok / dormakaba MFC 1K decoded fields, front-and-centre when a Saflok card is detected. The
+ * 17-byte decrypted "basic access" record was produced on read (nfc.cpp saflok_try); parse + format
+ * here. Matches the Flipper/Momentum field set exactly (Saflok encodes Property / Key Record /
+ * combination, not a plain room number). */
+static void nfc_render_saflok(lv_obj_t *parent, const nocsif_nfc_info_t *in)
+{
+    nocsif_saflok_t sf;
+    nocsif_saflok_parse(in->saflok_decoded, &sf);
+
+    char l[48];
+    nfc_section(parent, "SAFLOK MFC 1K CARD");
+    snprintf(l, sizeof l, "%u", sf.property);                    nr_field(parent, "Property Number", l);
+    snprintf(l, sizeof l, "%u, %s", sf.key_level, sf.key_level_name); nr_field(parent, "Key Level", l);
+    snprintf(l, sizeof l, "%02X", sf.key_id);                    nr_field(parent, "Key ID", l);
+    snprintf(l, sizeof l, "%04X", sf.key_record);                nr_field(parent, "Key Record", l);
+    snprintf(l, sizeof l, "%04X", sf.seq_combo);                 nr_field(parent, "Seq. & Combination", l);
+    snprintf(l, sizeof l, "%04X", sf.pass_level);                nr_field(parent, "Pass Level", l);
+    nr_field(parent, "Opening Key",      sf.opening_key ? "Yes" : "No");
+    nr_field(parent, "Override Deadbolt", sf.override_deadbolt ? "Yes" : "No");
+    nr_field(parent, "LED Exp. Warning",  sf.led_warning ? "Yes" : "No");
+    nr_field(parent, "Restricted Weekday", sf.restricted);
+    snprintf(l, sizeof l, "%u-%02u-%02u %02u:%02u:00",
+             sf.start_year, sf.start_mon, sf.start_day, sf.start_hour, sf.start_min);
+    nr_field(parent, "Valid Start Date", l);
+    snprintf(l, sizeof l, "%u-%02u-%02u %02u:%02u:00",
+             sf.exp_year, sf.exp_mon, sf.exp_day, sf.exp_hour, sf.exp_min);
+    nr_field(parent, "Expiration Date", l);
+    nr_field(parent, "Checksum Valid", sf.checksum_valid ? "Yes" : "No");
+}
+
+/* MIFARE Classic access / data card — identity basics (ATQA/SAK, promoted out of "More details"),
+ * geometry, the dictionary-dump key coverage, the MAD application directory, and (for a data/access
+ * card) the hotel-keycard candidate decode. "List what was actually found", not just "MIFARE Classic 1K". */
+static void nr_render_classic(lv_obj_t *parent, const nocsif_nfc_info_t *in)
+{
+    nfc_section(parent, "ACCESS / DATA CARD");
+    char l[64];
+
+    if (in->has_atqa_sak) {
+        snprintf(l, sizeof l, "%02X %02X  " NOCSIF_DOT "  SAK %02X", in->atqa[0], in->atqa[1], in->sak);
+        nr_field(parent, "ATQA / SAK", l);
+    }
+    const char *sz = (in->mf_sectors_total >= 40) ? "4K" :
+                     (in->mf_sectors_total <= 5)  ? "Mini" : "1K";
+    snprintf(l, sizeof l, "MIFARE Classic %s " NOCSIF_DOT " %u sectors", sz, in->mf_sectors_total);
+    nr_field(parent, "Card", l);
+
+    /* Dictionary-on-read coverage (Flipper-style auto-unlock: the full std+ext set runs on every read). */
+    if (in->mf_sectors_found >= in->mf_sectors_total)
+        snprintf(l, sizeof l, "%u / %u unlocked (all)", in->mf_sectors_found, in->mf_sectors_total);
+    else
+        snprintf(l, sizeof l, "%u / %u unlocked " NOCSIF_DOT " %u locked",
+                 in->mf_sectors_found, in->mf_sectors_total,
+                 (unsigned)(in->mf_sectors_total - in->mf_sectors_found));
+    nr_field(parent, "Sectors", l);
+    if (in->read_blocks) { snprintf(l, sizeof l, "%u blocks", in->read_blocks); nr_field(parent, "Blocks", l); }
+
+    const uint8_t *dump = NULL;
+    size_t dn = nocsif_nfc_last_dump(&dump);
+    if (dump && dn) { nfc_render_mad(parent, dump, dn); }
+    /* Saflok gives exact decoded fields — show them and skip the generic hotel room-number heuristic
+     * (which would only add a misleading "Room?" guess for a card that encodes no plain room number). */
+    if (in->saflok_present)      { nfc_render_saflok(parent, in); }
+    else if (dump && dn)         { nfc_render_hotel(parent, dump, dn, in); }
+}
+
+static void nr_render_headline(lv_obj_t *parent, const nocsif_nfc_info_t *in)
+{
+    /* #5 supported-cards: name the SYSTEM behind the card first, above the per-system field decode
+     * (a Flipper-style "supported card" headline). The per-type sections below still show the detail;
+     * an unrecognised card prints nothing here and falls through to the plain technology line. */
+    {
+        const uint8_t *d0 = NULL;
+        size_t dn0 = nocsif_nfc_last_dump(&d0);
+        nocsif_card_ctx_t cc = { .dump = d0, .dn = dn0, .saflok = in->saflok_present,
+                                 .emv = in->emv_present, .mf_sectors_total = in->mf_sectors_total };
+        nocsif_card_id_t cid;
+        nocsif_nfc_identify_system(&cc, &cid);
+        if (cid.known) {
+            nfc_section(parent, "CARD SYSTEM");
+            if (cid.detail[0]) {
+                char l[64];
+                snprintf(l, sizeof l, "%s " NOCSIF_DOT " %s", cid.name, cid.detail);
+                nr_field(parent, "System", l);
+            } else {
+                nr_field(parent, "System", cid.name);
+            }
+        }
+    }
+    if (in->emv_present)       nr_render_emv(parent, in);
+    if (in->mf_sectors_total)  nr_render_classic(parent, in);
+    /* ATQA/SAK identity for any other NFC-A tag (NTAG / Ultralight / DESFire): promote them out of
+     * "More details" so first-read identity isn't bare. Classic + its own section already shows them. */
+    if (in->has_atqa_sak && in->mf_sectors_total == 0 && !in->emv_present) {
+        char l[16];
+        snprintf(l, sizeof l, "%02X %02X", in->atqa[0], in->atqa[1]);
+        nr_field(parent, "ATQA", l);
+        snprintf(l, sizeof l, "%02X", in->sak);
+        nr_field(parent, "SAK", l);
+    }
+}
+
 /* RD24 — compare a fresh read against the saved snapshot it matches. The saved library keeps the
  * identity/geometry snapshot (not a raw dump — SV9), so this diffs those fields and flags what
  * changed since save (a rewrite, a re-provision, a cloned-UID collision, …). */
@@ -17130,8 +17481,13 @@ static void nr_render_deep(lv_obj_t *parent, const nocsif_nfc_info_t *in)
         else { snprintf(line, sizeof line, "SL%u", in->plus_sl); nr_field(parent, "Security level", line); }
     }
     if (in->ulc_auth != 0) {                                      /* T6 — Ultralight-C 3DES authenticate */
-        nr_field(parent, "UL-C auth",
-                 in->ulc_auth == 2 ? "factory default key" : "custom key \xC2\xB7 default rejected");
+        if (in->ulc_auth == 3) {
+            snprintf(line, sizeof line, "known key #%d (dictionary)", (int)in->ulc_key_idx);
+            nr_field(parent, "UL-C auth", line);
+        } else {
+            nr_field(parent, "UL-C auth",
+                     in->ulc_auth == 2 ? "factory default key" : "custom key \xC2\xB7 default rejected");
+        }
     }
     if (in->ntag_counter_present) {                               /* T6 — NTAG read counter */
         snprintf(line, sizeof line, "%lu reads", (unsigned long)in->ntag_counter);
@@ -17152,7 +17508,9 @@ static void nr_render_result(void)
     const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
     char line[96];
 
-    nfc_stamp_capture(&s_nr->stamp);   /* RD17 — when/where this read happened (for the card + Save) */
+    if (!s_nr->refresh_only)               /* keep the original read's stamp on a post-recovery refresh (#3) */
+        nfc_stamp_capture(&s_nr->stamp);   /* RD17 — when/where this read happened (for the card + Save) */
+    s_nr->shown_found = (int)in->mf_sectors_found;   /* #3 — track the tally so nr_tick re-renders on a rise */
 
     lv_label_set_text(s_nr->phase, (in->model[0] != '\0') ? in->model : "Tag read");
     lv_label_set_text(s_nr->sub, (in->standard[0] != '\0') ? in->standard : in->tech);
@@ -17222,7 +17580,7 @@ static void nr_render_result(void)
         else                      snprintf(pl, sizeof pl, "Plus SL%u", in->plus_sl);
         nfc_badge(badges, pl, true);
     }
-    if (in->ulc_auth == 2)       nfc_badge(badges, "UL-C key", true);   /* T6 default key still set */
+    if (in->ulc_auth == 2 || in->ulc_auth == 3) nfc_badge(badges, "UL-C key", true);  /* T6 default or dict key opened it */
     else if (in->ulc_auth == 1)  nfc_badge(badges, "UL-C", true);
     if (in->sig_state == 2)      nfc_badge(badges, "signed", true);     /* T6 originality signature */
     else if (in->sig_state == 1) nfc_badge(badges, "unsigned", false);
@@ -17239,12 +17597,10 @@ static void nr_render_result(void)
         lv_label_set_long_mode(d, LV_LABEL_LONG_WRAP);
     }
 
-    /* EMV (payment card) — scheme + application label ONLY. By design the reader never pulls the PAN,
-     * expiry, or cardholder name off the card, so there is nothing account-identifying to show here;
-     * the scheme shows as a badge above and the application label (e.g. "VISA CREDIT") as one line. */
-    if (in->emv_present && in->emv_label[0]) {
-        nr_field(s_nr->detail, "Application", in->emv_label);
-    }
+    /* RD — the richest decoded data, FIRST (owner ask): a payment card's full non-sensitive selection
+     * set, or a MIFARE Classic access/hotel card's geometry + key coverage + MAD application directory,
+     * plus promoted ATQA/SAK identity for any other NFC-A tag. Rendered here, above the generic rows. */
+    nr_render_headline(s_nr->detail, in);
 
     /* iCLASS / PicoPass (PC1/PC2) — card type, key-state, the key that opened it, and the decoded
      * HID Wiegand credential (or the "needs SAM" / "secured" label where we can't go further). The
@@ -17341,7 +17697,7 @@ static void nr_render_result(void)
     if (s_nr->stamp.has_time) nr_field(s_nr->detail, "Read", s_nr->stamp.when);
     if (s_nr->stamp.has_gps) {
         snprintf(line, sizeof line, "%.5f, %.5f", s_nr->stamp.lat_deg, s_nr->stamp.lon_deg);
-        nr_field(s_nr->detail, "Location", line);
+        nr_field(s_nr->detail, "GPS", line);
     }
 
     /* RD7 — deeper-read capabilities / health (T6 / T8 / T9). */
@@ -17354,15 +17710,10 @@ static void nr_render_result(void)
         if (cbuf != NULL && cn != 0) nfc_render_caps(s_nr->detail, cbuf, cn, in->family);
     }
 
-    /* RD11 — raw identity bytes behind a tap-to-expand row (keeps the card clean by default). */
-    if (in->has_atqa_sak || in->has_dsfid || in->version_len > 0) {
+    /* RD11 — remaining raw identity bytes behind a tap-to-expand row (ATQA/SAK are now promoted into
+     * the headline above; the raw DSFID + GET_VERSION / ATS dump stay here to keep the card clean). */
+    if (in->has_dsfid || in->version_len > 0) {
         lv_obj_t *more = nfc_collapsible(s_nr->detail, "More details");
-        if (in->has_atqa_sak) {
-            snprintf(line, sizeof line, "%02X %02X", in->atqa[0], in->atqa[1]);
-            nr_field(more, "ATQA", line);
-            snprintf(line, sizeof line, "%02X", in->sak);
-            nr_field(more, "SAK", line);
-        }
         if (in->has_dsfid) {
             snprintf(line, sizeof line, "%02X", in->dsfid);
             nr_field(more, "DSFID", line);
@@ -17649,7 +18000,7 @@ static const char *nfc_op_target_name(void)
     return "the Classic card on the front";
 }
 
-static lv_obj_t  *s_op_spin, *s_op_phase, *s_op_sub, *s_op_detail;
+static lv_obj_t  *s_op_spin, *s_op_phase, *s_op_sub, *s_op_detail, *s_op_bar, *s_op_actions;
 static lv_timer_t*s_op_timer;
 static int        s_op_shown = -1;         /* last worker state the panel rendered (-1 = none)    */
 static bool       s_op_milestone_buzzed;   /* working-milestone feedback fired once per run        */
@@ -17695,6 +18046,43 @@ static void op_show_learned(void)
     lv_obj_set_style_pad_top(lbl, 8, 0);
 }
 
+/* Offer-to-save after a standalone (unbound) recovery: open the Save name-entry for the card just worked.
+ * The save path lifts the recovered keys out of the dump's sector trailers onto the new record
+ * (keys_extract_from_dump), so a fresh fob keeps its keys without any extra plumbing. */
+static void op_save_cb(lv_event_t *e)
+{
+    (void)e;
+    const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
+    if (in == NULL || !in->present) { nocsif_toast("nothing to save"); return; }
+    nfc_stamp_t st;
+    nfc_stamp_capture(&st);
+    nfc_save_arg_t a = { in, &st };
+    lv_obj_t *root = nocsif_app_open(&k_app_nfc_save, &a);
+    if (root) nocsif_nav_push(root);
+}
+
+/* Show a full-width "Save" offer on an op's done screen ONLY when the run was standalone (unbound) and
+ * turned up sector keys on a Classic that is not in the library yet — otherwise the recovered keys live
+ * only in the dictionary and never land on a fob. A bound run already wrote them onto the matched record,
+ * and an already-saved card is updated from the read screen, so neither case needs the offer. */
+static void op_offer_save(void)
+{
+    if (s_op_actions == NULL) return;
+    lv_obj_clean(s_op_actions);
+    lv_obj_add_flag(s_op_actions, LV_OBJ_FLAG_HIDDEN);
+    if (s_nfc_keyrec_record != NOCSIF_NFC_STORE_NO_ID) return;   /* bound -> keys already on the record */
+    const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
+    bool classic = (in != NULL && in->present && in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak &&
+                    !(in->sak & 0x20U) && (in->sak & 0x08U) != 0x00U);
+    if (!classic || in->mf_sectors_found == 0) return;           /* no recovered keys worth persisting */
+    nfc_saved_ensure_loaded();                                   /* so the dup-check sees persisted tags */
+    if (nfc_saved_find(in) >= 0) return;                         /* already saved (Update from the read screen) */
+    char lbl[24];
+    snprintf(lbl, sizeof lbl, "Save + %u keys", (unsigned)in->mf_sectors_found);
+    tools_btn_wide(s_op_actions, lbl, NOCSIF_VIOLET, op_save_cb);
+    lv_obj_clear_flag(s_op_actions, LV_OBJ_FLAG_HIDDEN);
+}
+
 static void op_tick(lv_timer_t *t)
 {
     (void)t;
@@ -17703,35 +18091,69 @@ static void op_tick(lv_timer_t *t)
     if (s_op_kind == NFC_OP_AUTOPWN) {
         int st = (int)nocsif_nfc_autopwn_state();
         if (st == NOCSIF_NFC_AUTOPWN_RUNNING) {
-            op_milestone_buzz();
+            /* #4 — card-detect + complete feedback is fired by the worker (nfc.cpp) at the exact
+             * card-activation and run-end moments, screen-independent, so op_tick no longer buzzes here. */
             nfc_op_spin(s_op_spin, true);
-            lv_label_set_text(s_op_phase, "Recovering keys" NOCSIF_NDASH);
-            op_set_sub(nocsif_nfc_readout_str(), NOCSIF_VIOLET);
+            const nocsif_nfc_autopwn_t *ap = nocsif_nfc_last_autopwn();
+            if (ap->sectors_total > 0) {
+                /* A card is engaged — show the live sector sweep (#6): sectors done/total, keys tried,
+                 * keys recovered so far, instead of a hard time-wall. */
+                lv_label_set_text(s_op_phase, "Recovering keys" NOCSIF_NDASH);
+                char pline[96];
+                snprintf(pline, sizeof pline,
+                         "sector %u/%u " NOCSIF_DOT " %lu keys tried " NOCSIF_DOT " %u found",
+                         (unsigned)ap->sectors_scanned, (unsigned)ap->sectors_total,
+                         (unsigned long)ap->keys_tried, (unsigned)ap->sectors_found);
+                op_set_sub(pline, NOCSIF_VIOLET);
+                if (s_op_bar) {
+                    int pct = (int)((uint32_t)ap->sectors_scanned * 100u / ap->sectors_total);
+                    if (pct > 100) pct = 100;
+                    lv_bar_set_value(s_op_bar, pct, LV_ANIM_OFF);
+                    lv_obj_clear_flag(s_op_bar, LV_OBJ_FLAG_HIDDEN);
+                }
+            } else {
+                /* Armed + discovering, but no card has engaged yet — this is the WAIT, not recovery.
+                 * Say so plainly; the worker buzzes the instant a Classic lands and the sweep begins. */
+                lv_label_set_text(s_op_phase, "Searching for a card");
+                op_set_sub("hold a Classic card to the front", NOCSIF_VIOLET);
+                if (s_op_bar) lv_obj_add_flag(s_op_bar, LV_OBJ_FLAG_HIDDEN);
+            }
             s_op_shown = st;
             return;
         }
         if (st == s_op_shown) return;
         s_op_shown = st;
         const nocsif_nfc_autopwn_t *a = nocsif_nfc_last_autopwn();
+        if (s_op_bar) {                         /* #6 — settle the bar on a terminal state */
+            if (st == NOCSIF_NFC_AUTOPWN_DONE && a->complete) {
+                lv_bar_set_value(s_op_bar, 100, LV_ANIM_OFF);
+                lv_obj_clear_flag(s_op_bar, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_op_bar, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
         switch (st) {
             case NOCSIF_NFC_AUTOPWN_DONE:
                 nfc_op_spin(s_op_spin, false);
                 lv_label_set_text(s_op_phase, a->complete ? "All keys recovered" : "Auto-recover done");
                 op_set_sub(a->verdict[0] ? a->verdict : "Done.", a->complete ? NOCSIF_WHITE : NOCSIF_BONE);
                 op_show_learned();   /* K1 — reflect the keys kept (dictionary + bound record) */
-                nfc_read_feedback_done();
+                op_offer_save();     /* offer to save a fresh (unsaved) card so its keys persist */
+                /* #4 complete buzz fired by the worker */
                 break;
             case NOCSIF_NFC_AUTOPWN_NOCARD:
-                nfc_op_spin(s_op_spin, false);
-                lv_label_set_text(s_op_phase, "No card");
-                op_set_sub(a->verdict[0] ? a->verdict : "No Classic card on the front.", NOCSIF_GOLD);
-                nfc_read_feedback_done();
+                /* #4 — WAIT for a card instead of giving up: keep the spinner on, show the searching
+                 * prompt, and re-arm so the worker keeps discovering until a Classic lands (it fires the
+                 * detect buzz the instant one engages, then the sweep + the long done-buzz follow). */
+                nfc_op_spin(s_op_spin, true);
+                lv_label_set_text(s_op_phase, "Searching for a card");
+                op_set_sub("hold a Classic card to the front", NOCSIF_VIOLET);
+                nocsif_nfc_request_autopwn();
                 break;
             case NOCSIF_NFC_AUTOPWN_NOMEM:
                 nfc_op_spin(s_op_spin, false);
                 lv_label_set_text(s_op_phase, "Low memory");
                 op_set_sub("Low memory for the solver " NOCSIF_DOT " free some and retry.", NOCSIF_GOLD);
-                nfc_read_feedback_done();
                 break;
             default:   /* IDLE */
                 break;
@@ -17760,7 +18182,7 @@ static void op_tick(lv_timer_t *t)
                 const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
                 bool classic = (in != NULL && in->present &&
                                 in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak &&
-                                !(in->sak & 0x20U) && (in->sak & 0x60U) != 0x00U);
+                                !(in->sak & 0x20U) && (in->sak & 0x08U) != 0x00U);
                 if (classic && in->mf_sectors_total != 0) {
                     bool all = (in->mf_sectors_found >= in->mf_sectors_total);
                     char s[80];
@@ -17778,6 +18200,7 @@ static void op_tick(lv_timer_t *t)
                                NOCSIF_BONE);
                 }
                 op_show_learned();   /* K1 — reflect the keys kept (dictionary + bound record) */
+                op_offer_save();     /* offer to save a fresh (unsaved) card so its keys persist */
                 nfc_read_feedback_done();
                 break;
             }
@@ -17800,11 +18223,18 @@ static void op_tick(lv_timer_t *t)
     bool selftest = (s_op_kind == NFC_OP_SELFTEST);
     int st = (int)nocsif_nfc_nested_state();
     if (st == NOCSIF_NFC_NESTED_RUNNING) {
-        op_milestone_buzz();
+        if (selftest) { op_milestone_buzz(); }   /* #4 nested's detect buzz is worker-fired; selftest here */
         nfc_op_spin(s_op_spin, true);
-        lv_label_set_text(s_op_phase, selftest ? "Checking solver" NOCSIF_NDASH
-                                               : "Recovering keys" NOCSIF_NDASH);
-        op_set_sub(nocsif_nfc_readout_str(), NOCSIF_VIOLET);
+        const nocsif_nfc_nested_t *nn = nocsif_nfc_last_nested();
+        if (!selftest && nn->sectors_total == 0) {
+            /* re-armed + discovering, no Classic engaged yet — the wait, not recovery */
+            lv_label_set_text(s_op_phase, "Searching for a card");
+            op_set_sub("hold a Classic card to the front", NOCSIF_VIOLET);
+        } else {
+            lv_label_set_text(s_op_phase, selftest ? "Checking solver" NOCSIF_NDASH
+                                                   : "Recovering keys" NOCSIF_NDASH);
+            op_set_sub(nocsif_nfc_readout_str(), NOCSIF_VIOLET);
+        }
         s_op_shown = st;
         return;
     }
@@ -17829,19 +18259,30 @@ static void op_tick(lv_timer_t *t)
                 op_set_sub(n->verdict[0] ? n->verdict : "No new keys.", NOCSIF_BONE);
             }
             if (!selftest) op_show_learned();   /* K1 — reflect the keys kept (dictionary + bound record) */
-            nfc_read_feedback_done();
+            if (!selftest) op_offer_save();     /* offer to save a fresh (unsaved) card so its keys persist */
+            if (selftest) nfc_read_feedback_done();   /* #4 nested's complete buzz is worker-fired */
             break;
         case NOCSIF_NFC_NESTED_NOCARD:
-            nfc_op_spin(s_op_spin, false);
-            lv_label_set_text(s_op_phase, selftest ? "Self-test failed" : "No card");
-            op_set_sub(n->verdict[0] ? n->verdict : "No card / no known sector key yet.", NOCSIF_GOLD);
-            nfc_read_feedback_done();
+            /* #4 — a real "no Classic engaged" waits for a card and re-arms (like autopwn); a Classic that
+             * engaged but had no anchor key (no_card == false) shows the "run the dictionary first" verdict
+             * and stops, so it neither loops nor re-buzzes on a card it can't anchor. Self-test never waits. */
+            if (!selftest && n->no_card) {
+                nfc_op_spin(s_op_spin, true);
+                lv_label_set_text(s_op_phase, "Searching for a card");
+                op_set_sub("hold a Classic card to the front", NOCSIF_VIOLET);
+                nocsif_nfc_request_nested_recover();
+            } else {
+                nfc_op_spin(s_op_spin, false);
+                lv_label_set_text(s_op_phase, selftest ? "Self-test failed" : "No anchor key");
+                op_set_sub(n->verdict[0] ? n->verdict : "No card / no known sector key yet.", NOCSIF_GOLD);
+                if (selftest) nfc_read_feedback_done();
+            }
             break;
         case NOCSIF_NFC_NESTED_NOMEM:
             nfc_op_spin(s_op_spin, false);
             lv_label_set_text(s_op_phase, "Low memory");
             op_set_sub("Low memory for the solver " NOCSIF_DOT " free some and retry.", NOCSIF_GOLD);
-            nfc_read_feedback_done();
+            if (selftest) nfc_read_feedback_done();
             break;
         default:   /* IDLE */
             break;
@@ -17854,7 +18295,7 @@ static void op_deleted_cb(lv_event_t *e)
     if (timer) lv_timer_delete(timer);
     if (s_op_kind == NFC_OP_DICT) nocsif_nfc_scan_stop();   /* the scan flow is the only one with a stop */
     s_op_timer = NULL;
-    s_op_spin = s_op_phase = s_op_sub = s_op_detail = NULL;
+    s_op_spin = s_op_phase = s_op_sub = s_op_detail = s_op_bar = s_op_actions = NULL;
     s_op_shown = -1;
     s_op_milestone_buzzed = false;
     s_nfc_read_active = false;   /* leaving: restore normal palm-cover-to-sleep */
@@ -17870,12 +18311,25 @@ static lv_obj_t *build_nfc_op(void)
 
     lv_obj_t *scr = nfc_op_build_chrome(m->title, m->caption, desc, m->hint, &ui);
     s_op_spin = ui.spinner; s_op_phase = ui.phase; s_op_sub = ui.sub; s_op_detail = ui.detail;
+    s_op_actions = ui.actions;
+
+    /* #6 — graphical progress bar for the autopwn sector sweep, placed right under the live readout.
+     * The text line keeps keys-tried + found (a bar can't show those); the bar shows sectors done/total.
+     * Hidden until the worker reports a sector count; only the autopwn chain populates that progress. */
+    s_op_bar = NULL;
+    if (s_op_kind == NFC_OP_AUTOPWN && s_op_sub) {
+        s_op_bar = nt_progress_bar(lv_obj_get_parent(s_op_sub));
+        lv_obj_move_to_index(s_op_bar, lv_obj_get_index(s_op_sub) + 1);
+        lv_obj_add_flag(s_op_bar, LV_OBJ_FLAG_HIDDEN);
+    }
 
     s_op_shown = -1;
     s_op_milestone_buzzed = false;
     lv_label_set_text(s_op_phase, m->arming);
     nfc_op_spin(s_op_spin, true);          /* ACTIVE from the instant the screen opens */
-    nfc_read_feedback_start();             /* buzz + tone: the operation armed on entry (start) */
+    /* #4 — dict/selftest keep the on-entry arm buzz; autopwn/nested get their card-detect buzz from the
+     * worker when a card actually lands on the reader (not merely when this screen opens), so skip here. */
+    if (s_op_kind == NFC_OP_DICT || s_op_kind == NFC_OP_SELFTEST) { nfc_read_feedback_start(); }
 
     /* K1 — attach any key this run recovers to the bound saved record (K2); NO_ID when standalone. */
     nocsif_nfc_set_key_record(s_nfc_keyrec_record);
@@ -17904,7 +18358,14 @@ static void nr_tick(lv_timer_t *t)
     if (!s_nr) return;
     (void)t;
     int st = (int)nocsif_nfc_scan_state();
-    if (st == s_nr->shown) return;
+    /* #3 — also re-render when a key-recovery run opened from this result raised the recovered-sector
+     * count on the same read, so returning here shows the new tally + drops "Recover keys" instead of
+     * the stale pre-recovery state. A post-recovery refresh keeps the original read stamp. */
+    const nocsif_nfc_info_t *li = nocsif_nfc_last_info();
+    bool found_changed = (st == (int)NOCSIF_NFC_SCAN_DONE && li->present &&
+                          (int)li->mf_sectors_found != s_nr->shown_found);
+    if (st == s_nr->shown && !found_changed) return;
+    s_nr->refresh_only = (st == s_nr->shown && found_changed);
     s_nr->shown = st;
 
     switch (st) {
@@ -17998,6 +18459,8 @@ static lv_obj_t *nr_enter(void *arg)
     lv_obj_add_flag(s_nr->actions, LV_OBJ_FLAG_HIDDEN);
 
     s_nr->shown = -1;
+    s_nr->shown_found = -1;
+    s_nr->refresh_only = false;
     s_nfc_read_active = true;    /* suppress palm-cover-to-sleep for the whole Read screen (tag vs face) */
     nocsif_nav_disable_swipe_back(scr);   /* a tag on the antenna must not swipe this screen away — corner arrow only */
     s_nr->timer = lv_timer_create(nr_tick, 150, NULL);
@@ -18082,6 +18545,19 @@ static void nr_recover_cb(lv_event_t *e)
     nfc_keyrec_enter(id);
 }
 
+/* Read result — dedicated "Capture from reader" entry (owner's call: reader capture is a distinct
+ * operation from the auto / dictionary / nested recovery behind "Recover keys", so it gets its own
+ * button). Binds the saved record like nr_recover_cb (a solved reader key then attaches to it, K2) and
+ * opens the SAME reader-capture op screen as the Key Recovery menu's capture row (app_drill nfc.capture). */
+static void nr_capture_cb(lv_event_t *e)
+{
+    if (!s_nr) return;
+    (void)e;
+    s_nfc_keyrec_record = (s_nr->saved_match >= 0) ? s_nfc_saved[s_nr->saved_match].id
+                                                   : NOCSIF_NFC_STORE_NO_ID;
+    app_drill("nfc.capture");
+}
+
 /* Capture-card actions. */
 static void cap_again_cb(lv_event_t *e)  { (void)e; s_cap_shown = -1; s_cap_solve_shown = -1; nocsif_nfc_request_reader_capture(); }
 static void cap_back_cb(lv_event_t *e)   { (void)e; nocsif_nav_back(); }
@@ -18134,24 +18610,35 @@ static void nfc_result_actions(lv_obj_t *row, const nfc_actions_ctx_t *ctx)
      * on the F2 SD/NVS store (unify with its format when it lands). */
     bool picopass = (in->family == NOCSIF_NFC_FAM_PICOPASS);
 
-    /* RD — owner's option order on the read result:
-     *   (1) Save first (Update when the tag is already saved), (2) Compare,
-     *   (3) Copy / Magic BEFORE Emulate (the pipeline is read -> copy to a magic card -> emulate),
-     *   (4) Emulate, then the recovery / retry paths. Share moved to the Saved-tag screen. */
+    (void)cloneable;
+    /* RD / #3 — owner's option order on the read result: Save (Update when the tag is already saved),
+     * Compare, Emulate, then the recovery / retry paths. Copy (normal clone) and Magic (UID/block-0
+     * clone) were MOVED to the Saved-tag screen ("Clone" + "Copy to magic tag" in build_nfc_saved_detail)
+     * — the clone/emulate pipeline belongs with a persisted tag, like Share before them. Read -> Save ->
+     * the saved tag's Clone / Copy-to-magic. */
     if (saved) {
         tools_btn(row, "Update",  PRIMARY, nr_update_cb);
         tools_btn(row, "Compare", SECOND,  nr_compare_cb);
     } else {
         tools_btn(row, "Save",    PRIMARY, nr_save_cb);
     }
-    /* RD23 / WR9-WR11 — copy / magic (UID-changeable) path for NFC-A tags: detect class + UID write /
-     * clone / wipe a blank. Offered for any NFC-A non-ISO-DEP tag (Classic or T2T can be magic). */
-    bool magic_target = (in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak && !(in->sak & 0x20U));
-    if (cloneable && !picopass) tools_btn(row, "Copy",  SECOND, nr_copy_cb);
-    if (magic_target)           tools_btn(row, "Magic", SECOND, nr_magic_cb);
     if (!picopass)              tools_btn(row, "Emulate", SECOND, nr_emulate_cb);
-    if (keys_incomplete)        tools_btn(row, "Recover keys", PRIMARY, nr_recover_cb);
     tools_btn(row, "Read again", SECOND, nr_again_cb);
+    /* #3 — context recovery: when a sector-keyed Classic read left keys missing, surface the recovery
+     * entries BELOW the standard buttons as full-width rows — their labels ("Recover keys 12/16",
+     * "Capture from reader") clip in the fixed 132px grid. Recover opens the Key Recovery menu
+     * (auto-recover / dictionary / nested); Capture is the separate emulate-to-reader {nr}{ar} harvest
+     * (needs a live reader). Both gate on keys_incomplete, which already implies a sector-keyed Classic. */
+    if (keys_incomplete) {
+        char rl[28];
+        if (in->mf_sectors_total > 0)
+            snprintf(rl, sizeof rl, "Recover keys %u/%u",
+                     (unsigned)in->mf_sectors_found, (unsigned)in->mf_sectors_total);
+        else
+            snprintf(rl, sizeof rl, "Recover keys");
+        tools_btn_wide(row, rl, PRIMARY, nr_recover_cb);
+        tools_btn_wide(row, "Capture from reader", SECOND, nr_capture_cb);
+    }
 }
 
 /* Fill the capture result card + its action row (called once on the DONE transition). */
@@ -18742,7 +19229,7 @@ static const nocsif_app_desc_t k_app_nfc_probe = {
 /* ============================ NFC hub (Read / Write / Saved / Tools / Settings) ========= */
 static const rowspec_t k_nfc_hub_rows[] = {
         { "nfc.write",    "Write Tag",  NOCSIF_ICON_NOTE,  NULL, NOCSIF_TAG_NONE },
-        { "nfc.saved",    "Saved Tags", NOCSIF_ICON_DRIVE, NULL, NOCSIF_TAG_NONE },
+        { "nfc.saved",    "Saved",      NOCSIF_ICON_DRIVE, NULL, NOCSIF_TAG_NONE },
         { "nfc.tools",    "Tools",      NOCSIF_ICON_RADIO, NULL, NOCSIF_TAG_NONE },
         { "nfc.settings", "Settings",   NOCSIF_ICON_SYS,   NULL, NOCSIF_TAG_NONE },
 };
@@ -18815,7 +19302,8 @@ static lv_obj_t *nsv_enter(void *arg)
     lv_obj_t *ta = lv_textarea_create(content);
     lv_textarea_set_one_line(ta, true);
     lv_textarea_set_placeholder_text(ta, "tag name");
-    lv_textarea_set_text(ta, s_nsv->pending.model[0] ? s_nsv->pending.model : s_nsv->pending.tech);
+    /* Name field opens EMPTY (owner request) — no type/UID default seeded. The placeholder
+     * shows "tag name"; nfc_save_commit_cb falls back to "tag" if the owner leaves it blank. */
     lv_obj_set_width(ta, lv_pct(100));
     lv_obj_set_style_bg_color(ta, NOCSIF_PIT, 0);
     lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
@@ -18998,19 +19486,108 @@ static void nfc_saved_row_cb(lv_event_t *e)
     lv_obj_t *root = build_nfc_saved_detail(idx);
     if (root) nocsif_nav_push(root);
 }
+
+/* ---- SV18 search (session state; a filter change bumps the dirty counter so the list tick
+ * re-fills). The folder feature was removed from the UI; the stored folder field is left
+ * reserved on the record (ignored, never surfaced or written). --- */
+static char s_nfc_sv_query[24];
+
+/* case-insensitive substring test (empty needle matches everything; empty haystack matches nothing). */
+static bool nfc_ci_contains(const char *hay, const char *needle)
+{
+    if (!needle || !needle[0]) return true;
+    if (!hay || !hay[0]) return false;
+    size_t nl = strlen(needle);
+    for (const char *p = hay; *p; p++)
+        if (strncasecmp(p, needle, nl) == 0) return true;
+    return false;
+}
+/* SV18 — does row i pass the active search text? (case-insensitive over name, note, tech) */
+static bool nfc_sv_match(int i)
+{
+    const nfc_saved_t *s = &s_nfc_saved[i];
+    if (s_nfc_sv_query[0]) {
+        if (!nfc_ci_contains(s->name, s_nfc_sv_query) &&
+            !nfc_ci_contains(s->note, s_nfc_sv_query) &&
+            !nfc_ci_contains(s->info.tech, s_nfc_sv_query)) return false;
+    }
+    return true;
+}
+/* Short, glyph-safe accessory label for the search filter row. */
+static char s_nfc_sv_acc[20];
+static const char *nfc_sv_query_label(void)
+{
+    if (!s_nfc_sv_query[0]) return "off";
+    if (strlen(s_nfc_sv_query) > 12) { snprintf(s_nfc_sv_acc, sizeof s_nfc_sv_acc, "%.12s..", s_nfc_sv_query); return s_nfc_sv_acc; }
+    return s_nfc_sv_query;
+}
+
+/* ---- Search entry screen ---- */
+static lv_obj_t *s_nfc_sv_search_ta;
+static void nfc_sv_search_commit_cb(lv_event_t *e)
+{
+    (void)e;
+    if (s_nfc_sv_search_ta) {
+        const char *q = lv_textarea_get_text(s_nfc_sv_search_ta);
+        snprintf(s_nfc_sv_query, sizeof s_nfc_sv_query, "%s", q ? q : "");
+    }
+    s_nfc_sv_search_ta = NULL;
+    s_nfc_saved_dirty++;                 /* list tick re-fills with the new filter */
+    nocsif_nav_back();
+}
+static void nfc_sv_search_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("Search", NULL, &content);
+    lv_obj_set_style_pad_hor(content, 26, 0);
+
+    lv_obj_t *hint = lv_label_create(content);
+    lv_label_set_text(hint, "filter saved tags by name or note. clear the field to show all.");
+    nocsif_label_font_scaled(hint, &nocsif_mono_12);
+    lv_obj_set_style_text_color(hint, NOCSIF_STEEL, 0);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(hint, lv_pct(100));
+    lv_obj_set_style_pad_bottom(hint, 8, 0);
+
+    lv_obj_t *ta = lv_textarea_create(content);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_placeholder_text(ta, "name or note");
+    if (s_nfc_sv_query[0]) lv_textarea_set_text(ta, s_nfc_sv_query);
+    lv_obj_set_width(ta, lv_pct(100));
+    lv_obj_set_style_bg_color(ta, NOCSIF_PIT, 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(ta, NOCSIF_BONE, 0);
+    lv_obj_add_style(ta, &nocsif_style_row_name, 0);
+    lv_obj_set_style_border_color(ta, NOCSIF_EDGE2, 0);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_radius(ta, 6, 0);
+    lv_obj_set_style_bg_color(ta, NOCSIF_VIOLET, LV_PART_CURSOR);
+    s_nfc_sv_search_ta = ta;
+
+    nocsif_kb_attach(scr, ta, NOCSIF_KB_TEXT);
+    nocsif_kb_action(scr, "Search", nfc_sv_search_commit_cb, NULL);
+    nocsif_nav_push(scr);
+}
+
 static void nfc_import_row_cb(lv_event_t *e);   /* fwd — drills to the .nfc import picker */
 static void nfc_sv_fill(lv_obj_t *box)
 {
     lv_obj_clean(box);
     int n = nfc_saved_count();
+    bool filt = (s_nfc_sv_query[0] != '\0');   /* SV18 search filter active */
+    int shown = n;
+    if (filt) { shown = 0; for (int i = 0; i < NFC_SAVED_MAX; i++) if (s_nfc_saved[i].used && nfc_sv_match(i)) shown++; }
 
     /* SV14 — count + on-SD storage usage. The byte total is a one-pass /sd/nfc scan (claim+lock). */
     uint32_t sdb = 0; int cnt = 0; bool part = false;
     nocsif_nfc_store_usage(&sdb, &cnt, &part);   /* bounded + yielding: this is the core-1 LVGL task (IDLE1 WDT) */
     const char *plus = part ? "+" : "";           /* huge /sd/nfc: the byte total is a lower bound */
     lv_obj_t *hdr = lv_label_create(box);
-    char h[72];
-    if (sdb >= 1024)
+    char h[80];
+    if (filt)
+        snprintf(h, sizeof h, "%d of %d " NOCSIF_DOT " filtered", shown, n);
+    else if (sdb >= 1024)
         snprintf(h, sizeof h, "%d saved " NOCSIF_DOT " %u.%u%s KB on SD", n,
                  (unsigned)(sdb / 1024), (unsigned)(((sdb % 1024) * 10) / 1024), plus);
     else
@@ -19020,16 +19597,28 @@ static void nfc_sv_fill(lv_obj_t *box)
     lv_obj_set_style_text_color(hdr, NOCSIF_STEEL, 0);
     lv_obj_set_style_pad_bottom(hdr, 6, 0);
 
-    lv_obj_t *list = nocsif_menu_list(box);
+    lv_obj_t *list = nocsif_menu_list_fit(box);   /* box is lv_pct(100) inside pad_hor content: fit, don't overflow */
+    if (n > 0) {   /* SV18 search control, above the library rows */
+        wifi_menu_row(list, "Search", NOCSIF_VIOLET, nfc_sv_query_label(), NULL, nfc_sv_search_cb, NULL);
+    }
     wifi_menu_row(list, "Import .nfc file", NOCSIF_VIOLET, ">", NULL, nfc_import_row_cb, NULL);
     for (int i = 0; i < NFC_SAVED_MAX; i++) {
         if (!s_nfc_saved[i].used) continue;
+        if (filt && !nfc_sv_match(i)) continue;
         wifi_menu_row(list, s_nfc_saved[i].name, NOCSIF_WHITE,
                       s_nfc_saved[i].info.tech, NULL, nfc_saved_row_cb, (void *)(intptr_t)i);
     }
     if (n == 0) {
         lv_obj_t *empty = lv_label_create(box);
         lv_label_set_text(empty, "No saved tags yet.\nRead a tag then tap Save, or import a .nfc file.");
+        nocsif_label_font_scaled(empty, &nocsif_mono_13);
+        lv_obj_set_style_text_color(empty, NOCSIF_BONE, 0);
+        lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
+        lv_obj_set_width(empty, lv_pct(100));
+        lv_obj_set_style_pad_top(empty, 8, 0);
+    } else if (shown == 0) {
+        lv_obj_t *empty = lv_label_create(box);
+        lv_label_set_text(empty, "No tags match.\nAdjust Search above.");
         nocsif_label_font_scaled(empty, &nocsif_mono_13);
         lv_obj_set_style_text_color(empty, NOCSIF_BONE, 0);
         lv_label_set_long_mode(empty, LV_LABEL_LONG_WRAP);
@@ -19056,7 +19645,7 @@ static lv_obj_t *build_nfc_saved(void)
 {
     nfc_saved_ensure_loaded();   /* SV16 — pull the durable NVS index into the cache on first entry */
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Saved Tags", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold("Saved", NULL, &content);
     lv_obj_set_style_pad_hor(content, 26, 0);
 
     s_nfc_sv_list = lv_obj_create(content);
@@ -19316,7 +19905,7 @@ static void nfc_saved_location_cb(lv_event_t *e)
     if (idx < 0 || idx >= NFC_SAVED_MAX || !s_nfc_saved[idx].used) return;
 
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Location", s_nfc_saved[idx].name, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold("GPS", s_nfc_saved[idx].name, &content);
     lv_obj_set_style_pad_hor(content, 26, 0);
 
     lv_obj_t *hint = lv_label_create(content);
@@ -19353,6 +19942,66 @@ static void nfc_saved_location_cb(lv_event_t *e)
     nocsif_kb_action(scr, "Save", nfc_saved_loc_commit_cb, NULL);
     nocsif_nav_push(scr);
 }
+
+/* ---- SV5 — per-tag note editor ---- */
+static lv_obj_t *s_nfc_note_ta;
+static void nfc_saved_note_commit_cb(lv_event_t *e)
+{
+    (void)e;
+    int idx = s_nfc_saved_sel;
+    bool cleared = true;
+    if (idx >= 0 && idx < NFC_SAVED_MAX && s_nfc_saved[idx].used && s_nfc_note_ta) {
+        const char *t = lv_textarea_get_text(s_nfc_note_ta);
+        snprintf(s_nfc_saved[idx].note, sizeof s_nfc_saved[idx].note, "%s", t ? t : "");
+        cleared = (s_nfc_saved[idx].note[0] == '\0');
+        nocsif_nfc_saved_rec_t r; nfc_saved_to_rec(idx, &r);
+        nocsif_nfc_store_touch(&r);                  /* SV5 — persist (NVS only, flash-safe) */
+    }
+    s_nfc_note_ta = NULL;
+    s_nfc_saved_dirty++;
+    nocsif_toast(cleared ? "note cleared" : "note saved");
+    nfc_saved_back_to_list();
+}
+static void nfc_saved_note_cb(lv_event_t *e)
+{
+    (void)e;
+    int idx = s_nfc_saved_sel;
+    if (idx < 0 || idx >= NFC_SAVED_MAX || !s_nfc_saved[idx].used) return;
+
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("Note", s_nfc_saved[idx].name, &content);
+    lv_obj_set_style_pad_hor(content, 26, 0);
+
+    lv_obj_t *hint = lv_label_create(content);
+    lv_label_set_text(hint, "a short note kept with this tag. clear the field to remove it.");
+    nocsif_label_font_scaled(hint, &nocsif_mono_12);
+    lv_obj_set_style_text_color(hint, NOCSIF_STEEL, 0);
+    lv_label_set_long_mode(hint, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(hint, lv_pct(100));
+    lv_obj_set_style_pad_bottom(hint, 8, 0);
+
+    lv_obj_t *ta = lv_textarea_create(content);
+    lv_textarea_set_one_line(ta, true);
+    lv_textarea_set_placeholder_text(ta, "e.g. back door fob");
+    if (s_nfc_saved[idx].note[0]) lv_textarea_set_text(ta, s_nfc_saved[idx].note);
+    lv_obj_set_width(ta, lv_pct(100));
+    lv_obj_set_style_bg_color(ta, NOCSIF_PIT, 0);
+    lv_obj_set_style_bg_opa(ta, LV_OPA_COVER, 0);
+    lv_obj_set_style_text_color(ta, NOCSIF_BONE, 0);
+    lv_obj_add_style(ta, &nocsif_style_row_name, 0);
+    lv_obj_set_style_border_color(ta, NOCSIF_EDGE2, 0);
+    lv_obj_set_style_border_width(ta, 1, 0);
+    lv_obj_set_style_radius(ta, 6, 0);
+    lv_obj_set_style_bg_color(ta, NOCSIF_VIOLET, LV_PART_CURSOR);
+    s_nfc_note_ta = ta;
+
+    nocsif_kb_attach(scr, ta, NOCSIF_KB_TEXT);       /* full keyboard; its map stays in the font glyph set */
+    nocsif_kb_action(scr, "Save", nfc_saved_note_commit_cb, NULL);
+    nocsif_nav_push(scr);
+}
+
+/* SV12 folder assignment removed from the UI — the stored folder field stays reserved on the
+ * record (preserved on load/round-trip, never surfaced or written from here). */
 static lv_obj_t *build_nfc_saved_detail(int idx)
 {
     if (idx < 0 || idx >= NFC_SAVED_MAX || !s_nfc_saved[idx].used) return NULL;
@@ -19390,8 +20039,11 @@ static lv_obj_t *build_nfc_saved_detail(int idx)
     if (sp->has_gps) {
         char loc[40];
         snprintf(loc, sizeof loc, "%.5f, %.5f", sp->lat_deg, sp->lon_deg);
-        nr_field(content, "Location", loc);
+        nr_field(content, "GPS", loc);
     }
+
+    /* SV5 note (wraps; shown only when set). */
+    if (s_nfc_saved[idx].note[0]) nr_field(content, "Note", s_nfc_saved[idx].note);
 
     /* SV9 — reload the retained raw image from /sd/nfc/<id>.bin and show its tap-to-hex memory map. */
     if (s_nfc_saved[idx].dump_len > 0) {
@@ -19444,8 +20096,10 @@ static lv_obj_t *build_nfc_saved_detail(int idx)
     wifi_menu_row(content, "Dictionary check", NOCSIF_WHITE, ">", NULL, nfc_saved_dict_cb,    NULL);
     wifi_menu_row(content, "Export .nfc",      NOCSIF_WHITE, ">", NULL, nfc_saved_export_cb,  NULL);
     wifi_menu_row(content, "Share",            NOCSIF_WHITE, ">", NULL, nfc_saved_share_cb,   NULL);
-    wifi_menu_row(content, "Location",         NOCSIF_WHITE,
+    wifi_menu_row(content, "GPS",              NOCSIF_WHITE,
                   s_nfc_saved[idx].stamp.has_gps ? "set" : "add", NULL, nfc_saved_location_cb, NULL);
+    wifi_menu_row(content, "Note",             NOCSIF_WHITE,
+                  s_nfc_saved[idx].note[0] ? "edit" : "add", NULL, nfc_saved_note_cb, NULL);
     wifi_menu_row(content, "Rename",           NOCSIF_WHITE, ">", NULL, nfc_saved_rename_cb,  NULL);
     wifi_menu_row(content, "Delete",           lv_color_hex(0xB06A6A), NULL, NULL, nfc_saved_delete_cb, NULL);
     return scr;
@@ -21121,13 +21775,13 @@ static void tap_tick(lv_timer_t *t)
                 bool ok = nocsif_nfc_bind_fire(bi);
                 snprintf(buf, sizeof buf, "%s \"%.20s\"%s",
                          b.kind == NOCSIF_NFC_BIND_MACRO ? "Running" : "Typing",
-                         b.label[0] ? b.label : "binding", ok ? "" : " (HID not ready)");
+                         b.label[0] ? b.label : "linked tag", ok ? "" : " (HID not ready)");
                 lv_label_set_text(s_tap_status, buf);
                 lv_obj_set_style_text_color(s_tap_status, ok ? NOCSIF_VIOLET : NOCSIF_GOLD, 0);
             } else {
                 char uid[24];
                 tap_uid_hex(in->uid, in->uid_len, uid, sizeof uid);
-                snprintf(buf, sizeof buf, "Tag %s is not bound", uid[0] ? uid : "?");
+                snprintf(buf, sizeof buf, "Tag %s isn't linked to an action", uid[0] ? uid : "?");
                 lv_label_set_text(s_tap_status, buf);
                 lv_obj_set_style_text_color(s_tap_status, NOCSIF_GOLD, 0);
             }
@@ -21141,7 +21795,7 @@ static void tap_tick(lv_timer_t *t)
     s_tap_shown = st;
     switch (st) {
         case NOCSIF_NFC_SCAN_WAITING:
-            lv_label_set_text(s_tap_status, "Present a bound tag\xE2\x80\xA6");
+            lv_label_set_text(s_tap_status, "Hold a linked tag\xE2\x80\xA6");
             lv_obj_set_style_text_color(s_tap_status, NOCSIF_WHITE, 0); break;
         case NOCSIF_NFC_SCAN_READING:
             lv_label_set_text(s_tap_status, "Reading\xE2\x80\xA6");
@@ -21159,18 +21813,30 @@ static lv_obj_t *build_nfc_tap(void)
     nocsif_nfc_init();
     nocsif_nfc_fusion_init();
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Tap Actions", "tap a bound tag to run it", &content);
+    lv_obj_t *scr = nocsif_screen_scaffold("Tap Actions", "hold a linked tag to run its action", &content);
     lv_obj_set_style_pad_hor(content, 26, 0);
 
+    /* Plain-language explainer: the owner reported not understanding "tap actions" / "bound tag". */
+    lv_obj_t *intro = lv_label_create(content);
+    lv_label_set_text(intro, "Link a saved NFC tag to an action, then hold it to the watch to run it "
+                             "\xE2\x80\x94 type a saved password or login, or play a macro over USB / BLE. "
+                             "\"Linked\" just means the watch remembers which action a tag's ID runs. "
+                             "Your own credentials only.");
+    nocsif_label_font_scaled(intro, &nocsif_mono_11);
+    lv_obj_set_style_text_color(intro, NOCSIF_STEEL, 0);
+    lv_label_set_long_mode(intro, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(intro, lv_pct(100));
+    lv_obj_set_style_pad_bottom(intro, 10, 0);
+
     s_tap_status = lv_label_create(content);
-    lv_label_set_text(s_tap_status, "Present a bound tag\xE2\x80\xA6");
+    lv_label_set_text(s_tap_status, "Hold a linked tag\xE2\x80\xA6");
     nocsif_label_font_scaled(s_tap_status, &nocsif_mono_13);
     lv_obj_set_style_text_color(s_tap_status, NOCSIF_WHITE, 0);
     lv_label_set_long_mode(s_tap_status, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(s_tap_status, lv_pct(100));
     lv_obj_set_style_pad_bottom(s_tap_status, 8, 0);
 
-    wifi_menu_row(content, "Add binding", NOCSIF_VIOLET, NULL, NULL, tap_add_cb, NULL);
+    wifi_menu_row(content, "Link a tag", NOCSIF_VIOLET, NULL, NULL, tap_add_cb, NULL);
 
     int n = nocsif_nfc_bind_count();
     for (int i = 0; i < n; i++) {
@@ -21179,13 +21845,14 @@ static lv_obj_t *build_nfc_tap(void)
         char tag[20];
         snprintf(tag, sizeof tag, "%s \xC2\xB7 %s", tap_kind_str(b.kind), tap_sink_str(b.sink));
         char nm[32];
-        snprintf(nm, sizeof nm, "%.24s", b.label[0] ? b.label : "binding");
+        snprintf(nm, sizeof nm, "%.24s", b.label[0] ? b.label : "linked tag");
         wifi_menu_row(content, nm, NOCSIF_WHITE, tag, NULL, tap_edit_cb, (void *)(intptr_t)i);
     }
     if (n == 0) {
         lv_obj_t *note = lv_label_create(content);
-        lv_label_set_text(note, "No bindings yet. Add one, present its tag, and a read types your "
-                                "credential or runs a macro over USB / BLE HID. Your own credentials.");
+        lv_label_set_text(note, "No tags linked yet. Tap \"Link a tag\", hold the tag to scan its ID, "
+                                "choose what it should do, and save. After that, holding that tag here "
+                                "runs the action. Your own credentials.");
         nocsif_label_font_scaled(note, &nocsif_mono_11);
         lv_obj_set_style_text_color(note, NOCSIF_STEEL, 0);
         lv_obj_set_style_pad_top(note, 8, 0);
@@ -21235,14 +21902,14 @@ static void tcfg_save_cb(lv_event_t *e)
         tap_uid_hex(s_tapb.uid, s_tapb.uid_len, uid, sizeof uid);
         snprintf(s_tapb.label, sizeof s_tapb.label, "%.10s", uid[0] ? uid : "tag");
     }
-    if (nocsif_nfc_bind_put(&s_tapb) < 0) { nocsif_toast("Set the action data first (and a UID)"); return; }
-    nocsif_toast("Binding saved");
+    if (nocsif_nfc_bind_put(&s_tapb) < 0) { nocsif_toast("Scan a tag and set what it should do first"); return; }
+    nocsif_toast("Tag linked");
     nocsif_nav_back();
 }
 static void tcfg_delete_cb(lv_event_t *e)
 {
     (void)e;
-    if (s_tap_edit_idx >= 0) { nocsif_nfc_bind_remove(s_tap_edit_idx); nocsif_toast("Binding removed"); }
+    if (s_tap_edit_idx >= 0) { nocsif_nfc_bind_remove(s_tap_edit_idx); nocsif_toast("Tag unlinked"); }
     nocsif_nav_back();
 }
 static void tcfg_fill(lv_obj_t *body)    /* phase B — the config rows */
@@ -21263,9 +21930,9 @@ static void tcfg_fill(lv_obj_t *body)    /* phase B — the config rows */
         snprintf(d, sizeof d, "%.24s", s_tapb.data[0] ? s_tapb.data : "(not set)");
         wifi_menu_row(body, "Set data", NOCSIF_WHITE, d, &s_tcfgv->data, tcfg_data_cb, NULL);
     }
-    wifi_menu_row(body, "Save binding", NOCSIF_VIOLET, NULL, NULL, tcfg_save_cb, NULL);
+    wifi_menu_row(body, "Save", NOCSIF_VIOLET, NULL, NULL, tcfg_save_cb, NULL);
     if (s_tap_edit_idx >= 0)
-        wifi_menu_row(body, "Delete binding", NOCSIF_GOLD, NULL, NULL, tcfg_delete_cb, NULL);
+        wifi_menu_row(body, "Unlink this tag", NOCSIF_GOLD, NULL, NULL, tcfg_delete_cb, NULL);
 
     lv_obj_t *note = lv_label_create(body);
     lv_label_set_text(note, "credential = text typed over HID (Enter optional) \xC2\xB7 macro = a .txt "
@@ -21315,7 +21982,7 @@ static lv_obj_t *nfc_tap_cfg_app_enter(void *arg)
     nocsif_nfc_init();
     nocsif_nfc_fusion_init();
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold(s_tap_edit_idx >= 0 ? "Edit Binding" : "New Binding", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(s_tap_edit_idx >= 0 ? "Edit Linked Tag" : "Link a Tag", NULL, &content);
     lv_obj_set_style_pad_hor(content, 26, 0);
 
     s_tcfgv->scanlbl = lv_label_create(content);
@@ -21338,7 +22005,7 @@ static lv_obj_t *nfc_tap_cfg_app_enter(void *arg)
         lv_obj_add_flag(s_tcfgv->scanlbl, LV_OBJ_FLAG_HIDDEN);     /* UID already known — go straight to config */
         tcfg_fill(s_tcfgv->body);
     } else {
-        lv_label_set_text(s_tcfgv->scanlbl, "Present the tag to bind\xE2\x80\xA6");
+        lv_label_set_text(s_tcfgv->scanlbl, "Hold the tag you want to link\xE2\x80\xA6");
         s_tcfgv->timer = lv_timer_create(tcfg_tick, 150, NULL);
         lv_obj_add_event_cb(scr, tcfg_deleted_cb, LV_EVENT_DELETE, s_tcfgv->timer);
         nocsif_nfc_scan_start();
@@ -21348,7 +22015,7 @@ static lv_obj_t *nfc_tap_cfg_app_enter(void *arg)
     return scr;
 }
 static const nocsif_app_desc_t k_app_nfc_tap_cfg = {
-    .id = "nfc.tap.cfg", .title = "Binding", .icon = NOCSIF_ICON_USB,
+    .id = "nfc.tap.cfg", .title = "Linked Tag", .icon = NOCSIF_ICON_USB,
     .enter = nfc_tap_cfg_app_enter, .state_size = sizeof(tcfgscr_t), .state = (void **)&s_tcfgv,
 };
 
@@ -21404,12 +22071,52 @@ static const rowspec_t k_nfc_tools_rows[] = {
         { "nfc.keydict",     "Key Dictionary",NOCSIF_ICON_KEY,   NULL, NOCSIF_TAG_NONE },
         { "nfc.probe",       "Material Probe",NOCSIF_ICON_MON,   NULL, NOCSIF_TAG_NONE },
 };
+/* #3 — Copy / Magic live here (NFC Tools), not on the Read result, and clone the LAST-READ tag as the
+ * source. Routing mirrors the saved-tag Clone / Copy-to-magic (nfc_saved_clone_cb): a Classic clone
+ * takes the magic block-0 path (the generic editor can't rewrite the UID); T2T / NFC-V duplicate
+ * through the write editor. "Copy to magic tag" always goes to the magic (UID-changeable) screen. */
+static bool nfc_tools_last(const nocsif_nfc_info_t **out)
+{
+    const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
+    if (!in || !in->present) { nocsif_toast("read a tag first"); return false; }
+    if (out) *out = in;
+    return true;
+}
+static void nfc_tools_copy_cb(lv_event_t *e)
+{
+    (void)e;
+    const nocsif_nfc_info_t *in = NULL;
+    if (!nfc_tools_last(&in)) return;
+    if (!nfc_stage_src(in)) return;
+    bool classic = (in->family == NOCSIF_NFC_FAM_A && in->has_atqa_sak &&
+                    !(in->sak & 0x20U) && (in->sak & 0x08U));
+    if (classic) { app_drill("nfc.magic"); return; }
+    lv_obj_t *root = nocsif_app_open(&k_app_nfc_write, NULL);
+    if (root) nocsif_nav_push(root);
+}
+static void nfc_tools_magic_cb(lv_event_t *e)
+{
+    (void)e;
+    const nocsif_nfc_info_t *in = NULL;
+    if (!nfc_tools_last(&in)) return;
+    if (!nfc_stage_src(in)) return;
+    app_drill("nfc.magic");
+}
 static lv_obj_t *build_nfc_tools(void)
 {
     lv_obj_t *content;
     lv_obj_t *scr = nocsif_screen_scaffold("NFC Tools", NULL, &content);
     lv_obj_t *list = nocsif_menu_list(content);
     ROWS(list, k_nfc_tools_rows);
+    /* #3 — icon'd action rows (not app-id drills) so the last-read tag is staged before navigating. */
+    lv_obj_t *cp = nocsif_menu_add_row(list, NOCSIF_ICON_NFC, "Copy last-read tag", NULL, NULL,
+                                       NOCSIF_TAG_NONE, false, NULL);
+    lv_obj_add_flag(cp, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(cp, nfc_tools_copy_cb, LV_EVENT_CLICKED, NULL);
+    lv_obj_t *mg = nocsif_menu_add_row(list, NOCSIF_ICON_NFC, "Copy to magic tag", NULL, NULL,
+                                       NOCSIF_TAG_NONE, false, NULL);
+    lv_obj_add_flag(mg, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_add_event_cb(mg, nfc_tools_magic_cb, LV_EVENT_CLICKED, NULL);
     return scr;
 }
 
@@ -21539,6 +22246,20 @@ static void kd_import_cb(lv_event_t *e)
     nocsif_toast(msg);
     kd_refresh();
 }
+/* Reload-as-REPLACE from the hand-editable mirror: the list becomes exactly custom.dic, so a key the
+ * owner deleted from the file is dropped (import only merges NEW keys in). -1 = no card / no file. */
+static void kd_reload_cb(lv_event_t *e)
+{
+    (void)e;
+    int scanned = 0;
+    int n = nocsif_keydict_reload_sd(&scanned);
+    char msg[80];
+    if (n < 0) snprintf(msg, sizeof msg, "no custom.dic on the card " NOCSIF_DOT " keys unchanged");
+    else       snprintf(msg, sizeof msg, "reloaded %d key%s from custom.dic (%d in file)",
+                        n, n == 1 ? "" : "s", scanned);
+    nocsif_toast(msg);
+    kd_refresh();
+}
 static void kd_clear_do_cb(lv_event_t *e)
 {
     (void)e;
@@ -21586,12 +22307,28 @@ static void kd_populate(lv_obj_t *body)
     nocsif_label_font_scaled(counts, &nocsif_mono_12);
     lv_obj_set_style_text_color(counts, NOCSIF_GOLD, 0);
     lv_obj_set_style_pad_top(counts, 4, 0);
-    lv_obj_set_style_pad_bottom(counts, 6, 0);
+    lv_obj_set_style_pad_bottom(counts, 2, 0);
+
+    /* Built-in tier sizes (flash-const; always present regardless of mode) so the owner can see what the
+     * dictionary holds. The big tier is for the explicit "Recover keys" action only, not the per-tap read. */
+    char tiers[104];
+    snprintf(tiers, sizeof tiers,
+             "Built-in: %d standard " NOCSIF_DOT " +%d extended " NOCSIF_DOT " +%d big (recovery only)",
+             nocsif_keydict_std_count(), nocsif_keydict_ext_count(), nocsif_keydict_big_count());
+    lv_obj_t *tlbl = lv_label_create(body);
+    lv_label_set_text(tlbl, tiers);
+    nocsif_label_font_scaled(tlbl, &nocsif_mono_11);
+    lv_obj_set_style_text_color(tlbl, NOCSIF_STEEL, 0);
+    lv_label_set_long_mode(tlbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(tlbl, lv_pct(100));
+    lv_obj_set_style_pad_bottom(tlbl, 6, 0);
 
     lv_obj_t *note = lv_label_create(body);
-    lv_label_set_text(note, "Standard + extended are built in; custom keys you add lead the active set "
-                            "(and are the whole set in Custom mode). Off skips the dictionary attack. "
-                            "Changes persist to NVS and mirror to " NOCSIF_KEYDICT_DIR "/custom.dic.");
+    lv_label_set_text(note, "Standard + extended are built in; custom keys you add (or that key recovery "
+                            "finds) lead the active set, and are the whole set in Custom mode. Off skips "
+                            "the dictionary attack. Custom keys mirror to " NOCSIF_KEYDICT_DIR "/custom.dic "
+                            "\xE2\x80\x94 hand-edit it over USB File Share, then Import to add new keys or "
+                            "Reload to make the list match the file (dropping any you deleted).");
     nocsif_label_font_scaled(note, &nocsif_mono_11);
     lv_obj_set_style_text_color(note, NOCSIF_STEEL, 0);
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
@@ -21599,7 +22336,8 @@ static void kd_populate(lv_obj_t *body)
     lv_obj_set_style_pad_bottom(note, 8, 0);
 
     wifi_menu_row(body, "Add a key", NOCSIF_WHITE, NULL, NULL, kd_add_cb, NULL);
-    wifi_menu_row(body, "Import .dic from SD", NOCSIF_WHITE, NULL, NULL, kd_import_cb, NULL);
+    wifi_menu_row(body, "Import .dic from SD (merge)", NOCSIF_WHITE, NULL, NULL, kd_import_cb, NULL);
+    wifi_menu_row(body, "Reload custom.dic (replace)", NOCSIF_WHITE, NULL, NULL, kd_reload_cb, NULL);
 
     int nc = nocsif_keydict_custom_count();
     char hdr[48];
@@ -25991,12 +26729,23 @@ static lv_obj_t *tools_btn(lv_obj_t *parent, const char *text, lv_color_t bg, lv
     return l;
 }
 
-/* ==== M11 C1.1: Stopwatch (timers.stopwatch) ==== *
- * Monotonic, via esp_timer. State is module-global, so the stopwatch keeps
- * running when you leave the screen — elapsed time is computed from the
- * stored start/accum, so re-entering shows the correct time; the lv_timer
- * only drives the display while the screen is actually open. Start toggles
- * to Stop, then Resume; Lap works while running, Reset while stopped. */
+/* Full-width action button — for a label that would clip in the fixed 132px tools_btn grid
+ * ("Capture from reader", "Recover keys 12/16"). In the ROW_WRAP action row it takes its own
+ * line below the standard buttons, so the label always has room (structural, not eyeballed). */
+static lv_obj_t *tools_btn_wide(lv_obj_t *parent, const char *text, lv_color_t bg, lv_event_cb_t cb)
+{
+    lv_obj_t *l = tools_btn(parent, text, bg, cb);
+    lv_obj_t *b = lv_obj_get_parent(l);
+    lv_obj_set_width(b, lv_pct(100));
+    lv_obj_set_height(b, 48);
+    return l;
+}
+
+/* ==== M11 C1·1 — Stopwatch (timers.stopwatch) ================================ *
+ * Monotonic (esp_timer). State is module-global so the stopwatch KEEPS RUNNING when you leave the
+ * screen — elapsed is computed from the stored start/accum, so re-entering shows the right time; the
+ * lv_timer only drives the display while the screen is open. Start↔Stop(Resume); Lap while running,
+ * Reset while stopped. */
 #define SW_MAX_LAPS 30
 static bool      s_sw_running;
 static int64_t   s_sw_start_us;         /* the start of the current run */
@@ -32771,8 +33520,8 @@ static lv_obj_t *build_mic(void)
     lv_obj_set_style_bg_color(s_mic_fill, NOCSIF_VIOLET, 0);
     lv_obj_clear_flag(s_mic_fill, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* the sensitivity control: tap to cycle Low/Med/High/Max, with the bar reacting live */
-    lv_obj_t *slist = nocsif_menu_list(content);
+    /* Sensitivity control (tap to cycle Low/Med/High/Max — the bar reacts live). */
+    lv_obj_t *slist = nocsif_menu_list_fit(content);   /* content is pad_hor-inset: fit so the right tag stays on-glass */
     add_config_row(slist, NOCSIF_ICON_MIC, "Sensitivity", mic_sens_tag, mic_sens_click_cb);
 
     lv_obj_t *note = lv_label_create(content);
@@ -33048,7 +33797,7 @@ static lv_obj_t *voice_enter(void *arg)
 
     lv_obj_t *content;
     lv_obj_t *scr = nocsif_screen_scaffold("Voice Memos", "record " NOCSIF_DOT " play", &content);
-    lv_obj_set_style_pad_hor(content, 20, 0);
+    lv_obj_set_style_pad_hor(content, NOCSIF_CONTENT_INSET, 0);   /* was a stray 20; align to the shared corner-safe inset */
 
     if (!nocsif_mic_available()) {
         lv_obj_t *na = lv_label_create(content);
@@ -33136,7 +33885,7 @@ static lv_obj_t *voice_enter(void *arg)
     lv_obj_set_style_text_color(hdr, NOCSIF_STEEL, 0);
     lv_obj_set_style_pad_top(hdr, 16, 0);
 
-    s_vm->list = nocsif_menu_list(content);
+    s_vm->list = nocsif_menu_list_fit(content);   /* content is pad_hor-inset: fit so memo rows stay off the right corner */
     for (int i = 0; i < n; i++) voice_add_row(s_vm->list, names[i]);
     if (n == 0) {
         lv_obj_t *empty = lv_label_create(s_vm->list);

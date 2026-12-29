@@ -36,6 +36,8 @@ extern "C" {
 #define NOCSIF_NFC_STORE_MAX       16      /* saved-tag slots (matches the old session-RAM cap)        */
 #define NOCSIF_NFC_STORE_DUMP_MAX  4096    /* raw dump cap (matches nfc.cpp s_dump_cap)                */
 #define NOCSIF_NFC_STORE_NAME_MAX  24      /* user name incl. NUL                                      */
+#define NOCSIF_NFC_STORE_NOTE_MAX  64      /* SV5 owner note incl. NUL                                 */
+#define NOCSIF_NFC_STORE_FOLDER_MAX 20     /* SV12 folder/label incl. NUL ("" = unfiled)               */
 #define NOCSIF_NFC_STORE_WHEN_MAX  40      /* RTC date+clock stamp incl. NUL                           */
 #define NOCSIF_NFC_STORE_DIR       "/sd/nfc"
 #define NOCSIF_NFC_STORE_FNAME_MAX 64      /* a basename like "3.nfc" incl. NUL                        */
@@ -54,6 +56,8 @@ typedef enum {
 typedef struct {
     uint8_t           id;                              /* slot == filename stem; NO_ID on a fresh add  */
     char              name[NOCSIF_NFC_STORE_NAME_MAX];
+    char              note[NOCSIF_NFC_STORE_NOTE_MAX];     /* SV5  owner note (may be empty)           */
+    char              folder[NOCSIF_NFC_STORE_FOLDER_MAX]; /* SV12 folder/label ("" = unfiled)         */
     nocsif_nfc_info_t info;
     uint16_t          emulated;                        /* SV15 ×emulated counter                       */
     uint8_t           source;                          /* nocsif_nfc_src_t                             */

@@ -123,14 +123,31 @@ void nocsif_nav_pop_to(lv_obj_t *root);
  * (a single list) and/or nocsif_band() (a labelled group, for Home). May be NULL. */
 lv_obj_t *nocsif_screen_scaffold(const char *title, const char *caption, lv_obj_t **content_out);
 
-/* Adds an inset menu list (a flex column with a 26px inset and no dividers of its
- * own) to a scaffold's content container. Append rows to it with
- * nocsif_menu_add_row(). Returns the list object. */
+/* Rounded-corner-safe horizontal content inset (docs/ORGANIZATION.md "Corner-safe
+ * horizontal content inset (26)"; [[gotcha-rounded-corner-safe-zone]]). The single source
+ * of truth for the inset that keeps content off the physically-clipped side arcs. Used by
+ * the scaffold caption, nocsif_menu_list(), and every screen that pads its own content
+ * (pad_hor NOCSIF_CONTENT_INSET). A padded content must NOT then drop in nocsif_menu_list()
+ * — that list hard-sizes itself to the full panel width and self-insets, so inside a padded
+ * parent it overflows the right corner; use nocsif_menu_list_fit() there instead. */
+#define NOCSIF_CONTENT_INSET  26
+
+/* Add an inset menu list (flex column, NOCSIF_CONTENT_INSET inset, no dividers of its own) to
+ * a scaffold content container; append rows to it with nocsif_menu_add_row(). Returns the list.
+ * The list is sized to the full panel width and self-insets, so it is correct ONLY inside an
+ * UNpadded, full-width content column (the common case). For a content that already carries its
+ * own horizontal inset (pad_hor), use nocsif_menu_list_fit(). */
 lv_obj_t *nocsif_menu_list(lv_obj_t *content);
 
-/* Adds a band heading (mono caps text, ash color, trailing hairline — matching the
- * mockup's .band) to a scaffold's content container, placed above the list it
- * labels (Home's operations/watch/system groupings use this). */
+/* Like nocsif_menu_list(), but the list fits whatever parent it is dropped into (width 100%,
+ * no self-inset). Use it for a menu list inside a content column that ALREADY carries the
+ * corner-safe horizontal inset (pad_hor NOCSIF_CONTENT_INSET) or inside any narrowed sub-box:
+ * it never overflows the parent, so right-side row accessories stay off the rounded corner.
+ * (nocsif_menu_list() would overflow such a parent by hard-sizing to the full panel width.) */
+lv_obj_t *nocsif_menu_list_fit(lv_obj_t *content);
+
+/* Add a band heading (mono caps, ash, trailing hairline — mockup .band) to a scaffold
+ * content container, above the list it labels (Home's operations/watch/system groups). */
 void nocsif_band(lv_obj_t *content, const char *text);
 
 /* ---- live-data hook (UI-shell P4) ---- *

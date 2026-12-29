@@ -64,6 +64,11 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # NFC (ST25R3916 / RFAL) worker + UI glue. C++ (drives the 'rfal'
                             # component's classes); its public API is extern "C".
                             "nfc.cpp"
+                            # UL — MIFARE Ultralight / NTAG21x parallel path: GET_VERSION/SAK family
+                            # detection, full page dump, PWD_AUTH (0x1B) password recovery (dictionary +
+                            # bounded brute, captures the PACK) and the EEPROM tear-off (write-interrupt).
+                            # Hardware-agnostic (ops vtable); nfc.cpp supplies the transceive + tear.
+                            "nfc_ul.c"
                             # WR5/6/7/8/19 — NDEF record composition (URI / Text / Wi-Fi / Bluetooth
                             # OOB / vCard / email / phone / geo). Pure byte assembly, no platform
                             # deps; the compose UI builds, nfc.cpp wraps + writes + verifies.
@@ -71,6 +76,18 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # NFC TL2 / mfkey32 P3 — on-watch MIFARE Classic sector-key recovery
                             # (compact crapto1). Pure computation, PSRAM scratch; nfc.cpp drives it.
                             "mfkey32.c"
+                            # Fudan FM11RF08S / FM11RF08 backdoor-auth dump + static-nested real-key
+                            # recovery. Pure C orchestration; reuses nocsif_nested_solve (mfkey32.c);
+                            # RF driven through extern "C" shims in nfc.cpp. No new CRYPTO1 math.
+                            "nfc_fm11rf08s.c"
+                            # TL16 — darkside card-only key recovery: crapto1 lfsr_common_prefix
+                            # solver for the NACK-parity oracle (Courtois dark-side-of-PRNG).
+                            # Pure computation, PSRAM scratch; nfc.cpp drives the RF collection.
+                            "nfc_darkside.c"
+                            # NFC TL5 — hardnested nonce COLLECTION + Proxmark3 nonce-file serialization
+                            # (hardened cards; the ciphertext-only recovery runs OFF-watch on a PC/pm3).
+                            # Pure data/format, no CRYPTO1 math; nfc.cpp drives the RF capture into it.
+                            "nfc_hardnested_collect.c"
                             # PC1/PC2/PC7 — iCLASS / PicoPass crypto (iClass CRC + hash0 key
                             # diversification + reader MAC + self-contained single-DES). Pure C,
                             # extern "C" API consumed by nfc.cpp.
@@ -84,6 +101,14 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # an /sd/nfc/keys/custom.dic mirror. nfc.cpp's dictionary attack + nested /
                             # autopwn anchor search query the active set (classic_find_key).
                             "keydict.c"
+                            # T4 — Saflok / dormakaba MIFARE Classic 1K supported-card decoder: UID->key
+                            # KDF + record decrypt/unshuffle + field parse. Pure computation (no RF/flash);
+                            # nfc.cpp derives the sector-0 key, reads the record, and drives this decode.
+                            "saflok.c"
+                            # #5 — supported-cards framework: pure detector chain that names the card
+                            # SYSTEM (hotel / access / MAD / payment) for the read-result headline.
+                            # Leaf module (no RF/flash); add new per-system parsers here + to the chain.
+                            "nfc_cards.c"
                             # J2-J5 — NFC fusion features: tap-to-type credential (J2) + tap-to-fire
                             # macro deck (J3) over HID, out-of-band Wi-Fi/BT handover decode (J4), and a
                             # bounded geo+time access-audit log (J5). Bind table via nfc_store's NVS kv;

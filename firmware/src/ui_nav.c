@@ -37,39 +37,32 @@
 
 static const char *TAG = "ui_nav";
 
-#define NAV_STACK_MAX   8               /* Home plus its drilldowns; boot heap is roughly 8.5 MB, so this is cheap */
-#define HEADER_INSET    20              /* inset of the dashed rule from each edge (spec section 4) */
-#define LIST_INSET      26              /* horizontal safe inset for list content (spec section 4) */
-/* Header content sits in the top row, inside the arcs of the rounded glass corners
- * — the normal 24-26px safe inset isn't enough there. On-device testing showed the
- * title's top edge, the clock/battery, and the back arrow all getting clipped by the
- * physical curve. So header content is pushed further in and down to clear a roughly
- * 56px corner radius (matching the mockup's .screen border-radius). */
-/* Corner clearance rationale: the physical panel clips a roughly 56px rounded
- * corner (matching the mockup's .screen border-radius, and clipping noticeably more
- * than the software CORNER_R=40 mask does). The header's corner-adjacent elements —
- * the top-left back arrow and the top-right battery — sit right at these insets, so
- * anything less than a full corner radius still nips them (the battery was still
- * getting clipped even at 48/42). Both dimensions get a full corner-radius worth of
- * clearance so the whole corner cluster clears the arc. This applies to every
- * screen's header. See docs/LESSONS.md for the rounded-corner clipping writeup. */
-#define HEADER_HINSET   56              /* header horizontal inset; must be at least the corner radius */
-#define HEADER_TOP_PAD  56              /* header top padding, enough to clear the corner arc */
-#define ROW_MIN_H       44              /* the minimum tap target size (spec section 4) */
-#define ROW_VPAD        15              /* row vertical padding, matching the mockup's .row 15px */
-#define ROW_ICON_GAP    16              /* gap between a row's icon and its name (spec section 4) */
-#define ROW_ICON_W      24              /* fixed width of the icon column, so names all line up */
-/* Directional slide duration (spec section 5). Currently 0, disabling the
- * animation entirely as a jank fix: a full-screen frame takes roughly 105ms to
- * composite (about 8-9 fps, bound by re-blitting the orrery — measured
- * 2026-08-12), and slide_in pre-sets the root to its dimmed, offset starting state
- * before loading it, so the very first rendered frame always shows that
- * dim/offset state for one ~105ms frame before snapping into place — which reads
- * as a laggy fade-in no matter how short the animation duration is set to. So for
- * now the animation is skipped entirely and each screen loads already at rest, at
- * full opacity. Re-enable this with a value above 0 once a background rework
- * raises the full-frame rate enough for a slide to actually look smooth instead of
- * stepping. Safe to tune on-device. */
+#define NAV_STACK_MAX   8               /* Home + drilldowns; boot heap is ~8.5 MB */
+#define HEADER_INSET    20              /* dashed rule inset each side (spec §4)   */
+#define LIST_INSET      NOCSIF_CONTENT_INSET   /* list horizontal safe inset (spec §4; shared token) */
+/* Header content sits at the TOP row, inside the rounded-glass corner arcs — the
+ * 24-26px safe inset isn't enough there (on-device: the title's top, clock/battery,
+ * and back arrow were clipped by the physical curve). Push header content further in
+ * and down so it clears a ~56px corner radius (mockup .screen border-radius). */
+/* Corner clearance: the physical panel clips a ~56px rounded corner (mockup .screen border-radius,
+ * and it clips a touch MORE than the software CORNER_R=40 mask). The header's corner elements — the
+ * top-left back arrow and the top-RIGHT battery — sit exactly at these insets, so anything short of
+ * the corner radius nips them (the battery was still clipped at 48/42). Give both a full corner-
+ * radius of clearance so the corner cluster clears the arc. Applies to every screen's header.
+ * See docs/LESSONS.md (rounded-corner clip). */
+#define HEADER_HINSET   56              /* header horizontal inset (>= corner radius) */
+#define HEADER_TOP_PAD  56              /* header top pad (clear the corner arc)      */
+#define ROW_MIN_H       44              /* min tap target (spec §4)                */
+#define ROW_VPAD        15              /* row vertical padding (mockup .row 15px) */
+#define ROW_ICON_GAP    16              /* icon->name gap (spec §4)                */
+#define ROW_ICON_W      24              /* fixed icon column width (name alignment)*/
+/* Directional slide (spec §5). 0 = DISABLED (jank fix): a full-screen frame composites in
+ * ~105 ms (~8-9 fps, orrery re-blit bound — measured 2026-08-12), and slide_in pre-sets the
+ * root to its dim+offset START state before load, so the first rendered frame ALWAYS shows
+ * that dim/offset for one ~105 ms frame before snapping — which reads as a laggy fade-in no
+ * matter how short the duration. So we skip the animation and load each screen at rest
+ * (instant, full opacity). Re-enable with a value > 0 once the background rework lifts the
+ * full-frame rate enough for a slide to look smooth rather than step. Tunable on-device. */
 #define NAV_ANIM_MS     0
 /* Slide distance. The design mockup's transition is a subtle directional
  * translate (translateX of about +-26px, plus a fade) — not a full-screen slide.
@@ -813,6 +806,25 @@ lv_obj_t *nocsif_menu_list(lv_obj_t *content)
     lv_obj_add_event_cb(list, menu_overscroll_cb, LV_EVENT_PRESSING,   NULL);
     lv_obj_add_event_cb(list, menu_overscroll_cb, LV_EVENT_RELEASED,   NULL);
     lv_obj_add_event_cb(list, menu_overscroll_cb, LV_EVENT_PRESS_LOST, NULL);
+    return list;
+}
+
+/* A menu list that fits its parent (width 100%, NO self-inset), for a content column that
+ * already carries the corner-safe horizontal inset (pad_hor NOCSIF_CONTENT_INSET) or any
+ * narrowed sub-box. Unlike nocsif_menu_list() — which hard-sizes to the full panel width and
+ * self-insets — this never overflows a padded/narrowed parent, so right-side row accessories
+ * stay off the rounded corner ([[gotcha-rounded-corner-safe-zone]]). The parent owns the inset
+ * (and the scroll), so this list carries neither its own pads nor the elastic end-tug. */
+lv_obj_t *nocsif_menu_list_fit(lv_obj_t *content)
+{
+    lv_obj_t *list = lv_obj_create(content);
+    lv_obj_remove_style_all(list);
+    lv_obj_set_width(list, lv_pct(100));
+    lv_obj_set_height(list, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(list, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_scrollbar_mode(list, LV_SCROLLBAR_MODE_OFF);
+    lv_obj_remove_flag(list, LV_OBJ_FLAG_SCROLLABLE);   /* the content column owns the scroll */
+    lv_obj_add_flag(list, LV_OBJ_FLAG_GESTURE_BUBBLE);
     return list;
 }
 
