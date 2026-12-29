@@ -1,17 +1,17 @@
 {
-  "version": "4c394cc",
-  "build": "2026-12-23T12:21:14Z",
+  "version": "fe7ec84",
+  "build": "2026-12-29T14:46:46Z",
   "file": "firmware.bin",
-  "size": 3496656,
-  "sha256": "e5e903a71c39167ad9a5049a16a6fe63d3f772550d8a1943bebe0410cbbfb559",
-  "notes": "File Share opens near-instantly (exFAT + read-ahead, real mount progress); Wi-Fi sign-in pages filled on the watch with an https portal to the phone and fixed captive-portal DNS; smoother web remote over the hotspot and faster Home screen; Travel Router headroom readout + tuning; NFC self-test no longer leaves emulation deaf, plus range diagnostics; boot fixes for a stuck I2C bus and pre-NTP RTC time.",
-  "source": "4c394cc",
+  "size": 3566832,
+  "sha256": "4bbf3702fb720cb988d9c5313579ce749dc8452032c353faeb67fece45107eb0",
+  "notes": "NFC key-recovery suite with on-watch recovery and read path, a cleaner recovery flow (wait-for-card, haptic, full-width buttons), an offer to save recovered keys back to a fob, and a fix so a cold tap fills in all sectors again.",
+  "source": "fe7ec84",
   "parts": [
     {
       "file": "bootloader.bin",
       "offset": "0x0",
       "size": 22368,
-      "sha256": "e9df4e251e6f35d0303490b7eb6b0e9ddcc64d75b957d4469b7f002b8f66daee"
+      "sha256": "eaeadd329df08ce313703642b25fac0db76fee9997074fec7fdeece59afb8a26"
     },
     {
       "file": "partitions.bin",
@@ -28,8 +28,8 @@
     {
       "file": "firmware.bin",
       "offset": "0x20000",
-      "size": 3496656,
-      "sha256": "e5e903a71c39167ad9a5049a16a6fe63d3f772550d8a1943bebe0410cbbfb559"
+      "size": 3566832,
+      "sha256": "4bbf3702fb720cb988d9c5313579ce749dc8452032c353faeb67fece45107eb0"
     }
   ]
 }
