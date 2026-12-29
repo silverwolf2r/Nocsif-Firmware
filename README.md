@@ -95,13 +95,13 @@ You can control the watch from your phone through a little webUI companion thing
 
 Performance and Battery Life, NocSif over time associates GPS and Saved Wifi Data along with movement data to selectively turn off and on radios to lengthen battery life and increase performance
 
+NFC Read / Clone / Emulate / Key Recovery (13.56 MHz, ST25R3916) — Read NFC-A tags (UID + type), clone access cards, recover MIFARE Classic keys, and emulate saved cards from the wrist. (Emulation works on-device but is still a little buggy — not yet reliable with every reader / card type.)
+
 For a full list of Current Capabilities there is a current features document. Located Here: [docs/CURRENT-FEATURES.md](docs/CURRENT-FEATURES.md)
 
 ---
 
 ## Future state (planned)
-
-NFC Read / Clone / Emulate — Read NFC-A tags (UID + type), clone access cards, and emulate saved cards from the wrist.
 
 Camera Glasses detection
 

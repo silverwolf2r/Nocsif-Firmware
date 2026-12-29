@@ -304,8 +304,12 @@ companion / monitor features.*
 
 ### NFC (ST25R3916, HF 13.56 MHz)
 - **Read Tag** — one NFC-A discovery cycle reporting UID (+ length) and type via RFAL, driven by a
-  worker task, plus an RF / antenna self-test. Emulate / Key Recovery / NDEF / Saved Cards /
-  Write-Copy are registered stubs for a future release.
+  worker task, plus an RF / antenna self-test.
+- **Clone / Write-Copy, Key Recovery, NDEF, and Saved Cards** — working on-device: read and clone
+  access cards, recover MIFARE Classic keys (dictionary / nested / hardnested / darkside), decode
+  NDEF records, and store saved cards.
+- **Emulate** — present a saved card from the wrist. *Working on-device, with one caveat: emulation
+  is still a little buggy and not yet reliable with every reader / card type.*
 
 ### Connectivity Governor (battery & performance)
 - Radios as activity leases over drivers that stay resident. The Governor learns where your saved
