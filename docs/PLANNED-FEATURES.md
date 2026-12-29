@@ -13,15 +13,9 @@ Payment and smartphone card reading and cloning
 
 Transit card reading and cloning
 
-Standard NFC tag reading and cloning
-
-Vicinity/Asset Tags ISO 15693 tags reading and cloning
-
 e-Passports Modern biometric passports. reading and cloning
 
 Read card info then send data over wifi to server, essentially a payments system thru custom webserver the watch would need wifi for this.
-
-Hotel Keycard reading and cloning
 
 Metal detector thru Near field magnetic interference (can identify ferrous materials and say things like "likely steel or likely copper")
 
