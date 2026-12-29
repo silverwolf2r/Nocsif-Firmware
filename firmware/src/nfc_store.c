@@ -31,9 +31,17 @@ static const char *TAG = "nfcstore";
 #define NS         "nfc"       /* NVS namespace (its own; never shares keys with settings) */
 #define KEY_IDX    "idx"       /* the one packed index blob                                */
 #define IDX_MAGIC  0x4E53u     /* 'N''S' little-endian                                     */
-#define IDX_VER    1
+/* IDX_VER history: v1 = original (no note/folder). v2 (SV5/SV12) appends a per-entry note + folder.
+ * A v1 blob on flash still loads: the init loader parses v1 entries with the frozen nfc_idx_ent_v1_t
+ * layout, defaults note/folder to "", and rewrites the index as v2 once (so the owner's existing saved
+ * tags, Wi-Fi/bonds-adjacent in the same 24 KB nvs, are NEVER dropped on the upgrade). */
+#define IDX_VER    2
+#define IDX_VER_V1 1           /* legacy on-flash layout handled by nfc_idx_ent_v1_t                */
 
-/* ---- compact on-flash entry (packed; internal format, same MCU/compiler both ends) ---------- */
+/* ---- compact on-flash entry (packed; internal format, same MCU/compiler both ends) ----------
+ * v2 (SV5/SV12) == the original v1 fields with `note` + `folder` APPENDED at the tail. Keeping the
+ * common prefix byte-identical to v1 lets the upgrade copy the shared fields field-by-field (see
+ * ent_v1_upgrade); the two new fields default to "" for a tag saved before the bump. */
 typedef struct __attribute__((packed)) {
     uint8_t  used;
     uint8_t  id;
@@ -64,7 +72,53 @@ typedef struct __attribute__((packed)) {
     double   lat_deg;
     double   lon_deg;
     uint32_t dump_len;
+    char     note[NOCSIF_NFC_STORE_NOTE_MAX];      /* 64 — SV5  (v2+)   */
+    char     folder[NOCSIF_NFC_STORE_FOLDER_MAX];  /* 20 — SV12 (v2+)   */
 } nfc_idx_ent_t;
+
+/* FROZEN v1 on-flash entry — the exact layout written by IDX_VER 1. NEVER edit this: it is only ever
+ * memcpy'd out of a legacy blob so old saves can be read + upgraded. (It is the v2 struct minus the two
+ * trailing fields.) */
+typedef struct __attribute__((packed)) {
+    uint8_t  used;
+    uint8_t  id;
+    char     name[NOCSIF_NFC_STORE_NAME_MAX];
+    uint8_t  source;
+    uint16_t emulated;
+    uint8_t  family;
+    char     tech[8];
+    char     model[20];
+    uint8_t  uid[NOCSIF_NFC_UID_MAX];
+    uint8_t  uid_len;
+    uint8_t  has_atqa_sak;
+    uint8_t  atqa[2];
+    uint8_t  sak;
+    uint8_t  has_dsfid;
+    uint8_t  dsfid;
+    uint32_t mem_bytes;
+    uint16_t block_count;
+    uint8_t  block_size;
+    uint16_t read_blocks;
+    int8_t   writable;
+    uint8_t  ndef_present;
+    uint16_t ndef_off;
+    uint16_t ndef_len;
+    uint8_t  has_time;
+    char     when[NOCSIF_NFC_STORE_WHEN_MAX];
+    uint8_t  has_gps;
+    double   lat_deg;
+    double   lon_deg;
+    uint32_t dump_len;
+} nfc_idx_ent_v1_t;
+
+/* Upgrade a legacy v1 entry into a v2 entry: shared fields verbatim, new fields default empty. */
+static void ent_v1_upgrade(nfc_idx_ent_t *e2, const nfc_idx_ent_v1_t *e1)
+{
+    memset(e2, 0, sizeof *e2);
+    memcpy(e2, e1, sizeof *e1);   /* the v2 prefix is byte-identical to the whole v1 struct */
+    e2->note[0]   = '\0';
+    e2->folder[0] = '\0';
+}
 
 typedef struct __attribute__((packed)) {
     uint16_t magic;
@@ -156,6 +210,8 @@ static void ent_from_rec(nfc_idx_ent_t *e, const nocsif_nfc_saved_rec_t *r, uint
     e->used = 1;
     e->id   = id;
     snprintf(e->name, sizeof e->name, "%s", r->name);
+    snprintf(e->note, sizeof e->note, "%s", r->note);       /* SV5  */
+    snprintf(e->folder, sizeof e->folder, "%s", r->folder); /* SV12 */
     e->source   = r->source;
     e->emulated = r->emulated;
     e->family   = (uint8_t)in->family;
@@ -189,6 +245,8 @@ static void rec_from_ent(nocsif_nfc_saved_rec_t *r, const nfc_idx_ent_t *e)
     memset(r, 0, sizeof *r);
     r->id = e->id;
     snprintf(r->name, sizeof r->name, "%s", e->name);
+    snprintf(r->note, sizeof r->note, "%s", e->note);       /* SV5  */
+    snprintf(r->folder, sizeof r->folder, "%s", e->folder); /* SV12 */
     r->source   = e->source;
     r->emulated = e->emulated;
     r->has_time = e->has_time != 0;
@@ -263,6 +321,8 @@ static void nfc_write_text(FILE *f, const nocsif_nfc_saved_rec_t *r, const uint8
     fprintf(f, "Filetype: NocSif NFC tag\n");
     fprintf(f, "Version: %d\n", IDX_VER);
     fprintf(f, "Name: %s\n", r->name);
+    if (r->note[0])   fprintf(f, "Note: %s\n", r->note);       /* SV5  — omitted when empty */
+    if (r->folder[0]) fprintf(f, "Folder: %s\n", r->folder);   /* SV12 — omitted when empty */
     fprintf(f, "Source: %s\n", src_str(r->source));
     fprintf(f, "Tech: %s\n", in->tech);
     fprintf(f, "Family: %u\n", (unsigned)in->family);
@@ -339,6 +399,8 @@ static bool nfc_parse_text(FILE *f, nocsif_nfc_saved_rec_t *r, uint8_t *dump, si
 
         if      (!strcasecmp(key, "Filetype")) { is_nfc = (strstr(v, "NocSif") != NULL); }
         else if (!strcasecmp(key, "Name"))       snprintf(r->name, sizeof r->name, "%s", v);
+        else if (!strcasecmp(key, "Note"))       snprintf(r->note, sizeof r->note, "%s", v);       /* SV5  */
+        else if (!strcasecmp(key, "Folder"))     snprintf(r->folder, sizeof r->folder, "%s", v);   /* SV12 */
         else if (!strcasecmp(key, "Source"))     r->source = src_parse(v);
         else if (!strcasecmp(key, "Tech"))       snprintf(r->info.tech, sizeof r->info.tech, "%s", v);
         else if (!strcasecmp(key, "Family"))     r->info.family = (nocsif_nfc_family_t)atoi(v);
@@ -391,7 +453,7 @@ static void ensure_readme(void)   /* call under the lock */
         "=====================\n"
         "<id>.bin  raw memory image (clone-grade dump)\n"
         "<id>.nfc  portable text export (key=value header + hex) — drop one here over USB\n"
-        "          File Share and it appears in Saved Tags > Import.\n"
+        "          File Share and it appears in Saved > Import.\n"
         "The on-watch list is rebuilt from an NVS index, so tags survive a reboot even\n"
         "without the card; the .bin reload powers the saved tag's memory map.\n");
     fclose(f);
@@ -419,23 +481,38 @@ int nocsif_nfc_store_init(void)
         if (s_nvs_ready) {
             nvs_op_t o = { .in = NULL, .out = s_blob, .len = IDX_BLOB_SZ };
             esp_err_t err = nocsif_flash_safe_call(op_get_idx, &o);
+            bool upgraded = false;
             if (err == ESP_OK && o.len >= sizeof(nfc_idx_hdr_t)) {
                 const nfc_idx_hdr_t *h = (const nfc_idx_hdr_t *)s_blob;
-                if (h->magic == IDX_MAGIC && h->ver == IDX_VER) {
-                    const uint8_t *p = s_blob + sizeof *h;
-                    const uint8_t *end = s_blob + o.len;
+                const uint8_t *p   = s_blob + sizeof *h;
+                const uint8_t *end = s_blob + o.len;
+                if (h->magic != IDX_MAGIC) {
+                    ESP_LOGW(TAG, "index magic mismatch (%04X) — ignoring", h->magic);
+                } else if (h->ver == IDX_VER) {
                     for (int k = 0; k < h->count && (p + sizeof(nfc_idx_ent_t)) <= end; k++) {
                         nfc_idx_ent_t e;
                         memcpy(&e, p, sizeof e);
                         p += sizeof e;
                         if (e.used && e.id < NOCSIF_NFC_STORE_MAX) s_idx[e.id] = e;
                     }
+                } else if (h->ver == IDX_VER_V1) {
+                    /* Legacy index: parse the frozen v1 layout, default note/folder, upgrade in RAM, then
+                     * rewrite as v2 once below — existing saves are preserved, NOT dropped. */
+                    for (int k = 0; k < h->count && (p + sizeof(nfc_idx_ent_v1_t)) <= end; k++) {
+                        nfc_idx_ent_v1_t e1;
+                        memcpy(&e1, p, sizeof e1);
+                        p += sizeof e1;
+                        if (e1.used && e1.id < NOCSIF_NFC_STORE_MAX) ent_v1_upgrade(&s_idx[e1.id], &e1);
+                    }
+                    upgraded = true;
+                    ESP_LOGI(TAG, "saved-tag index v1 -> v2 (note/folder defaulted on existing tags)");
                 } else {
-                    ESP_LOGW(TAG, "index magic/ver mismatch (%04X v%u) — ignoring", h->magic, h->ver);
+                    ESP_LOGW(TAG, "index ver %u unknown — ignoring", h->ver);
                 }
             } else if (err != ESP_ERR_NVS_NOT_FOUND && err != ESP_OK) {
                 ESP_LOGW(TAG, "idx load -> %s", esp_err_to_name(err));
             }
+            if (upgraded) (void)idx_save();   /* persist the v2 blob so the next boot is native v2 */
         }
         s_loaded = true;
     }

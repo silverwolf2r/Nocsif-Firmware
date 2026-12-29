@@ -48,6 +48,8 @@
 #include "gnss.h"
 #include "lora.h"
 #include "nfc.h"
+#include "keydict.h"                   /* nfc a=keyadd/keyimport: grow the MIFARE Classic key dictionary */
+#include "nfc_fm11rf08s.h"                /* `nfc a=fm11` — Fudan FM11RF08S / FM11RF08 backdoor flow result */
 #include "wifi.h"
 #include "esp_wifi.h"                    /* wifi a=… radio knobs: esp_wifi_set_ps / get_ps */
 #include "esp_freertos_hooks.h"          /* link: idle hooks for the CPU idle meter */
@@ -603,14 +605,193 @@ static void cmd_test(int id, cJSON *root)
     else if (!strcmp(t, "nested")) { nocsif_nfc_request_nested_probe();       reply_end(id, "\"msg\":\"NFC nested feasibility probe started — verdict in the log\""); }
     else if (!strcmp(t, "capture")) { nocsif_nfc_request_reader_capture();    reply_end(id, "\"msg\":\"NFC reader-auth capture started (emulating Classic ~12 s) — present to a reader; frames in the log\""); }
     else if (!strcmp(t, "magic")) { nocsif_nfc_request_magic_probe();         reply_end(id, "\"msg\":\"NFC magic-tag probe started — hold a tag; class verdict in the log\""); }
+    /* Magic write verbs (WR9-WR11 extension) — one per backdoor class, each a direct UID/block-0
+     * write so a presented magic card can be driven + the result cross-checked on the PM3:
+     *   {"c":"test","t":"magic-gen3"|"magic-gen4gdm"|"magic-super"[,"uid":"11223344","verify":1]}
+     *   {"c":"test","t":"magic-gen3-lock"}   permanently freezes a gen3 UID — irreversible, own verb */
+    else if (!strcmp(t, "magic-gen3") || !strcmp(t, "magic-gen4gdm") || !strcmp(t, "magic-super")) {
+        const char *uidHex = jstr(root, "uid", "11223344");
+        size_t ul = strlen(uidHex);
+        uint8_t uid[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < 4; i++) {
+            char hi = ((size_t)(i * 2)     < ul) ? uidHex[i * 2]     : '0';
+            char lo = ((size_t)(i * 2 + 1) < ul) ? uidHex[i * 2 + 1] : '0';
+            char b[3] = { hi, lo, 0 };
+            uid[i] = (uint8_t)strtol(b, NULL, 16);
+        }
+        uint8_t block0[16] = { uid[0], uid[1], uid[2], uid[3], 0x00, 0x08, 0x04, 0x00, 0, 0, 0, 0, 0, 0, 0, 0 };
+        bool verify = jint(root, "verify", 1) ? true : false;
+        nocsif_nfc_magic_class_t cls = !strcmp(t, "magic-gen3")     ? NOCSIF_NFC_MAGIC_GEN3
+                                      : !strcmp(t, "magic-gen4gdm")  ? NOCSIF_NFC_MAGIC_GEN4_GDM
+                                      :                                NOCSIF_NFC_MAGIC_SUPER;
+        if (!nocsif_nfc_magic_write(NOCSIF_NFC_MAGIC_OP_UID, cls, block0, 1, verify)) {
+            reply_err(id, "magic write busy or rejected — is a write already running?");
+            return;
+        }
+        char m[160];
+        snprintf(m, sizeof m, "\"msg\":\"%s UID write started -> %02X%02X%02X%02X — hold the tag; verdict in the log\"",
+                 cls == NOCSIF_NFC_MAGIC_GEN3 ? "gen3" : cls == NOCSIF_NFC_MAGIC_GEN4_GDM ? "gen4-GDM" : "Super",
+                 uid[0], uid[1], uid[2], uid[3]);
+        reply_end(id, m);
+    }
+    else if (!strcmp(t, "magic-gen3-lock")) {
+        if (!nocsif_nfc_request_magic_gen3_lock()) { reply_err(id, "lock busy or rejected — is a write already running?"); return; }
+        reply_end(id, "\"msg\":\"gen3 permanent UID lock started — hold the tag; this is IRREVERSIBLE; verdict in the log\"");
+    }
     else if (!strcmp(t, "solve")) { nocsif_nfc_request_solve_selftest();      reply_end(id, "\"msg\":\"mfkey32 solver known-answer self-test started — PASS/FAIL in the log\""); }
     else if (!strcmp(t, "nested-solve")) { nocsif_nfc_request_nested_selftest(); reply_end(id, "\"msg\":\"nested solver known-answer self-test started — PASS/FAIL in the log\""); }
     else if (!strcmp(t, "emu"))  { nocsif_nfc_request_emulate_selftest();      reply_end(id, "\"msg\":\"W5-E2 CRYPTO1 responder cipher self-test started — PASS/FAIL in the log/readout\""); }
+    else if (!strcmp(t, "darkside-solve")) { nocsif_nfc_request_darkside_selftest(); reply_end(id, "\"msg\":\"darkside solver known-answer self-test started — PASS/FAIL in the log\""); }
     else if (!strcmp(t, "autopwn")) { nocsif_nfc_request_autopwn();           reply_end(id, "\"msg\":\"NFC autopwn started (dictionary -> nested) — hold a MIFARE Classic; verdict in the log\""); }
+    else if (!strcmp(t, "darkside")) { nocsif_nfc_request_darkside();         reply_end(id, "\"msg\":\"NFC darkside started (parity oracle, straight at the card, no dict grind) — hold a MIFARE Classic; verdict in the log\""); }
     else if (!strcmp(t, "lora")) { nocsif_lora_request_hunt_selftest();       reply_end(id, "\"msg\":\"LoRa passive RSSI probe started — verdict in the log\""); }
     else if (!strcmp(t, "lora-reset")) { nocsif_lora_request_recover_selftest(); reply_end(id, "\"msg\":\"LoRa stuck-radio recovery self-test started — verdict in the log\""); }
     else if (!strcmp(t, "gnss")) { nocsif_gnss_request_selftest();            reply_end(id, "\"msg\":\"GNSS self-test started — verdict in the log\""); }
-    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | autopwn | capture | solve | lora | lora-reset | gnss)");
+    /* UL — MIFARE Ultralight / NTAG21x parallel path (nfc_ul). Hold a UL/NTAG tag to the front.
+     *   {"c":"test","t":"ul-pwd"[,"brute":1,"start":N,"count":N]}  32-bit PWD_AUTH recovery (dict/brute)
+     *   {"c":"test","t":"ul-tear"[,"page":N,"us":N,"cycles":N,"wr":"AABBCCDD"]}  EEPROM tear-off */
+    else if (!strcmp(t, "ul-pwd")) {
+        int brute = jint(root, "brute", 0);
+        nocsif_nfc_request_ul_pwd(brute ? true : false,
+                                  (uint32_t)jint(root, "start", 0), (uint32_t)jint(root, "count", 0));
+        reply_end(id, brute
+            ? "\"msg\":\"UL password brute (bounded, interruptible) started — hold a UL/NTAG tag; PACK + verdict in the log\""
+            : "\"msg\":\"UL password dictionary started — hold a UL/NTAG tag; PACK + verdict in the log\"");
+    }
+    else if (!strcmp(t, "ul-tear")) {
+        int page = jint(root, "page", 3);                 /* default: the OTP / one-way page */
+        int us   = jint(root, "us", 600);                 /* tear delay (us after the WRITE) */
+        int cyc  = jint(root, "cycles", 1);
+        const char *wr = jstr(root, "wr", "00000000");    /* 8 hex nibbles -> 4 WRITE bytes */
+        size_t wl = strlen(wr);
+        uint8_t data[4] = { 0, 0, 0, 0 };
+        for (int i = 0; i < 4; i++) {
+            char hi = ((size_t)(i * 2)     < wl) ? wr[i * 2]     : '0';
+            char lo = ((size_t)(i * 2 + 1) < wl) ? wr[i * 2 + 1] : '0';
+            char b[3] = { hi, lo, 0 };
+            data[i] = (uint8_t)strtol(b, NULL, 16);
+        }
+        nocsif_nfc_request_ul_tearoff((uint8_t)page, data,
+                                      (uint32_t)(us < 0 ? 0 : us), (uint32_t)(cyc < 1 ? 1 : cyc));
+        reply_end(id, "\"msg\":\"UL tear-off started — hold a UL/NTAG tag; before/after page + verdict in the log\"");
+    }
+    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | darkside-solve | autopwn | darkside | capture | solve | magic | magic-gen3 | magic-gen4gdm | magic-super | magic-gen3-lock | ul-pwd | ul-tear | lora | lora-reset | gnss)");
+}
+
+/* ---- NFC read-parity surface (bridge-driven key dictionary + recovered-image export) ----------
+ * Exercises the EXISTING read/recover path (nfc.cpp classic_dump / classic_autopwn) from the bridge
+ * so a presented MIFARE Classic can be read + key-recovered and the result pulled back for a
+ * byte-for-byte check against a known-good reference. No CRYPTO1 cipher math is touched — this only
+ * grows the dictionary (keydict.c custom list) and streams the last read's raw image + sector tally.
+ *   {"c":"nfc","a":"keyadd","keys":["6A1987C40A21",...]}  add 12-hex keys to the custom dictionary
+ *   {"c":"nfc","a":"keyimport"}                           import every /sd/nfc/keys/*.dic into custom
+ *   {"c":"nfc","a":"keylist"}                             mode + active / custom / base key counts
+ *   {"c":"nfc","a":"dump"}                                stream the last read's image (reply_blob)
+ * Typical run: nfc keyadd -> test autopwn (tag held) -> nfc dump. */
+static int nfc_hexval(int c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+static int nfc_hex12_to_key(const char *s, uint8_t out[NOCSIF_KEYDICT_KEY_LEN])
+{
+    if (s == NULL || strlen(s) != 2 * NOCSIF_KEYDICT_KEY_LEN) return 0;
+    for (int i = 0; i < NOCSIF_KEYDICT_KEY_LEN; i++) {
+        int hi = nfc_hexval((unsigned char)s[2 * i]);
+        int lo = nfc_hexval((unsigned char)s[2 * i + 1]);
+        if (hi < 0 || lo < 0) return 0;
+        out[i] = (uint8_t)((hi << 4) | lo);
+    }
+    return 1;
+}
+
+static void cmd_nfc(int id, cJSON *root)
+{
+    const char *a = jstr(root, "a", "");
+    if (!strcmp(a, "keyadd")) {
+        cJSON *arr = cJSON_GetObjectItem(root, "keys");
+        if (!cJSON_IsArray(arr)) { reply_err(id, "keyadd: keys must be an array of 12-hex strings"); return; }
+        nocsif_keydict_init();                 /* idempotent: load the cache even if no NFC screen opened */
+        int accepted = 0, bad = 0, full = 0;
+        cJSON *it;
+        cJSON_ArrayForEach(it, arr) {
+            uint8_t k[NOCSIF_KEYDICT_KEY_LEN];
+            if (!cJSON_IsString(it) || !nfc_hex12_to_key(it->valuestring, k)) { bad++; continue; }
+            esp_err_t e = nocsif_keydict_custom_add(k);   /* dedup -> ESP_OK; persists NVS + SD mirror */
+            if (e == ESP_OK)              accepted++;
+            else if (e == ESP_ERR_NO_MEM) full++;
+        }
+        char extra[112];
+        snprintf(extra, sizeof extra, "\"accepted\":%d,\"bad\":%d,\"full\":%d,\"active\":%d,\"custom\":%d",
+                 accepted, bad, full, nocsif_keydict_count(), nocsif_keydict_custom_count());
+        reply_end(id, extra);
+    }
+    else if (!strcmp(a, "keyimport")) {
+        nocsif_keydict_init();
+        int scanned = 0;
+        int added = nocsif_keydict_import_sd(&scanned);
+        char extra[112];
+        snprintf(extra, sizeof extra, "\"added\":%d,\"scanned\":%d,\"active\":%d,\"custom\":%d",
+                 added, scanned, nocsif_keydict_count(), nocsif_keydict_custom_count());
+        reply_end(id, extra);
+    }
+    else if (!strcmp(a, "keylist")) {
+        nocsif_keydict_init();
+        char extra[112];
+        snprintf(extra, sizeof extra, "\"mode\":\"%s\",\"active\":%d,\"custom\":%d,\"base\":%d",
+                 nocsif_keydict_mode_str(), nocsif_keydict_count(),
+                 nocsif_keydict_custom_count(), nocsif_keydict_base_count());
+        reply_end(id, extra);
+    }
+    else if (!strcmp(a, "keyclear")) {
+        if (!jint(root, "confirm", 0)) {
+            reply_err(id, "send confirm:1 — this drops every learned/custom key (built-in sets stay)");
+            return;
+        }
+        nocsif_keydict_init();
+        esp_err_t e = nocsif_keydict_custom_clear();   /* operator + auto-folded keys only; base set untouched */
+        if (e != ESP_OK) { reply_err(id, "keyclear failed"); return; }
+        char extra[96];
+        snprintf(extra, sizeof extra, "\"custom\":%d,\"active\":%d",
+                 nocsif_keydict_custom_count(), nocsif_keydict_count());
+        reply_end(id, extra);
+    }
+    else if (!strcmp(a, "dump")) {
+        const uint8_t *buf = NULL;
+        size_t n = nocsif_nfc_last_dump(&buf);
+        if (buf == NULL || n == 0) { reply_err(id, "no dump — run `test autopwn` on a presented tag first"); return; }
+        const nocsif_nfc_autopwn_t *ap = nocsif_nfc_last_autopwn();
+        reply_blob(id, buf, n);
+        char extra[128];
+        snprintf(extra, sizeof extra,
+                 "\"n\":%u,\"sectors_total\":%u,\"sectors_found\":%u,\"dict\":%u,\"nested\":%u",
+                 (unsigned)n, ap->sectors_total, ap->sectors_found, ap->dict_sectors, ap->nested_sectors);
+        reply_end(id, extra);
+    }
+    else if (!strcmp(a, "fm11")) {
+        nocsif_nfc_request_fm11();
+        reply_end(id, "\"msg\":\"FM11RF08S backdoor flow queued — hold a Classic card to the front\"");
+    }
+    else if (!strcmp(a, "status")) {
+        const nocsif_fm11_result_t *r = nocsif_nfc_last_fm11();
+        char vd[160];
+        json_escape(r->verdict, vd, sizeof vd);
+        char extra[BR_OUT_MAX - 40];
+        snprintf(extra, sizeof extra,
+                 "\"backdoor\":%d,\"sectors_total\":%u,\"sectors_dumped\":%u,\"sectors_recovered\":%u,"
+                 "\"blocks_read\":%u,\"elapsed_ms\":%u,\"key\":\"%02X%02X%02X%02X%02X%02X\","
+                 "\"verdict\":\"%s\"",
+                 (int)r->backdoor,
+                 (unsigned)r->sectors_total, (unsigned)r->sectors_dumped,
+                 (unsigned)r->sectors_recovered, (unsigned)r->blocks_read,
+                 (unsigned)r->elapsed_ms,
+                 r->key[0], r->key[1], r->key[2], r->key[3], r->key[4], r->key[5],
+                 vd);
+        reply_end(id, extra);
+    }
+    else reply_err(id, "nfc: keyadd | keyimport | keylist | keyclear | dump | fm11 | status");
 }
 
 /* ---- microSD --------------------------------------------------------------------------------- */
@@ -1716,6 +1897,100 @@ static void cmd_lal(int id, cJSON *root)
     reply_end(id, extra);
 }
 
+/* ---- NFC hardnested nonce collection (TL5) ---------------------------------------------------- *
+ * Drives the on-watch collection of encrypted nonces from a HARDENED MIFARE Classic and streams back a
+ * byte-for-byte Proxmark3 nonce file for the owner to crack off-watch (PC / pm3) — the watch never
+ * cracks a hardened card. Three ops on one subcommand (non-blocking; the capture runs on the NFC
+ * worker):
+ *   {"c":"nfc.hardnested","op":"start","blk":0,"kt":0,"key":"FFFFFFFFFFFF","tblk":4,"tkt":0,"count":2000}
+ *       Arm: blk/kt/key = a sector block whose key is already known (the auth anchor); tblk/tkt = the
+ *       hardened key to capture nonces for; count = nonces to collect (even, clamped). Returns at once.
+ *   {"c":"nfc.hardnested","op":"status"}  (default)
+ *       Poll: {"state":"running|done|...","collected":N,"target":M}.
+ *   {"c":"nfc.hardnested","op":"get"}
+ *       Once state==done, streams the nonce file as a base64 blob (or raw, if the request set "bin":1).
+ * Present the hardened card to the watch and keep it in the field for the whole run. */
+static bool parse_key6(const char *s, uint8_t out[6])
+{
+    if (s == NULL) { return false; }
+    int n = 0;
+    uint8_t b = 0;
+    for (const char *p = s; *p; p++) {
+        char c = *p;
+        int v;
+        if      (c >= '0' && c <= '9') { v = c - '0'; }
+        else if (c >= 'a' && c <= 'f') { v = c - 'a' + 10; }
+        else if (c >= 'A' && c <= 'F') { v = c - 'A' + 10; }
+        else { return false; }                       /* only hex digits (no spaces/separators) */
+        b = (uint8_t)((b << 4) | v);
+        if ((n & 1) == 1) { out[n / 2] = b; b = 0; }
+        n++;
+    }
+    return n == 12;                                  /* exactly 6 bytes */
+}
+
+static const char *hardnested_state_str(nocsif_nfc_hardnested_state_t s)
+{
+    switch (s) {
+        case NOCSIF_NFC_HARDNESTED_IDLE:    return "idle";
+        case NOCSIF_NFC_HARDNESTED_RUNNING: return "running";
+        case NOCSIF_NFC_HARDNESTED_DONE:    return "done";
+        case NOCSIF_NFC_HARDNESTED_NOCARD:  return "nocard";
+        case NOCSIF_NFC_HARDNESTED_NOKEY:   return "nokey";
+        case NOCSIF_NFC_HARDNESTED_NOMEM:   return "nomem";
+        case NOCSIF_NFC_HARDNESTED_ERR:     return "error";
+        default:                            return "?";
+    }
+}
+
+static void cmd_nfc_hardnested(int id, cJSON *root)
+{
+    const char *op = jstr(root, "op", "status");
+
+    if (!strcmp(op, "get")) {
+        const uint8_t *buf = NULL;
+        size_t n = 0;
+        if (!nocsif_nfc_hardnested_blob(&buf, &n)) {
+            reply_err(id, "no nonce file ready — run op:start, then poll op:status until done");
+            return;
+        }
+        reply_blob(id, buf, n);
+        reply_end(id, NULL);
+        return;
+    }
+
+    if (!strcmp(op, "start")) {
+        uint8_t key[6];
+        if (!parse_key6(jstr(root, "key", ""), key)) {
+            reply_err(id, "key must be 12 hex chars (the known anchor sector key)");
+            return;
+        }
+        int blk  = jint(root, "blk",  0);
+        int kt   = jint(root, "kt",   0);
+        int tblk = jint(root, "tblk", 4);
+        int tkt  = jint(root, "tkt",  0);
+        int cnt  = jint(root, "count", 2000);
+        if (blk < 0 || blk > 255 || tblk < 0 || tblk > 255) { reply_err(id, "blk/tblk out of range (0-255)"); return; }
+        if (cnt < 2) { cnt = 2; }
+        nocsif_nfc_request_hardnested_collect((uint8_t)blk, kt ? 1 : 0, key,
+                                              (uint8_t)tblk, tkt ? 1 : 0, (uint32_t)cnt);
+        char extra[160];
+        snprintf(extra, sizeof extra,
+                 "\"msg\":\"hardnested collection armed — hold the card in the field; poll op:status\",\"target\":%d",
+                 cnt);
+        reply_end(id, extra);
+        return;
+    }
+
+    /* default: status */
+    char extra[128];
+    snprintf(extra, sizeof extra, "\"state\":\"%s\",\"collected\":%u,\"target\":%u",
+             hardnested_state_str(nocsif_nfc_hardnested_state()),
+             (unsigned)nocsif_nfc_hardnested_collected(),
+             (unsigned)nocsif_nfc_hardnested_target());
+    reply_end(id, extra);
+}
+
 /* ---- dispatch --------------------------------------------------------------------------------- */
 static void handle_line(const char *line)
 {
@@ -1730,6 +2005,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "status"))       cmd_status(id);
     else if (!strcmp(c, "health"))       cmd_health(id);
     else if (!strcmp(c, "test"))         cmd_test(id, root);
+    else if (!strcmp(c, "nfc"))          cmd_nfc(id, root);
     else if (!strcmp(c, "sd.info"))      cmd_sd_info(id);
     else if (!strcmp(c, "sd.format"))    cmd_sd_format(id, root);
     else if (!strcmp(c, "sd.rescan"))    cmd_sd_rescan(id);
@@ -1755,6 +2031,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "lal"))          cmd_lal(id, root);
     else if (!strcmp(c, "reboot"))       { xfer_close_all(); reply_end(id, "\"msg\":\"rebooting\""); vTaskDelay(pdMS_TO_TICKS(300));
                                            if (!on_lvgl(reboot_async, NULL)) reply_err(id, "UI busy"); }
+    else if (!strcmp(c, "nfc.hardnested")) cmd_nfc_hardnested(id, root);
     else reply_err(id, "unknown command");
     cJSON_Delete(root);
 }

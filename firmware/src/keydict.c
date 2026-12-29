@@ -79,6 +79,19 @@ static const uint8_t KD_STD[][KLEN] = {
     { 0x26,0x94,0x0B,0x21,0xFF,0x5D },   /* transit (RKF SL) key A                   */
     { 0x72,0x2B,0xFC,0xC5,0x37,0x5F },   /* transit (RKF Rejsekort) key A            */
     { 0xF1,0xD8,0x3F,0x96,0x43,0x14 },   /* transit (RKF Rejsekort) key B            */
+    /* additional published vendor / access-control / intercom keys from the open-source default
+     * dictionaries (Proxmark3 mfc_default_keys.dic / Flipper). All public — they only broaden the
+     * no-recovery read coverage; a diversified card's real key still comes from the solver + auto-fold. */
+    { 0xA2,0x2A,0xE1,0x29,0xC0,0x13 },   /* Vigik (intercom / building access)       */
+    { 0x49,0xFA,0xE4,0xE3,0x84,0x9F },   /* Vigik                                    */
+    { 0x38,0xFC,0xF3,0x30,0x72,0xE0 },   /* Vigik                                    */
+    { 0x8A,0xD5,0x51,0x7B,0x4B,0x18 },   /* Vigik                                    */
+    { 0x50,0x93,0x59,0xF1,0x31,0xB1 },   /* Vigik                                    */
+    { 0x6C,0x78,0x92,0x8E,0x13,0x17 },   /* Vigik                                    */
+    { 0x48,0x45,0x58,0x41,0x43,0x54 },   /* "HEXACT" access control (ASCII)          */
+    { 0x2A,0x2C,0x13,0xCC,0x24,0x2A },   /* common access-control default            */
+    { 0x50,0x4B,0x55,0x4C,0x4C,0x00 },   /* "PKULL" vendor default (ASCII)           */
+    { 0xA9,0x3C,0x7A,0x3A,0xE2,0xF8 },   /* access-control vendor default            */
 };
 #define KD_STD_N  ((int)(sizeof KD_STD / sizeof KD_STD[0]))
 
@@ -119,6 +132,13 @@ static const uint8_t KD_EXT[][KLEN] = {
     { 0x01,0x01,0x01,0x01,0x01,0x01 },
 };
 #define KD_EXT_N  ((int)(sizeof KD_EXT / sizeof KD_EXT[0]))
+
+/* ---- built-in BIG tier (full Momentum/Proxmark default dictionary) + UL-C key list ---------------
+ * KD_BIG (2475 CRYPTO1 keys) + KD_ULC (50 Ultralight-C 2K-3DES keys), both `const` in flash. The big
+ * tier is NEVER part of the active-mode set or the dict-on-read scan (that stays the small STD/EXT
+ * head, bounded for the per-tap synchronous dump). It is exposed ONLY through the scan_big query, which
+ * the EXPLICIT "Recover keys" / autopwn action uses inside its own wall budget. See keydict.h. */
+#include "keydict_big_data.h"
 
 /* ---- module state --------------------------------------------------------------------------------
  * Custom keys live in PSRAM (fixed-cap). Mutated only from the LVGL task; the NFC worker only READS
@@ -336,6 +356,70 @@ bool nocsif_keydict_get(int i, uint8_t out[KLEN])
     return false;
 }
 
+/* ---- "scan everything" view (dictionary-on-read) ------------------------------------------------
+ * The auto key-recovery that runs on a plain MIFARE Classic READ wants Flipper-like coverage: the
+ * WHOLE built-in dictionary (custom + std + ext) regardless of the user's selected mode, so a common
+ * default key isn't skipped just because the manager is left on "std". The only mode honoured here is
+ * OFF — if the owner explicitly disabled the dictionary, the auto read tries nothing either. Ordering
+ * matches nocsif_keydict_get (custom first, then std, then ext) so recovered/common keys hit first. */
+int nocsif_keydict_scan_count(void)
+{
+    if (s_mode == NOCSIF_KEYDICT_OFF) return 0;
+    return s_custom_n + KD_STD_N + KD_EXT_N;
+}
+
+bool nocsif_keydict_scan_get(int i, uint8_t out[KLEN])
+{
+    if (!out || i < 0 || s_mode == NOCSIF_KEYDICT_OFF) return false;
+    if (i < s_custom_n) { if (!s_custom) return false; memcpy(out, s_custom[i], KLEN); return true; }
+    i -= s_custom_n;
+    if (i < KD_STD_N) { memcpy(out, KD_STD[i], KLEN); return true; }
+    i -= KD_STD_N;
+    if (i < KD_EXT_N) { memcpy(out, KD_EXT[i], KLEN); return true; }
+    return false;
+}
+
+/* ---- BIG-tier scan view (custom + std + ext + the full KD_BIG dictionary) ------------------------
+ * Same ordering as scan_get so the fast head keys (recovered, custom, std, ext) are still tried first;
+ * the 2475-key KD_BIG tail follows. For the EXPLICIT dictionary-attack / autopwn action ONLY — never
+ * the per-tap auto read (which uses scan_count/scan_get). OFF still means try nothing. The KD_BIG tail
+ * may repeat a handful of std/ext keys; that is a few wasted re-auths on the explicit path, not a bug. */
+int nocsif_keydict_scan_big_count(void)
+{
+    if (s_mode == NOCSIF_KEYDICT_OFF) return 0;
+    return s_custom_n + KD_STD_N + KD_EXT_N + KD_BIG_N;
+}
+
+bool nocsif_keydict_scan_big_get(int i, uint8_t out[KLEN])
+{
+    if (!out || i < 0 || s_mode == NOCSIF_KEYDICT_OFF) return false;
+    if (i < s_custom_n) { if (!s_custom) return false; memcpy(out, s_custom[i], KLEN); return true; }
+    i -= s_custom_n;
+    if (i < KD_STD_N) { memcpy(out, KD_STD[i], KLEN); return true; }
+    i -= KD_STD_N;
+    if (i < KD_EXT_N) { memcpy(out, KD_EXT[i], KLEN); return true; }
+    i -= KD_EXT_N;
+    if (i < KD_BIG_N) { memcpy(out, KD_BIG[i], KLEN); return true; }
+    return false;
+}
+
+/* ---- Ultralight-C 2K-3DES key dictionary (16-byte keys; NOT 4-byte UL-EV1 passwords) -------------
+ * Flash-const; independent of the CRYPTO1 mode (UL-C auth is a different cipher). The caller feeds each
+ * into the UL-C mutual-AUTHENTICATE probe. Count is unconditional (no mode gate — UL-C has no OFF). */
+int nocsif_keydict_ulc_count(void) { return KD_ULC_N; }
+
+bool nocsif_keydict_ulc_get(int i, uint8_t out[NOCSIF_KEYDICT_ULC_KEY_LEN])
+{
+    if (!out || i < 0 || i >= KD_ULC_N) return false;
+    memcpy(out, KD_ULC[i], NOCSIF_KEYDICT_ULC_KEY_LEN);
+    return true;
+}
+
+/* Fixed built-in tier sizes (flash-const; no mode gate) for the manager's dictionary breakdown. */
+int nocsif_keydict_std_count(void) { return KD_STD_N; }
+int nocsif_keydict_ext_count(void) { return KD_EXT_N; }
+int nocsif_keydict_big_count(void) { return KD_BIG_N; }
+
 int nocsif_keydict_custom_count(void) { return s_custom_n; }
 
 bool nocsif_keydict_custom_get(int i, uint8_t out[KLEN])
@@ -468,4 +552,50 @@ int nocsif_keydict_import_sd(int *scanned)
     kd_unlock_mtx();
     ESP_LOGI(TAG, "import: %d scanned, %d new (custom now %d)", seen, added, s_custom_n);
     return added;
+}
+
+/* Reload-as-REPLACE from the hand-editable mirror /sd/nfc/keys/custom.dic. Unlike import_sd (merge of
+ * every *.dic), this treats custom.dic as the single source of truth: the list becomes EXACTLY the
+ * file's keys, so a line the owner deleted is dropped. Same lock order as import_sd (mutex -> SD) so it
+ * can never deadlock the K2 auto-fold. The list is only cleared AFTER the file opens, so a missing card
+ * / file leaves the saved keys untouched (returns -1). */
+int nocsif_keydict_reload_sd(int *scanned)
+{
+    if (scanned) *scanned = 0;
+    if (!s_loaded) nocsif_keydict_init();
+    if (!s_custom) return -1;
+
+    kd_lock_mtx();
+    const char *why = kd_lock();
+    if (why) { ESP_LOGW(TAG, "reload: %s", why); kd_unlock_mtx(); return -1; }
+
+    char path[NOCSIF_SDFS_PATH_MAX];
+    snprintf(path, sizeof path, "%s/%s", NOCSIF_KEYDICT_DIR, NOCSIF_KEYDICT_CUSTOM_FILE);
+    FILE *f = fopen(path, "r");
+    if (!f) { kd_unlock(); kd_unlock_mtx(); ESP_LOGW(TAG, "reload: no %s (list unchanged)", path); return -1; }
+
+    /* custom.dic is authoritative now: rebuild the list from scratch (dedup against built-ins + the keys
+     * already taken from this file, bounded to the cap). */
+    s_custom_n = 0;
+    memset(s_custom, 0, (size_t)NOCSIF_KEYDICT_CUSTOM_MAX * KLEN);
+    int seen = 0;
+    char line[64];
+    while (fgets(line, sizeof line, f)) {
+        uint8_t key[KLEN];
+        if (!parse_key_line(line, key)) continue;
+        seen++;
+        if (key_known(key)) continue;                            /* skip built-ins + in-file dups */
+        if (s_custom_n >= NOCSIF_KEYDICT_CUSTOM_MAX) continue;
+        memcpy(s_custom[s_custom_n++], key, KLEN);
+    }
+    fclose(f);
+    kd_unlock();                                                 /* drop SD before custom_save_sd re-locks */
+
+    if (scanned) *scanned = seen;
+    custom_save_nvs();                                           /* NVS now matches the owner's edit */
+    custom_save_sd();                                            /* rewrite the normalised mirror      */
+    s_dirty = false;
+    kd_unlock_mtx();
+    ESP_LOGI(TAG, "reload: %d scanned, custom now %d", seen, s_custom_n);
+    return s_custom_n;
 }

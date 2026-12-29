@@ -119,14 +119,62 @@ static uint32_t lfsr_rollback_word(cstate_t *s, uint32_t in, int fb) {
  * entries = 3 MB per table (1.22x over the measured peak); two tables = 6 MB of PSRAM, allocated
  * per-solve and freed after. The in-loop overflow guard fails the solve cleanly (NO_MEMORY) on the
  * rare input that would exceed the cap, and a short NULL alloc fails gracefully if PSRAM is full. */
-#define MFKEY_HALF_CAP   (0xC0000u)      /* 786432 entries per half-table (odd / even)             */
+#define MFKEY_HALF_CAP   (0xC0000u)      /* 786432 entries per half-table — RAM-rich ceiling (3 MB)  */
+#define MFKEY_HALF_FLOOR (0xA0000u)      /* 655360 entries (2.5 MB) — floor kept just above the ~0.644 M
+                                            measured peak; below this a solve returns NO_MEMORY rather
+                                            than risk the overflow guard tripping on a normal input.    */
 
 /* Overflow sentinels: extend_*() stop and flag if a table would reach its limit (never expected). */
 static uint32_t *g_odd_base, *g_odd_lim, *g_even_base, *g_even_lim;
 static int       g_overflow;
 
+#ifndef MFKEY_HOST_TEST
+/* The two half-tables are ~3 MB each at the full cap = 6 MB of PSRAM, which can no longer be satisfied
+ * once the UI / mirror / Wi-Fi have taken their share (free settles ~5.98 MB < 6 MB), so a solve used to
+ * fail NO_MEMORY before it began. Pick a per-table entry cap that FITS current free PSRAM while leaving a
+ * reserve for the rest of the system, clamped to [FLOOR, CAP]; the per-solve tables are transient (freed
+ * the moment the solve ends). Returns 0 when PSRAM is too tight even for the floor. */
+static uint32_t mfkey_pick_half_cap(void) {
+    size_t free_sp = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+    const size_t reserve = 512u * 1024u;          /* headroom kept free while the tables are allocated */
+    if (free_sp <= reserve) return 0;
+    size_t cap = (free_sp - reserve) / (2u * sizeof(uint32_t));
+    if (cap > MFKEY_HALF_CAP)   cap = MFKEY_HALF_CAP;
+    if (cap < MFKEY_HALF_FLOOR) return 0;
+    return (uint32_t)cap;
+}
+
+/* Allocate both half-tables in PSRAM at the picked cap, shrinking toward the floor (PSRAM may be
+ * fragmented, so a block can fail even when the total free says it fits). Returns the cap actually
+ * allocated, or 0 (both pointers left NULL) when it could not — the caller maps that to NO_MEMORY. */
+static uint32_t mfkey_alloc_halves(uint32_t **odd, uint32_t **even) {
+    *odd = *even = NULL;
+    for (uint32_t cap = mfkey_pick_half_cap(); cap >= MFKEY_HALF_FLOOR; ) {
+        uint32_t *o = (uint32_t *)heap_caps_malloc((size_t)cap * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        uint32_t *e = (uint32_t *)heap_caps_malloc((size_t)cap * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
+        if (o && e) { *odd = o; *even = e; return cap; }
+        free(o); free(e);
+        if (cap <= MFKEY_HALF_FLOOR) break;
+        cap = (cap >= MFKEY_HALF_FLOOR + 0x8000u) ? (cap - 0x8000u) : MFKEY_HALF_FLOOR;
+    }
+    return 0;
+}
+#endif
+
 static inline uint32_t *table_lim(uint32_t *base) {
     return (base == g_odd_base) ? g_odd_lim : g_even_lim;
+}
+
+/* Periodic keep-alive. recover() / quicksort() / extend_table() churn for several seconds over the
+ * ~0.6 M-entry PSRAM tables with no natural yield, which starves the idle task and trips the 8 s task
+ * watchdog on the worker (crash: task-wdt task=nfc). Pump the caller's progress/keep-alive callback
+ * every ~256 K inner operations (<~40 ms apart) so a WDT-watched task yields a tick; the callback is
+ * NULL off-device (and in the self-tests' host build), where pump() is just a masked counter bump. */
+static nocsif_mfkey_progress_cb g_prog;
+static void                    *g_progctx;
+static uint32_t                 g_pump;
+static inline void pump(void) {
+    if (g_prog && ((++g_pump) & 0x3FFFFu) == 0u) g_prog(g_progctx, 0);
 }
 
 /* Iterative quicksort (smaller side first => O(log n) explicit stack, no deep native recursion). */
@@ -138,6 +186,7 @@ static void quicksort(uint32_t *lo, uint32_t *hi) {
         --sp;
         uint32_t *l = stk[sp].lo, *h = stk[sp].hi;
         while (l < h) {
+            pump();
             uint32_t *i = l, *j = h;
             uint32_t pivot = *(l + ((h - l) >> 1));
             while (i <= j) {
@@ -175,6 +224,7 @@ static inline void extend_table(uint32_t *tbl, uint32_t **end, int bit, uint32_t
     in <<= 24;
     for (*tbl <<= 1; tbl <= *end; *++tbl <<= 1) {
         if (*end >= lim) { g_overflow = 1; return; }
+        pump();
         if (filter(*tbl) ^ filter(*tbl | 1)) {
             *tbl |= (uint32_t)(filter(*tbl) ^ bit);
             update_contribution(tbl, m1, m2);
@@ -195,6 +245,7 @@ static inline void extend_table_simple(uint32_t *tbl, uint32_t **end, int bit) {
     uint32_t *lim = table_lim(tbl);
     for (*tbl <<= 1; tbl <= *end; *++tbl <<= 1) {
         if (*end >= lim) { g_overflow = 1; return; }
+        pump();
         if (filter(*tbl) ^ filter(*tbl | 1)) {
             *tbl |= (uint32_t)(filter(*tbl) ^ bit);
         } else if (filter(*tbl) == bit) {
@@ -218,6 +269,7 @@ static void recover(uint32_t *o_head, uint32_t *o_tail, uint32_t oks,
         for (e = e_head; e <= e_tail; ++e) {
             *e = *e << 1 ^ parityb(*e & LF_POLY_EVEN) ^ (uint32_t)!!(in & 4);
             for (o = o_head; o <= o_tail; ++o) {
+                pump();
                 cstate_t st;
                 st.even = *o;
                 st.odd  = *e ^ parityb(*o & LF_POLY_ODD);
@@ -237,6 +289,7 @@ static void recover(uint32_t *o_head, uint32_t *o_tail, uint32_t oks,
     quicksort(o_head, o_tail);
     quicksort(e_head, e_tail);
     while (o_tail >= o_head && e_tail >= e_head) {
+        pump();
         if (((*o_tail ^ *e_tail) >> 24) == 0) {
             o_tail = binsearch(o_head, o = o_tail);
             e_tail = binsearch(e_head, e = e_tail);
@@ -252,15 +305,16 @@ static void recover(uint32_t *o_head, uint32_t *o_tail, uint32_t oks,
 
 /* lfsr_recovery32 over caller buffers, streaming candidates to cb. Returns false on overflow. */
 static bool lfsr_recovery32_cb(uint32_t ks2, uint32_t in,
-                               uint32_t *odd_buf, uint32_t *even_buf,
+                               uint32_t *odd_buf, uint32_t *even_buf, uint32_t half_cap,
                                cand_cb cb, void *ctx,
                                nocsif_mfkey_progress_cb prog, void *progctx) {
     uint32_t *odd_head = odd_buf, *odd_tail = odd_buf, oks = 0;
     uint32_t *even_head = even_buf, *even_tail = even_buf, eks = 0;
     int i;
     g_overflow = 0;
-    g_odd_base = odd_buf;  g_odd_lim  = odd_buf  + MFKEY_HALF_CAP - 2;
-    g_even_base = even_buf; g_even_lim = even_buf + MFKEY_HALF_CAP - 2;
+    g_prog = prog; g_progctx = progctx; g_pump = 0;
+    g_odd_base = odd_buf;  g_odd_lim  = odd_buf  + half_cap - 2;
+    g_even_base = even_buf; g_even_lim = even_buf + half_cap - 2;
 
     for (i = 31; i >= 0; i -= 2) oks = oks << 1 | (uint32_t)BEBIT(ks2, i);
     for (i = 30; i >= 0; i -= 2) eks = eks << 1 | (uint32_t)BEBIT(ks2, i);
@@ -324,25 +378,26 @@ nocsif_mfkey_result_t nocsif_mfkey32_solve(uint32_t uid, uint32_t nt,
     if (key_out == NULL || pairs == NULL || n_pairs < NOCSIF_MFKEY_MIN_PAIRS)
         return NOCSIF_MFKEY_BAD_PARAM;
 
-    uint32_t *odd_buf, *even_buf;
+    uint32_t *odd_buf, *even_buf, half_cap;
 #ifdef MFKEY_HOST_TEST
-    odd_buf  = (uint32_t *)malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t));
-    even_buf = (uint32_t *)malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t));
-#else
-    odd_buf  = (uint32_t *)heap_caps_malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    even_buf = (uint32_t *)heap_caps_malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-#endif
+    half_cap = MFKEY_HALF_CAP;
+    odd_buf  = (uint32_t *)malloc((size_t)half_cap * sizeof(uint32_t));
+    even_buf = (uint32_t *)malloc((size_t)half_cap * sizeof(uint32_t));
     if (odd_buf == NULL || even_buf == NULL) {
         free(odd_buf); free(even_buf);
         return NOCSIF_MFKEY_NO_MEMORY;
     }
+#else
+    half_cap = mfkey_alloc_halves(&odd_buf, &even_buf);
+    if (half_cap == 0) return NOCSIF_MFKEY_NO_MEMORY;
+#endif
 
     mfkey_ctx_t c;
     c.uid = uid; c.nt = nt; c.pairs = pairs; c.n_pairs = n_pairs;
     c.p640 = prng_successor(nt, 64);
     c.key = 0; c.matches = 0; c.conflict = 0;
 
-    bool ok = lfsr_recovery32_cb(pairs[0].ar ^ c.p640, 0, odd_buf, even_buf,
+    bool ok = lfsr_recovery32_cb(pairs[0].ar ^ c.p640, 0, odd_buf, even_buf, half_cap,
                                  mfkey_consume, &c, progress, ctx);
     free(odd_buf); free(even_buf);
 
@@ -354,7 +409,7 @@ nocsif_mfkey_result_t nocsif_mfkey32_solve(uint32_t uid, uint32_t nt,
 }
 
 /* ---- on-device known-answer self-test (P3 proof) --------------------------------------------- */
-bool nocsif_mfkey32_selftest(void) {
+bool nocsif_mfkey32_selftest(nocsif_mfkey_progress_cb progress, void *ctx) {
     /* Baked-in vector generated by the forward cipher (same nt for both pairs — the emulation case).
      * key=0xA0B1C2D3E4F5  uid=0x11223344  nt=0xCAFEBABE  nr0=0x01020304  nr1=0x89ABCDEF. */
     const uint8_t want[6] = { 0xA0, 0xB1, 0xC2, 0xD3, 0xE4, 0xF5 };
@@ -363,7 +418,7 @@ bool nocsif_mfkey32_selftest(void) {
         { 0x8AB65722u /*nr0_enc*/, 0xA9A9F726u /*ar0_enc*/ },
         { 0x0267DC8Au /*nr1_enc*/, 0xDBBF2A46u /*ar1_enc*/ },
     };
-    nocsif_mfkey_result_t r = nocsif_mfkey32_solve(0x11223344u, 0xCAFEBABEu, pairs, 2, key, NULL, NULL);
+    nocsif_mfkey_result_t r = nocsif_mfkey32_solve(0x11223344u, 0xCAFEBABEu, pairs, 2, key, progress, ctx);
     bool pass = (r == NOCSIF_MFKEY_OK) && (memcmp(key, want, 6) == 0);
 #ifndef MFKEY_HOST_TEST
     if (pass) {
@@ -455,18 +510,19 @@ nocsif_mfkey_result_t nocsif_nested_solve(uint32_t uid,
         return NOCSIF_MFKEY_BAD_PARAM;
     if (n > NOCSIF_NESTED_MAX_NONCES) n = NOCSIF_NESTED_MAX_NONCES;
 
-    uint32_t *odd_buf, *even_buf;
+    uint32_t *odd_buf, *even_buf, half_cap;
 #ifdef MFKEY_HOST_TEST
-    odd_buf  = (uint32_t *)malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t));
-    even_buf = (uint32_t *)malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t));
-#else
-    odd_buf  = (uint32_t *)heap_caps_malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-    even_buf = (uint32_t *)heap_caps_malloc((size_t)MFKEY_HALF_CAP * sizeof(uint32_t), MALLOC_CAP_SPIRAM);
-#endif
+    half_cap = MFKEY_HALF_CAP;
+    odd_buf  = (uint32_t *)malloc((size_t)half_cap * sizeof(uint32_t));
+    even_buf = (uint32_t *)malloc((size_t)half_cap * sizeof(uint32_t));
     if (odd_buf == NULL || even_buf == NULL) {
         free(odd_buf); free(even_buf);
         return NOCSIF_MFKEY_NO_MEMORY;
     }
+#else
+    half_cap = mfkey_alloc_halves(&odd_buf, &even_buf);
+    if (half_cap == 0) return NOCSIF_MFKEY_NO_MEMORY;
+#endif
 
     nested_ctx_t c;
     c.uid = uid; c.nonces = nonces; c.n = n;
@@ -475,7 +531,7 @@ nocsif_mfkey_result_t nocsif_nested_solve(uint32_t uid,
     /* ks1 = nt_enc ^ nt is the first keystream word; feed-in during it is (nt ^ uid). */
     uint32_t ks1 = nonces[0].nt_enc ^ nonces[0].nt;
     uint32_t in  = nonces[0].nt ^ uid;
-    bool ok = lfsr_recovery32_cb(ks1, in, odd_buf, even_buf, nested_consume, &c, progress, ctx);
+    bool ok = lfsr_recovery32_cb(ks1, in, odd_buf, even_buf, half_cap, nested_consume, &c, progress, ctx);
     free(odd_buf); free(even_buf);
 
     if (!ok) return NOCSIF_MFKEY_NO_MEMORY;            /* overflow => treat as scratch exhaustion */
@@ -486,7 +542,7 @@ nocsif_mfkey_result_t nocsif_nested_solve(uint32_t uid,
 }
 
 /* ---- on-device known-answer self-test (TL3/TL4 proof) ---------------------------------------- */
-bool nocsif_nested_selftest(void) {
+bool nocsif_nested_selftest(nocsif_mfkey_progress_cb progress, void *ctx) {
     /* Two DISTINCT plaintext nonces encrypted by the forward model under the same target key.
      * key=0x112233445566  uid=0xA1B2C3D4  nt0=0x5A5A5A5A  nt1=0x12345678.  nt_enc/par are what the
      * card would send; recovering `key` from them proves the nested solver end-to-end. */
@@ -496,7 +552,7 @@ bool nocsif_nested_selftest(void) {
         { 0x5A5A5A5Au, 0xDE2BE05Bu, { 0,1,0,0 } },   /* nt_enc0/par0 from the forward model (host-baked) */
         { 0x12345678u, 0x86149D0Au, { 1,1,1,0 } },   /* nt_enc1/par1 from the forward model (host-baked) */
     };
-    nocsif_mfkey_result_t r = nocsif_nested_solve(0xA1B2C3D4u, nonces, 2, key, NULL, NULL);
+    nocsif_mfkey_result_t r = nocsif_nested_solve(0xA1B2C3D4u, nonces, 2, key, progress, ctx);
     bool pass = (r == NOCSIF_MFKEY_OK) && (memcmp(key, want, 6) == 0);
 #ifndef MFKEY_HOST_TEST
     if (pass) {
