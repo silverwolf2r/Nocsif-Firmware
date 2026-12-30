@@ -8,6 +8,7 @@
 
 #include "ble.h"
 #include "wifi.h"
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "governor.h"      /* WiFi's parked flag (logically on, radio stopped) */
 
@@ -17,10 +18,9 @@ void nocsif_radio_state(nocsif_radio_state_t *out)
         return;
     }
     out->ble_logical_on          = nocsif_ble_bt_enabled();
-    /* The controller is "resident" only if the boot-time reserve actually ran and we're
-     * not in safe mode (which skips it) — that's what makes a BLE tile tap a pure toggle
-     * rather than needing to re-claim controller memory. */
-    out->ble_controller_resident = nocsif_ble_boot_reserve_ran() && !nocsif_reliability_safe_mode();
+    /* Controller resident = the boot reserve claimed the block AND we are not in safe mode (which skips
+     * the reserve). This is what lets a BLE tile tap be a pure logical toggle, never a re-claim. */
+    out->ble_controller_resident = nocsif_ble_boot_reserve_ran() && !nocsif_radios_off();
     nocsif_ble_ancs_state_t as   = nocsif_ble_ancs_state();
     out->ble_link_live           = (as == NOCSIF_ANCS_CONNECTED || as == NOCSIF_ANCS_READY ||
                                     as == NOCSIF_ANCS_LINKED);   /* LINKED: an Android phone / computer */

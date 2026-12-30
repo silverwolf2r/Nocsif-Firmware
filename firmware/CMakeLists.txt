@@ -14,3 +14,26 @@ add_compile_definitions(IP_NAPT_TIMEOUT_MS_UDP=30000)
 # that override must reconfigure, or the build keeps the SDK's FAT32-only component.
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(firmware)
+
+# Flash size: the build is -O2 (CONFIG_COMPILER_OPTIMIZATION_PERF); the SDK / vendor components below are not
+# speed-critical, so they are compiled for size (-Os). The app's own cold files are listed in src/CMakeLists.txt.
+# Deliberately NOT here, they stay -O2: lvgl + esp_lvgl_port + esp_lcd (drawing, flush), freertos, heap, hal,
+# esp_timer, esp_pm, esp_ringbuf, esp_driver_spi / gpio / i2s (every task and interrupt), lwip, esp_wireguard
+# and mbedtls (router throughput, crypto), fatfs, sdmmc, sdspi and tinyusb (File Share speed), rfal (NFC frame
+# timing). A component missing from this list simply stays -O2.
+# Do NOT list newlib: its CMakeLists sets -O2 per file, and PlatformIO appends each flag only once, so a
+# "-O2 -Os -O2" chain would end in -Os there. For the same reason never set -O2 on top of these.
+set(NOCSIF_COLD_COMPONENTS
+    RadioLib app_update bhy2 bootloader_support bt efuse esp-tls esp_common esp_driver_gptimer esp_driver_i2c
+    esp_driver_uart esp_driver_usb_serial_jtag esp_event esp_http_client esp_http_server esp_hw_support esp_mm
+    esp_netif esp_partition esp_phy esp_psram esp_security esp_system espcoredump espressif__mdns http_parser
+    json nvs_flash soc spi_flash tcp_transport usb vfs wpa_supplicant)
+idf_build_get_property(nocsif_components BUILD_COMPONENTS)
+foreach(comp ${NOCSIF_COLD_COMPONENTS})
+    if(comp IN_LIST nocsif_components)
+        idf_component_get_property(comp_lib ${comp} COMPONENT_LIB)
+        target_compile_options(${comp_lib} PRIVATE -Os)
+    else()
+        message(WARNING "NOCSIF_COLD_COMPONENTS: no component named ${comp} in this build")
+    endif()
+endforeach()

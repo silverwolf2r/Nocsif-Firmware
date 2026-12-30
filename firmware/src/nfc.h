@@ -770,6 +770,27 @@ typedef struct {
     int      reads_served;       /* T2T READ / APDU responses transmitted                  */
     int      auth_seen;          /* CRYPTO1 AUTH commands observed (Classic)              */
     uint16_t resp_latency_us;    /* measured firmware frame->reply turnaround (the finding) */
+    uint16_t nt_dispatch_us;     /* W5-E3: breakdown of the fastest nonce — RX dispatch     */
+    uint16_t nt_crypto_us;       /* W5-E3: ... crypto + key resolve                         */
+    uint16_t nt_build_us;        /* W5-E3: ... frame build + set-FDT                        */
+    uint8_t  max_lm_state;       /* W5-E3: highest rfalLmState reached (0x02/0x03/0x06)     */
+    int      reached_nrar;       /* W5-E4: AUTHs where the reader sent {nr}{ar} => our nonce
+                                  *        landed in its FDT grid (wall #1 cleared), accumulated */
+    int      reached_follow;     /* W5-E5: exchanges where the reader framed after our {at} => {at}
+                                  *        ACCEPTED (wall #2 cleared), accumulated */
+    uint16_t at_real_us;         /* W5-E5: min REAL {at} turnaround ({nr}{ar} RX-done edge -> {at} on-air);
+                                  *        the number that must fit the 86.4 us FDT at a real door */
+    uint16_t at_lat_us;          /* W5-E5: paired atLatencyUs (tNrAr-based; omits the dispatch gap)   */
+    uint16_t at_compute_us;      /* W5-E5: paired cipher-only portion of the turnaround              */
+    uint16_t at_dispatch_us;     /* W5-E5: paired worker->emuAuth dispatch gap                        */
+    uint8_t  at_fast;            /* W5-F: {at} reply path of the last exchange — 2=transparent/RMT
+                                  *       (Flipper), 1=FIFO fast arm, 0=transceiveBits               */
+    uint16_t follow_bits_raw;    /* W5-H diag: raw bit count of the post-{at} follow frame
+                                  *       (36 = 9x4 hold held, 32 = 8x4 no_rx_par lapsed)            */
+    int16_t  follow_err;         /* W5-H diag: err code of the post-{at} follow receive (0=NONE)     */
+    uint8_t  cmd_clen;           /* W5-H diag: followBytes handed to the serve loop                  */
+    uint8_t  cmd0;               /* W5-H diag: first decoded post-auth cmd (0x30 READ / 0x60-61 nested / 0x50 HALT) */
+    uint8_t  cmd1;               /* W5-H diag: second decoded post-auth byte                          */
     bool     responded_in_time;  /* a reply landed inside the ~86 us FDT grid (best-effort) */
     char     message[64];        /* plain-English summary for the panel                    */
 } nocsif_nfc_emu_t;
@@ -801,6 +822,66 @@ nocsif_nfc_emu_state_t nocsif_nfc_emulate_state(void);
 /* Cached snapshot of the emulation session (identity presented + live counters). Never NULL.
  * No hardware access — safe on the LVGL task. */
 const nocsif_nfc_emu_t *nocsif_nfc_emulate_data(void);
+
+/* W5-E3: the LAST finished emulation session's stats, latched at session end. Unlike emulate_data()
+ * (live, zeroed when the next session arms), this survives re-arm and heartbeat log churn, so a bridge
+ * reader can fetch a door-tap result after the watch was unplugged to reach the reader. */
+const nocsif_nfc_emu_t *nocsif_nfc_emulate_last(void);
+
+/* W5-G: runtime-tunable FDT gate for the Classic-emu transparent {at} reply (bridge `atgate`).
+ * us = spin-exit target measured from the {nr}{ar} RX-done edge; the on-air SOF lands ~3 us later.
+ * Default 84 (on-air near the 1172/fc = 86.4 us PICC frame-delay grid). Sweep toward follow>0. */
+void nocsif_emu_at_gate_set(int us);
+int  nocsif_emu_at_gate_get(void);
+/* W5-G3: grid-phase sweep of the transparent {at} fire placement (bridge `atsweep`). One door tap =
+ * ~200 auth attempts, so cycling the gate across [lo,hi] us within a tap tests a whole 9.44 us grid
+ * period; the gate of each reply that wins a CLEAN follow is latched as the reader's accept window. */
+void nocsif_emu_at_gate_sweep_set(int on, int lo, int hi);
+void nocsif_emu_at_gate_sweep_get(int *on, int *lo, int *hi, int *won,
+                                  int *wonLo, int *wonHi, unsigned *wonCount, int *thisUs);
+/* W5-G4 follow diagnostic (bridge `atdiag` + `atfollow`). The sweep now latches on reachedFollow
+ * (fBits>0 == the firmware's accept rule), not err==ERR_NONE. atdiag: last/won follow bits+err + the
+ * follow timing vs our fire (rearmUs = RX-armed-fire, rxDoneUs = RX-done-fire). atfollow: the RAW
+ * follow bytes of the representative auth, to decode short-frame/NAK vs truncated-accept off-watch. */
+void nocsif_emu_at_diag_get(int *lastFBits, int *lastFErr, int *wonFBits, int *wonFErr,
+                            int *rearmUs, int *rxDoneUs);
+void nocsif_emu_last_follow_get(uint8_t *buf, int buflen, int *bits, int *err);
+/* W5-G4 multi-frame capture (bridge `atcap`): on!=0 arms per-reply follow-sequence capture; get copies up
+ * to maxN frames (bits/errs/doneUs = RX-done - fire us) and returns the count. A ~36-bit frame before a
+ * 7-bit one = READ-then-repoll (accepted); a lone late 7-bit frame = reject. */
+void nocsif_emu_at_cap_set(int on);
+int  nocsif_emu_at_cap_get(int *on, int *bits, int *errs, int *doneUs, int maxN);
+/* W5-G phase 2: FDT gate for the FIFO READ reply (us since the READ command's RX-done edge).
+ * Default 88 (on-air near the ~91 us grid the reader accepted {at} on). Sweep toward served>0. */
+void nocsif_emu_read_gate_set(int us);
+int  nocsif_emu_read_gate_get(void);
+/* W5-H: chip-FDT {at} (at-mode 2) MASK_RX_TIMER value in 64/fc steps (bridge `atmrt`). Default 0x0E =
+ * on-air near 1172/fc = 86.4us; lower = earlier hardware edge. Sweep across door taps without reflashing. */
+void nocsif_emu_at_mrt_set(int reg);
+int  nocsif_emu_at_mrt_get(void);
+
+/* W5-F3: bare-metal deterministic {at} fire toggle (bench `atfire`). set 1 = bare-metal register
+ * tx_start (jitter-free); 0 = IDF rmt_transmit fallback. available() reports whether the hardware
+ * path came up (channel + full-block memory); get() is the effective state (available && enabled). */
+void nocsif_emu_at_fire_set(int bare);
+int  nocsif_emu_at_fire_get(void);
+int  nocsif_emu_at_fire_available(void);
+
+/* Bench `attime`: split the {at} transport cost (waveform build vs RMTMEM load, us) with synthetic
+ * data — no reader needed. Writes 0s when the RMT path isn't up. Idle-only (shares build buffers). */
+void nocsif_emu_at_profile(unsigned *build_us, unsigned *load_us, unsigned *nsym);
+
+/* Bench `atseg`: last transparent {at} reply's post-cipher window split (us) — transparent-mode command
+ * issue vs prepare() (build+load+int-ops+pad route) vs the FDT gate spin + TX-issue stamp. Captured on a
+ * REAL reply, so run a door exchange first; reads 0s until one has happened. Diagnostic only. */
+void nocsif_emu_at_seg_us(unsigned *cmd_us, unsigned *prep_us, unsigned *gate_us);
+
+/* W5-F: select the Classic-emu {at} reply path — 1 = Flipper transparent-mode + RMT waveform (default),
+ * 0 = FIFO fast arm (software FDT gate), 2 = FIFO + chip-FDT hardware edge placement (nonce mechanism).
+ * Applied at the next emu session start (safe to call any time). Get returns the configured mode (not
+ * whether the RMT channel actually came up; the log/emustat atFast shows that). */
+void nocsif_nfc_set_emu_at_mode(int mode);
+int  nocsif_nfc_get_emu_at_mode(void);
 
 /* ---- W5-E1: listen-path timing instrumentation (card-emulation RF foundation) --------------
  *
@@ -866,9 +947,10 @@ const nocsif_nfc_timing_t *nocsif_nfc_timing_data(void);
  *   - keys_incomplete : a sector-keyed card whose sectors/keys are not all recovered yet. MORE of the
  *                       tag can still be opened (a reader and/or a longer read and/or a dictionary key
  *                       check), so this is a "read deeper" notice.
- *   - handshake_limited: the live encrypted/application handshake a real reader runs is NOT serviceable
- *                       under the polled model, regardless of keys. Filling every sector never makes the
- *                       watch open a door — it still answers UID/ATQA/SAK only.
+ *   - handshake_limited: the live application exchange an ISO-DEP (DESFire / EMV / Type-4) reader runs is
+ *                       NOT serviceable under the polled model, so such a card answers identity only.
+ *                       (MIFARE Classic's CRYPTO1 sector handshake IS served now — bare-metal ISR reply,
+ *                       door-validated — so the Classic branch no longer sets this.)
  *
  * NOTE: the canonical DEFINITION lives in ui.c (next to the Read-result wording it feeds), not in
  * nfc.cpp — it produces the UI notice text. Declared here so the Saved-tag screen links the identical
@@ -876,7 +958,7 @@ const nocsif_nfc_timing_t *nocsif_nfc_timing_data(void);
 typedef enum {
     NOCSIF_NFC_EMU_FEAS_NONE = 0, /* cannot be presented on this radio at all (not NFC-A)          */
     NOCSIF_NFC_EMU_FEAS_UID,      /* EM2: UID / ATQA / SAK only — identity answers reliably         */
-    NOCSIF_NFC_EMU_FEAS_PARTIAL,  /* identity + best-effort content (T2T / ISO-DEP), lenient readers */
+    NOCSIF_NFC_EMU_FEAS_PARTIAL,  /* identity + served content (T2T pages, MIFARE Classic CRYPTO1); strict readers timing-dependent */
     NOCSIF_NFC_EMU_FEAS_FULL,     /* identity + full stored image served (static NFC Forum tag)      */
 } nocsif_nfc_emu_feasibility_t;
 

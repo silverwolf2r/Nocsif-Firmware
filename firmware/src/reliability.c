@@ -200,7 +200,7 @@ void nocsif_reliability_boot_check(void)
     have_dump = (esp_core_dump_image_check() == ESP_OK);
 #endif
 #if NOCSIF_REL_KEEP_COREDUMP
-    bool crash = reason_is_crash(r);            /* a kept image is old news, not new evidence */
+    bool crash = reason_is_crash(r);    /* a kept image is old news, not new evidence */
 #else
     bool crash = reason_is_crash(r) || have_dump;
 #endif

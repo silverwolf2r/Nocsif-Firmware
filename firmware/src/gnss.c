@@ -30,6 +30,7 @@
 #include "esp_memory_utils.h"       /* esp_ptr_external_ram — PSRAM-stack placement probe */
 #include "weather.h"        /* feed each valid fix to Weather (auto-follow + geofence) */
 #include "sdcard.h"         /* nocsif_sdcard_lock/unlock — shared SPI3 (GPX log) */
+#include "ltemode.h"        /* nocsif_ltemode_active — the interrupts are locked for longer there */
 #include "usb_gadget.h"     /* nocsif_usb_gadget_claim_sd — own /sd away from USB-MSC while writing */
 #include "wifi.h"           /* wardrive: passive monitor AP table + control (WiFi+GPS fusion) */
 
@@ -867,8 +868,11 @@ static bool ensure_uart(void)
         ESP_LOGE(TAG, "uart_set_pin failed: %s", esp_err_to_name(e));
         return false;
     }
-    /* PPS is an input to the SoC (module output; only pulses when locked) —
-     * configured for completeness, unused by the proof-of-life. */
+    /* LTE Mode's receiver locks the interrupts for up to 16 ms (docs/design/lte-coexistence.md): 61 bytes at this speed. The UART holds 128
+     * and calls at 120, which is too late then; at 48 nothing is lost. */
+    if (nocsif_ltemode_active()) (void)uart_set_rx_full_threshold(GNSS_UART_PORT, 48);
+    /* PPS is an input to the SoC (module output; only pulses when locked) — configured for
+     * completeness, unused by the proof-of-life. */
     gpio_config_t pps = {
         .pin_bit_mask = 1ULL << GNSS_PIN_PPS,
         .mode = GPIO_MODE_INPUT,

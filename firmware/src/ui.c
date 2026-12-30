@@ -39,6 +39,7 @@
  * costs one full flush per tick.
  */
 #include "ui.h"
+#include "hot.h"              /* NOCSIF_HOT: this file is -Os; the flush / mirror pixel loops stay -O2 */
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -72,6 +73,9 @@
 #include "buttons.h"         /* UI-shell P4.4b: nocsif_buttons_set_pwr_double_enabled (picker) */
 #include "reliability.h"     /* Reliability A2: reset reason + last-crash record (Diagnostics)  */
 #include "coex.h"            /* NOCSIF_DMA_CAPS + nocsif_int_dma_largest/_free — shared int-DMA gauge */
+#include "ltemode.h"                 /* LTE Mode: Wi-Fi and Bluetooth are off, Cyber has the LTE tools */
+#include "ltewatch.h"
+#include "nomodem.h"
 #include "trmode.h"          /* Travel Router mode: paused apps, enter / exit prompts, the router dashboard */
 #include "qos.h"             /* Travel Router dashboard: per-device usage + calls-first */
 #include "governor.h"        /* §4.6 P1: WiFi power policy — parked/wake + the Connectivity settings rows */
@@ -878,6 +882,7 @@ static void control_timer_deleted_cb(lv_event_t *e)
  * LVGL-task-safe like the other live getters. */
 static const char *usb_hid_badge_str(void)
 {
+    if (nocsif_ltemode_active()) return nocsif_power_charging() == NOCSIF_CHG_CHARGING ? "" : "LTE";   /* the bolt needs the place */
     return (nocsif_usb_gadget_mode() == NOCSIF_USB_MODE_HID) ? "HID" : "";
 }
 
@@ -952,6 +957,7 @@ typedef enum {
     ALERT_KIND_CAMERA,   /* body-worn camera nearby (background)                    */
     ALERT_KIND_GLASSES,  /* camera / smart glasses nearby (background)              */
     ALERT_KIND_CELL,     /* cellular-band anomaly (Cell-Band Monitor, Tier 1)       */
+    ALERT_KIND_TOWER,    /* LTE Mode's Watch for changes: a tower is new, odd, gone */
     ALERT_KIND_N,
 } alert_kind_t;
 
@@ -1003,13 +1009,14 @@ static const char *alert_kind_icon(alert_kind_t k)
     case ALERT_KIND_CAMERA:  return NOCSIF_ICON_HUNT;
     case ALERT_KIND_GLASSES: return NOCSIF_ICON_HUNT;
     case ALERT_KIND_CELL:    return NOCSIF_ICON_RADIO;
+    case ALERT_KIND_TOWER:   return NOCSIF_ICON_PHONE;
     default:                 return NOCSIF_ICON_SYS;
     }
 }
 static const char *alert_kind_name(alert_kind_t k)
 {
     static const char *const n[ALERT_KIND_N] = { "System", "Phone", "Alarm", "Timer", "Battery", "Weather",
-        "Signal", "Wi-Fi", "Tracker", "Drone", "Skimmer", "Body Cam", "Glasses", "Cell" };
+        "Signal", "Wi-Fi", "Tracker", "Drone", "Skimmer", "Body Cam", "Glasses", "Cell", "Towers" };
     return ((unsigned)k < ALERT_KIND_N) ? n[k] : "System";
 }
 
@@ -1246,9 +1253,13 @@ static bool nocsif_ui_require_sd(void)
     return false;
 }
 
-static int64_t s_alert_notify_cool;   /* suppress a repeat sound / wake within a short window */
+void nocsif_app_toast(const char *msg) { nocsif_toast(msg); }   /* app kit */
 
-static void alert_notify(alert_kind_t kind)
+static int64_t s_alert_notify_cool;   /* suppress a repeat sound / wake within a short window */
+static bool    s_alert_was_soft;      /* ... but a full alert after a soft one is no repeat */
+
+/* soft: one low tone and a short buzz, for what is only good to know. */
+static void alert_notify_as(alert_kind_t kind, bool soft)
 {
     if (s_booting) return;                       /* boot splash: to the log silently */
     if (ui_dnd_active()) {                       /* DND / Movie: to the log silently (no sound/buzz/wake/banner) */
@@ -1263,25 +1274,30 @@ static void alert_notify(alert_kind_t kind)
     bool want_snd = alert_cfg_get(kind, "al_snd", "alert_snd",   1) && !nocsif_audio_muted() && nocsif_audio_tx_ready();
     bool want_lgt = alert_cfg_get(kind, "al_lgt", "alert_light", 1) && nocsif_display_is_asleep();
     bool want_vib = alert_cfg_get(kind, "al_vib", "alert_vib", 1) && nocsif_haptic_enabled() && nocsif_haptic_available();
-    if ((want_snd || want_lgt || want_vib) && now >= s_alert_notify_cool) {
+    if ((want_snd || want_lgt || want_vib) && (now >= s_alert_notify_cool || (s_alert_was_soft && !soft))) {
         if (want_snd) {
             uint8_t v = alert_vol_pct(kind);
-            nocsif_audio_tone(1568, 90, v);       /* rising two-tone attention chime (its own volume) */
-            nocsif_audio_tone(2093, 120, v);
+            if (soft) nocsif_audio_tone(1175, 90, (uint8_t)(v / 2));
+            else {
+                nocsif_audio_tone(1568, 90, v);   /* rising two-tone attention chime (its own volume) */
+                nocsif_audio_tone(2093, 120, v);
+            }
         }
-        if (want_vib) nocsif_haptic_play(NOCSIF_HAPTIC_ALERT);   /* obvious buzz (master Haptics gate) */
+        if (want_vib) nocsif_haptic_play(soft ? NOCSIF_HAPTIC_DOUBLE : NOCSIF_HAPTIC_ALERT);   /* obvious buzz (master Haptics gate) */
         if (want_lgt) {
             screen_wake();
             lv_display_trigger_activity(NULL);    /* count as activity so the screen-timeout restarts */
         }
         s_alert_notify_cool = now + 1500000;      /* 1.5 s */
-        ESP_LOGI(TAG, "alert %s: sound=%d buzz=%d wake=%d", alert_kind_name(kind), want_snd, want_vib, want_lgt);
+        s_alert_was_soft = soft;
+        ESP_LOGI(TAG, "alert %s: sound=%d buzz=%d wake=%d%s", alert_kind_name(kind), want_snd, want_vib, want_lgt, soft ? " (soft)" : "");
     } else {
         ESP_LOGI(TAG, "alert %s: sound=%d buzz=%d wake=%d%s", alert_kind_name(kind), 0, 0, 0,
                  (want_snd || want_lgt || want_vib) ? " (cooldown)" : "");
     }
     if (alert_cfg_get(kind, "al_prv", "alert_prev", 1)) alert_preview_show();
 }
+static void alert_notify(alert_kind_t kind) { alert_notify_as(kind, false); }
 
 /* Push an Alert-Center entry AND run the notification layer (sound / light / preview). Use this for the
  * ingested + background sources; alarms & timers push via alert_log_push directly (own ring chime). */
@@ -1445,7 +1461,7 @@ static void alerts_ingest_tick(void)
     /* Anti-stalk follow alert — ~4 s. When "Follow alert" (Nearby Trackers) is on, hold a background BLE
      * scan and post one alert per tracker that stays with you >= 8 min. Power cost: the observer runs in
      * the background while this is on. Gated on safe mode. */
-    if ((t % 8) == 6 && nocsif_settings_get_i32("trk_follow", 0) && !nocsif_reliability_safe_mode() && !nocsif_trmode_active()) {
+    if ((t % 8) == 6 && nocsif_settings_get_i32("trk_follow", 0) && !nocsif_radios_off() && !nocsif_trmode_active()) {
         nocsif_ble_request_scan_bg();               /* keep a background scan so trackers keep refreshing */
         char lbl[80];
         uint8_t taddr[6], ttype;
@@ -1462,7 +1478,7 @@ static void alerts_ingest_tick(void)
      * controller is resident, so this costs power, not WiFi) and post ONE alert per new device/drone that
      * stays in range a few seconds. The skimmer/camera/glasses alerts carry the address so a tap opens the
      * device detail; drones have no per-address BLE detail. All gated on safe mode. */
-    if ((t % 8) == 1 && nocsif_settings_get_i32("drn_alert", 0) && !nocsif_reliability_safe_mode() && !nocsif_trmode_active()) {
+    if ((t % 8) == 1 && nocsif_settings_get_i32("drn_alert", 0) && !nocsif_radios_off() && !nocsif_trmode_active()) {
         nocsif_ble_request_scan_bg();
         char lbl[80]; uint8_t daddr[6], datype;
         if (nocsif_ble_drone_nearby(3000u, lbl, sizeof lbl, daddr, &datype)) {
@@ -1470,7 +1486,7 @@ static void alerts_ingest_tick(void)
             memcpy(s_alog[0].addr, daddr, 6); s_alog[0].atype = datype; s_alog[0].has_addr = true;
         }
     }
-    if ((t % 8) == 3 && nocsif_settings_get_i32("skm_alert", 0) && !nocsif_reliability_safe_mode() && !nocsif_trmode_active()) {
+    if ((t % 8) == 3 && nocsif_settings_get_i32("skm_alert", 0) && !nocsif_radios_off() && !nocsif_trmode_active()) {
         nocsif_ble_request_scan_bg();
         char lbl[80]; uint8_t a[6], at;
         if (nocsif_ble_skimmer_nearby(3000u, lbl, sizeof lbl, a, &at)) {
@@ -1478,7 +1494,7 @@ static void alerts_ingest_tick(void)
             memcpy(s_alog[0].addr, a, 6); s_alog[0].atype = at; s_alog[0].has_addr = true;
         }
     }
-    if ((t % 8) == 5 && nocsif_settings_get_i32("cam_alert", 0) && !nocsif_reliability_safe_mode() && !nocsif_trmode_active()) {
+    if ((t % 8) == 5 && nocsif_settings_get_i32("cam_alert", 0) && !nocsif_radios_off() && !nocsif_trmode_active()) {
         nocsif_ble_request_scan_bg();
         char lbl[80]; uint8_t a[6], at;
         /* 1 s dwell (vs 3 s for the other recon alerts): a body cam is a strong, low-false-positive
@@ -1489,7 +1505,7 @@ static void alerts_ingest_tick(void)
             memcpy(s_alog[0].addr, a, 6); s_alog[0].atype = at; s_alog[0].has_addr = true;
         }
     }
-    if ((t % 8) == 7 && nocsif_settings_get_i32("glass_alert", 0) && !nocsif_reliability_safe_mode() && !nocsif_trmode_active()) {
+    if ((t % 8) == 7 && nocsif_settings_get_i32("glass_alert", 0) && !nocsif_radios_off() && !nocsif_trmode_active()) {
         nocsif_ble_request_scan_bg();
         char lbl[80]; uint8_t a[6], at;
         if (nocsif_ble_glass_nearby(3000u, lbl, sizeof lbl, a, &at)) {
@@ -1540,6 +1556,13 @@ static void header_tick_cb(lv_timer_t *t)
     ui_accent_tick();           /* P8 v2.5: hub + list-row connected-state accents */
     batt_saver_refresh();       /* M11 power P4: auto-enter/leave Battery Saver on the battery % */
     tm_bg_tick();               /* M11 C1·2: fire the countdown timer even when its screen is closed */
+    if (nocsif_ltemode_active()) {
+        const char *done = nocsif_lte_bg_tick();   /* a tower search ended while its screen was closed */
+        if (done) { nocsif_toast(done); nocsif_haptic_play(1); }
+        char title[40], body[100];
+        const int tell = nocsif_lte_watch_tick(title, sizeof title, body, sizeof body);      /* Watch for changes, screen on or off */
+        if (tell) { alert_log_push(ALERT_KIND_TOWER, title, body); alert_notify_as(ALERT_KIND_TOWER, tell == 1); }
+    }
     alarm_bg_tick();            /* M11 C1·4: fire a matching alarm even when its screen is closed */
     alert_tick();               /* M11 C1: pump the ring chime + snooze while an alert is up */
     alerts_ingest_tick();       /* Alert Center: poll phone/battery/radio/weather into the log */
@@ -1667,6 +1690,7 @@ typedef struct {
 static lv_obj_t *build_home(void);
 static lv_obj_t *build_life(void);      /* P8 v2.2 — Life category (Watch band re-homed)      */
 static lv_obj_t *build_cyber(void);     /* P8 v2.2 — Cyber category (Operations band re-homed) */
+static lv_obj_t *build_lte(void);       /* Cyber > LTE Mode, in the mode */
 static lv_obj_t *build_audio_player(void); /* Life > Audio Player — play .wav/.mp3 from /sd/nocsif/Audio */
 static lv_obj_t *build_audio_hub(void);    /* grab-bag batch: Life > Audio hub (Player / Tuner / Piano Tuner) */
 static const nocsif_app_desc_t k_app_level;        /* grab-bag batch: Life > Level (IMU bubble level)            */
@@ -1907,6 +1931,14 @@ static const app_t k_screens[] = {
     APP_DESC(k_app_ble_drone),      /* ble.drone — Drone Detection (PSRAM app state) */
     /* M7-P4·2 — "Signal Hunt" pins a device and hunts it by live RSSI gradient. */
     APP_DESC(nocsif_app_hunt),           /* hunt       — apps/hunt.c (Signal Hunt) */
+    /* 2G to 5G cells through the ESP32-S3's own radio: a mode of its own, receive-only (ltemode.h), and its tools. */
+    APP_DESC(nocsif_app_ltescan),        /* ltescan    — apps/ltescan.c (LTE Mode) */
+    APP_DESC(nocsif_app_lte_find),       /* lte.*      — apps/lte.c */
+    APP_DESC(nocsif_app_lte_watch),      /* lte.watch  — apps/lte_watch.c */
+    APP_DESC(nocsif_app_lte_live),
+    APP_DESC(nocsif_app_lte_settings),
+    { "lte",       "LTE Mode",        NOCSIF_ICON_PHONE,   build_lte,   NULL, true },   /* its menu, only in the mode: lte_route() */
+    { "lte.leave", "Leave LTE Mode",  NOCSIF_ICON_REFRESH, build_lte,   NULL, true },   /* an action: app_drill() */
     /* Omit list — the addresses dropped at ingestion (your own / known devices). */
     APP_DESC(nocsif_app_ble_omit),       /* ble.omit   — apps/omit.c */
     /* M7-P2 — "GATT Explore" connects to a device and walks its service/characteristic tree. */
@@ -2033,7 +2065,8 @@ static const app_t k_screens[] = {
     { "ble.hid.macros", "Run Macro",    NOCSIF_ICON_AUTO, build_macro_pick, NULL, true },
 };
 
-#define APP_MAX 128
+/* Every screen above, and room for the stubs that menus add (app_get_or_stub). Counted: a fixed 128 was too few, and apps_init wrote past it. */
+#define APP_MAX ((int)(sizeof k_screens / sizeof k_screens[0]) + 32)
 static app_t *s_apps;   /* PSRAM pool (APP_MAX), allocated in ui_live_pools_init before apps_init */
 static int   s_app_n;
 
@@ -2113,12 +2146,45 @@ static lv_obj_t *app_ensure(const char *id)
     return a->root;
 }
 
+/* LTE Mode: its tools exist only there, and there what needs Wi-Fi, Bluetooth or their memory does not. Returns the id to open
+ * instead (a shortcut may name one of the others), NULL after saying why not. */
+static const char *lte_route(const char *id)
+{
+    if (id == NULL) return NULL;
+    const bool lte = nocsif_ltemode_active();
+    if (strcmp(id, "lte.hunt") == 0) return "hunt";      /* an old shortcut: it was a screen of its own */
+    if (!lte && strncmp(id, "lte", 3) == 0 && (id[3] == '\0' || id[3] == '.')) return "ltescan";
+    if (lte && strcmp(id, "ltescan") == 0) return "lte";     /* the menu row is the same one in both */
+    if (nocsif_ltemode_app_paused(id)) { nocsif_toast("Off in LTE Mode"); return NULL; }
+    return id;
+}
+
+/* Leaving restarts the watch, which would end a running search without a word, or what Watch for changes has learned so far (what it watches
+ * for is kept): then only a second tap leaves. */
+static void lte_leave(void)
+{
+    static uint32_t asked_ms;
+    struct nomodem_now n;
+    nomodem_now(&n);
+    ltewatch_t w;
+    nocsif_ltewatch_get(&w);
+    const bool learns = w.mode == LTEWATCH_LEARN && !w.made_up, asks = learns || (n.job == NOMODEM_SCAN && !n.stopping);
+    const uint32_t since = lv_tick_elaps(asked_ms);
+    if (!asks || (asked_ms && since > 400 && since < 5000)) { nocsif_ltemode_leave(); return; }
+    if (asked_ms && since <= 400) return;                            /* one tap that bounced */
+    asked_ms = lv_tick_get() | 1;
+    nocsif_toast(learns ? "Still learning the towers here. Tap again to stop it and leave." : "Still searching for towers. Tap again to stop it and leave.");
+    lv_timer_set_period(s_toast_timer, 4800);
+}
+
 void nocsif_app_launch(const char *id)
 {
     if (id && strcmp(id, "flash") == 0) { cc_flashlight_open(); return; }   /* action: the torch overlay, via FN / peek / picker */
     if (id && strcmp(id, "dnd")   == 0) { dnd_toggle();                  return; }   /* action: toggle Do Not Disturb */
     if (id && strcmp(id, "movie") == 0) { movie_toggle(); return; }  /* action: toggle Movie mode */
     if (nocsif_trmode_app_paused(id)) { nocsif_toast("Paused in Travel Router mode"); return; }
+    if (id && strcmp(id, "lte.leave") == 0 && nocsif_ltemode_active()) { lte_leave(); return; }
+    if (id && (id = lte_route(id)) == NULL) return;
     app_t *a = id ? app_get(id) : NULL;
     if (!a || !a->enabled) {
         ESP_LOGW(TAG, "launch '%s': %s", id ? id : "(null)", a ? "disabled stub" : "unregistered");
@@ -2155,6 +2221,8 @@ static void app_drill(const char *id)
     if (id && strcmp(id, "dnd")   == 0) { dnd_toggle();                  return; }   /* action row: toggle Do Not Disturb */
     if (id && strcmp(id, "movie") == 0) { movie_toggle(); return; }  /* action row: toggle Movie mode */
     if (nocsif_trmode_app_paused(id)) { nocsif_toast("Paused in Travel Router mode"); return; }
+    if (id && strcmp(id, "lte.leave") == 0 && nocsif_ltemode_active()) { lte_leave(); return; }
+    if (id && (id = lte_route(id)) == NULL) return;
     app_t *a = id ? app_get(id) : NULL;
     if (!a || !a->enabled) {
         ESP_LOGW(TAG, "drill '%s': %s", id ? id : "(null)", a ? "disabled stub" : "unregistered");
@@ -2235,7 +2303,8 @@ static void app_row(lv_obj_t *list, const rowspec_t *r)
 
 static void add_rows(lv_obj_t *list, const rowspec_t *rows, size_t n)
 {
-    for (size_t i = 0; i < n; i++) app_row(list, &rows[i]);
+    for (size_t i = 0; i < n; i++)
+        if (!nocsif_ltemode_app_paused(rows[i].id)) app_row(list, &rows[i]);   /* LTE Mode: without Wi-Fi's and Bluetooth's */
 }
 #define ROWS(list, arr) add_rows((list), (arr), sizeof(arr) / sizeof((arr)[0]))
 
@@ -2307,14 +2376,31 @@ static const rowspec_t k_cyber_rows[] = {   /* submenus first, then leaves — a
     { "lora", "Sub-GHz / LoRa",  NOCSIF_ICON_RADIO, NULL, NOCSIF_TAG_NONE },
     { "usb",  "USB Gadget",      NOCSIF_ICON_USB,   NULL, NOCSIF_TAG_NONE },
     { "wifi", "WiFi",            NOCSIF_ICON_WIFI,  NULL, NOCSIF_TAG_NONE },
+    { "ltescan", "LTE Mode",     NOCSIF_ICON_PHONE, "",   NOCSIF_TAG_VALUE, nocsif_lte_tag },   /* the way into it; in it k_lte_rows */
     { "hunt", "Signal Hunt",     NOCSIF_ICON_HUNT,  NULL, NOCSIF_TAG_NONE },
+};
+/* Cyber > LTE Mode while the watch is in it (ltemode.h). */
+static const rowspec_t k_lte_rows[] = {
+    { "lte.find",     "Find Towers",    NOCSIF_ICON_PHONE,   "", NOCSIF_TAG_VALUE, nocsif_lte_find_tag },
+    { "lte.watch",    "Watch for changes", NOCSIF_ICON_BELL, "", NOCSIF_TAG_VALUE, nocsif_lte_watch_tag },
+    { "lte.live",     "Live Radio",     NOCSIF_ICON_MON,     NULL, NOCSIF_TAG_NONE },
+    { "lte.settings", "LTE Settings",   NOCSIF_ICON_SYS,     NULL, NOCSIF_TAG_NONE },
+    { "lte.leave",    "Leave LTE Mode", NOCSIF_ICON_REFRESH, "restarts", NOCSIF_TAG_VALUE },
 };
 static lv_obj_t *build_cyber(void)
 {
     lv_obj_t *content;
     lv_obj_t *scr = nocsif_screen_scaffold(
-        "Cyber", "radios " NOCSIF_DOT " protocols " NOCSIF_DOT " discovery", &content);
+        "Cyber", nocsif_ltemode_active() ? "LTE Mode " NOCSIF_DOT " no WiFi or Bluetooth"
+                                         : "radios " NOCSIF_DOT " protocols " NOCSIF_DOT " discovery", &content);
     ROWS(nocsif_menu_list(content), k_cyber_rows);
+    return scr;
+}
+static lv_obj_t *build_lte(void)
+{
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("LTE Mode", "cell towers and radio signals", &content);
+    ROWS(nocsif_menu_list(content), k_lte_rows);
     return scr;
 }
 
@@ -2609,6 +2695,7 @@ static void alert_open_entry(uint32_t alert_id)
         case ALERT_KIND_WEATHER: dest = "weather";        break;   /* Weather              */
         case ALERT_KIND_WIFI:    dest = "wifi.anomalies"; break;   /* Wi-Fi Anomalies      */
         case ALERT_KIND_CELL:    dest = "lora.cellmon";   break;   /* Cell-Band Monitor    */
+        case ALERT_KIND_TOWER:   dest = "lte.watch";      break;   /* Watch for changes (outside LTE Mode: its door) */
         default: break;
         }
         if (dest) { nocsif_app_launch(dest); return; }
@@ -16696,14 +16783,19 @@ nocsif_nfc_emu_feas_t nocsif_nfc_emulation_feasibility(const nocsif_nfc_info_t *
     }
 
     if (classic) {
-        f.level = NOCSIF_NFC_EMU_FEAS_UID;
-        f.handshake_limited = true;   /* CRYPTO1 sector handshake is never serviceable under the polled model */
+        /* Full MIFARE Classic CRYPTO1 emulation (first-auth nonce + encrypted sector reads) is served from
+         * the bare-metal ISR reply path and is door-validated on a real strict reader. So this is NOT
+         * "UID only" and the sector handshake IS serviceable. It is timing-sensitive (a strict reader still
+         * depends on coupling + reply alignment) and only sectors whose keys were recovered can be served,
+         * hence PARTIAL with a reason that states the real caveat instead of the old "not serviceable". */
+        f.level = NOCSIF_NFC_EMU_FEAS_PARTIAL;
+        f.handshake_limited = false;
         f.keys_incomplete = (info->mf_sectors_total == 0 ||
                              info->mf_sectors_found < info->mf_sectors_total);
         if (f.keys_incomplete)
-            f.reason = "Not all sectors/keys are recovered. Unlocking the rest needs a reader and/or a longer read and/or a dictionary key check. Even then, this watch presents the UID/ATQA/SAK only " NOCSIF_NDASH " the encrypted CRYPTO1 sector handshake a door reader runs is not serviceable here.";
+            f.reason = "Not all sectors' keys are recovered " NOCSIF_NDASH " reading the rest needs a reader and/or a longer read and/or a dictionary key check. The recovered sectors emulate with full CRYPTO1 auth; a door reads only the sector it checks, so a partial dump can still open it.";
         else
-            f.reason = "This watch presents the UID/ATQA/SAK only. The encrypted CRYPTO1 sector handshake a door reader runs is not serviceable here, even with every sector key.";
+            f.reason = "Full MIFARE Classic CRYPTO1 emulation (auth + sector reads), door-validated. A strict reader still depends on good coupling and reply timing.";
         return f;
     }
 
@@ -17760,9 +17852,10 @@ static void nr_render_result(void)
     }
 
     /* RD — honest read-time notice (owner's paramount item): a sector-keyed card whose sectors/keys
-     * are not all recovered gets a RED note that reading the rest needs a reader and/or a longer read
-     * and/or a dictionary key check — and that even then this watch can present the identity only. One
-     * source of truth with the Emulate warning: nocsif_nfc_emulation_feasibility(). */
+     * are not all recovered gets a note that reading the rest needs a reader and/or a longer read
+     * and/or a dictionary key check. (The recovered sectors still emulate with full CRYPTO1 auth, so
+     * the text no longer claims identity-only.) One source of truth with the Emulate warning:
+     * nocsif_nfc_emulation_feasibility(). */
     {
         nocsif_nfc_emu_feas_t feas = nocsif_nfc_emulation_feasibility(in);
         if (feas.keys_incomplete && feas.reason != NULL) {
@@ -21032,6 +21125,18 @@ static void nfc_write_copylast_cb(lv_event_t *e)
     if (!nfc_stage_src(in)) return;
     lv_obj_t *r = nocsif_app_open(&k_app_nfc_write, NULL); if (r) nocsif_nav_push(r);
 }
+/* Copy the last-read tag onto a magic (UID-changeable) tag — same source as "Copy last read" above, but
+ * routes to the Magic screen (block-0 / UID rewrite) instead of the generic write editor. Mirrors
+ * NFC Tools -> "Copy to magic tag" (nfc_tools_magic_cb); offered here so both copy paths sit together in
+ * the Write chooser. */
+static void nfc_write_magic_cb(lv_event_t *e)
+{
+    (void)e;
+    const nocsif_nfc_info_t *in = nocsif_nfc_last_info();
+    if (!in->present) { nocsif_toast("no recent read"); return; }
+    if (!nfc_stage_src(in)) return;
+    app_drill("nfc.magic");
+}
 static void nfc_write_clone_cb(lv_event_t *e) { (void)e; app_drill("nfc.saved"); }
 static lv_obj_t *build_nfc_write(void)
 {
@@ -21044,6 +21149,7 @@ static lv_obj_t *build_nfc_write(void)
     wifi_menu_row(content, "Text / link / more", NOCSIF_WHITE, "NDEF", NULL, nfc_write_ndef_cb,     NULL);
     wifi_menu_row(content, "Clone a saved tag",  NOCSIF_WHITE, NULL,   NULL, nfc_write_clone_cb,    NULL);
     wifi_menu_row(content, "Copy last read",     NOCSIF_WHITE, NULL,   NULL, nfc_write_copylast_cb, NULL);
+    wifi_menu_row(content, "Copy to magic tag",  NOCSIF_WHITE, NULL,   NULL, nfc_write_magic_cb,    NULL);
     wifi_menu_row(content, "Raw block editor",   NOCSIF_WHITE, "hex",  NULL, nfc_write_new_cb,      NULL);
 
     lv_obj_t *note = lv_label_create(content);
@@ -22068,7 +22174,6 @@ static lv_obj_t *build_nfc_tap_data(void)
 static const rowspec_t k_nfc_tools_rows[] = {
         { "nfc.tap",         "Tap Actions",   NOCSIF_ICON_USB,   NULL, NOCSIF_TAG_NONE },
         { "nfc.keyrec",      "Key Recovery",  NOCSIF_ICON_KEY,   NULL, NOCSIF_TAG_NONE },
-        { "nfc.keydict",     "Key Dictionary",NOCSIF_ICON_KEY,   NULL, NOCSIF_TAG_NONE },
         { "nfc.probe",       "Material Probe",NOCSIF_ICON_MON,   NULL, NOCSIF_TAG_NONE },
 };
 /* #3 — Copy / Magic live here (NFC Tools), not on the Read result, and clone the LAST-READ tag as the
@@ -22193,11 +22298,10 @@ static lv_obj_t *build_nfc_keyrec(void)
     lv_obj_set_style_pad_bottom(note, 10, 0);
 
     wifi_menu_row(content, "Auto-recover (autopwn)", NOCSIF_GOLD,  NULL, NULL, nfc_keyrec_autopwn_cb,   NULL);
-    wifi_menu_row(content, "Dictionary attack",     NOCSIF_WHITE, NULL, NULL, nfc_keyrec_dict_cb,      NULL);
+    wifi_menu_row(content, "Key dictionary",        NOCSIF_WHITE, nocsif_keydict_mode_str(), NULL, nfc_keyrec_keydict_cb, NULL);
     wifi_menu_row(content, "Capture from reader",   NOCSIF_WHITE, NULL, NULL, nfc_keyrec_capture_cb,   NULL);
     wifi_menu_row(content, "Recover nested keys",   NOCSIF_WHITE, NULL, NULL, nfc_keyrec_nested_cb,    NULL);
     wifi_menu_row(content, "Self-test the solver",  NOCSIF_WHITE, NULL, NULL, nfc_keyrec_nselftest_cb, NULL);
-    wifi_menu_row(content, "Key dictionary",        NOCSIF_WHITE, nocsif_keydict_mode_str(), NULL, nfc_keyrec_keydict_cb, NULL);
 
     lv_obj_t *hint = lv_label_create(content);
     lv_label_set_text(hint, "Darkside / hardnested aren't on-watch yet " NOCSIF_NDASH " Auto-recover says "
@@ -22218,6 +22322,7 @@ static lv_obj_t *build_nfc_keyrec(void)
  * so the rebuild never deletes the row whose own tap is still running. */
 static lv_obj_t *s_kd_body;              /* the repopulated body (mode + counts + custom rows)    */
 static lv_obj_t *build_nfc_keyentry(void);
+static lv_obj_t *build_nfc_keymanage(void);
 static void kd_populate(lv_obj_t *body);
 
 static void kd_repopulate_async(void *u)
@@ -22291,12 +22396,16 @@ static void kd_remove_cb(lv_event_t *e)
     if (root) nocsif_nav_push(root);
 }
 static void kd_deleted_cb(lv_event_t *e) { (void)e; s_kd_body = NULL; }
+static void kd_manage_cb(lv_event_t *e)  { (void)e; lv_obj_t *r = build_nfc_keymanage(); if (r) nocsif_nav_push(r); }
 
-/* Fill the manager body: mode row + active-set summary + Add/Import + the custom-key list. */
+/* Fill the manager body: dictionary-attack action + mode + active-set summary + Manage + custom keys. */
 static void kd_populate(lv_obj_t *body)
 {
     int active = nocsif_keydict_count();
 
+    /* Dictionary attack leads the screen: sweep the whole active set (plus the big recovery tier) against
+     * a held card. Opens its own auto-arming operation screen (nfc.op.dict, shared with Key Recovery). */
+    wifi_menu_row(body, "Dictionary attack", NOCSIF_GOLD, NULL, NULL, nfc_keyrec_dict_cb, NULL);
     wifi_menu_row(body, "Mode", NOCSIF_WHITE, nocsif_keydict_mode_str(), NULL, kd_mode_cb, NULL);
 
     char sub[80];
@@ -22326,18 +22435,15 @@ static void kd_populate(lv_obj_t *body)
     lv_obj_t *note = lv_label_create(body);
     lv_label_set_text(note, "Standard + extended are built in; custom keys you add (or that key recovery "
                             "finds) lead the active set, and are the whole set in Custom mode. Off skips "
-                            "the dictionary attack. Custom keys mirror to " NOCSIF_KEYDICT_DIR "/custom.dic "
-                            "\xE2\x80\x94 hand-edit it over USB File Share, then Import to add new keys or "
-                            "Reload to make the list match the file (dropping any you deleted).");
+                            "the dictionary attack. Add, import and reload custom keys under Manage "
+                            "dictionary below.");
     nocsif_label_font_scaled(note, &nocsif_mono_11);
     lv_obj_set_style_text_color(note, NOCSIF_STEEL, 0);
     lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
     lv_obj_set_width(note, lv_pct(100));
     lv_obj_set_style_pad_bottom(note, 8, 0);
 
-    wifi_menu_row(body, "Add a key", NOCSIF_WHITE, NULL, NULL, kd_add_cb, NULL);
-    wifi_menu_row(body, "Import .dic from SD (merge)", NOCSIF_WHITE, NULL, NULL, kd_import_cb, NULL);
-    wifi_menu_row(body, "Reload custom.dic (replace)", NOCSIF_WHITE, NULL, NULL, kd_reload_cb, NULL);
+    wifi_menu_row(body, "Manage dictionary", NOCSIF_WHITE, NULL, NULL, kd_manage_cb, NULL);
 
     int nc = nocsif_keydict_custom_count();
     char hdr[48];
@@ -22386,6 +22492,32 @@ static lv_obj_t *build_nfc_keydict(void)
 
     kd_populate(body);
     lv_obj_add_event_cb(scr, kd_deleted_cb, LV_EVENT_DELETE, NULL);
+    return scr;
+}
+
+/* Manage dictionary — the custom-key maintenance actions split off the main Key Dictionary screen:
+ * add a key by hand, merge a dropped-in .dic, or reload the list to match the hand-editable mirror.
+ * The mutations repopulate the (background) Key Dictionary body via kd_refresh, so navigating back
+ * shows the updated set. */
+static lv_obj_t *build_nfc_keymanage(void)
+{
+    lv_obj_t *content;
+    lv_obj_t *scr = nocsif_screen_scaffold("Manage dictionary", "custom keys", &content);
+    lv_obj_set_style_pad_hor(content, 26, 0);
+
+    lv_obj_t *note = lv_label_create(content);
+    lv_label_set_text(note, "Custom keys mirror to " NOCSIF_KEYDICT_DIR "/custom.dic \xE2\x80\x94 hand-edit "
+                            "it over USB File Share, then Import to add new keys, or Reload to make the "
+                            "list match the file exactly (dropping any you deleted).");
+    nocsif_label_font_scaled(note, &nocsif_mono_11);
+    lv_obj_set_style_text_color(note, NOCSIF_STEEL, 0);
+    lv_label_set_long_mode(note, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(note, lv_pct(100));
+    lv_obj_set_style_pad_bottom(note, 10, 0);
+
+    wifi_menu_row(content, "Add a key", NOCSIF_WHITE, NULL, NULL, kd_add_cb, NULL);
+    wifi_menu_row(content, "Import .dic from SD (merge)", NOCSIF_WHITE, NULL, NULL, kd_import_cb, NULL);
+    wifi_menu_row(content, "Reload custom.dic (replace)", NOCSIF_WHITE, NULL, NULL, kd_reload_cb, NULL);
     return scr;
 }
 
@@ -24189,7 +24321,7 @@ static void lal_screen_tick(lv_timer_t *t)
         case LAL_ST_MSC:    snprintf(b, sizeof b, "paused " NOCSIF_DOT " File Share has the SD bus"); break;
         case LAL_ST_WEBDL:  snprintf(b, sizeof b, "paused " NOCSIF_DOT " download running"); break;
         case LAL_ST_SAFE:   snprintf(b, sizeof b, "paused " NOCSIF_DOT " safe mode"); break;
-        case LAL_ST_TRMODE: snprintf(b, sizeof b, "paused " NOCSIF_DOT " Travel Router mode"); break;
+        case LAL_ST_TRMODE: snprintf(b, sizeof b, "paused " NOCSIF_DOT " %s", nocsif_ltemode_active() ? "LTE Mode" : "Travel Router mode"); break;
         default:            snprintf(b, sizeof b, "armed " NOCSIF_DOT " starting"); break;
         }
     }
@@ -24431,7 +24563,7 @@ static void lora_alert_tick(void)
     lal_account(w, now);
 
     if (s_booting) { w->state = LAL_ST_BOOT; return; }
-    if (nocsif_trmode_active()) { w->state = LAL_ST_TRMODE; return; }   /* Travel Router mode: Sub-GHz is paused */
+    if (nocsif_trmode_active() || nocsif_ltemode_active()) { w->state = LAL_ST_TRMODE; return; }   /* these modes watch nothing in the background */
 
     /* File Share (USB-MSC) hands the raw microSD to the host, whose SPI3 sector reads bypass the SD lock
      * the survey holds — so a background survey collides with those reads on the shared bus and can
@@ -24912,7 +25044,7 @@ static void lora_carrier_from(float mhz)
  * learned for the window — without one there is nothing to compare against, so it stays idle. */
 static void cell_watch_tick(void)
 {
-    if (s_booting || nocsif_trmode_active()) return;   /* Travel Router mode: Sub-GHz is paused */
+    if (s_booting || nocsif_trmode_active() || nocsif_ltemode_active()) return;   /* these modes watch nothing in the background */
 
     if (nocsif_usb_gadget_mode() == NOCSIF_USB_MODE_MSC || nocsif_webdl_busy()) {
         if (s_cmw_sampling && nocsif_lora_surveying()) nocsif_lora_set_survey(false);
@@ -31641,6 +31773,7 @@ static void alert_cfg_row_cb(lv_event_t *e)
  * add_config_row) rather than wifi_menu_row's ud. */
 static void open_phone_alert_cfg(lv_event_t *e) { (void)e; alert_settings_open(ALERT_KIND_PHONE); }
 void nocsif_app_open_cell_alert_cfg(lv_event_t *e) { (void)e; alert_settings_open(ALERT_KIND_CELL); }   /* app kit (Cell-Band Monitor) */
+void nocsif_app_open_tower_alert_cfg(lv_event_t *e) { (void)e; alert_settings_open(ALERT_KIND_TOWER); }  /* app kit (LTE Mode's Watch for changes) */
 static void open_batt_alert_cfg(lv_event_t *e)  { (void)e; alert_settings_open(ALERT_KIND_BATTERY); }
 static const char *batt_alert_tag(void) { return alert_cfg_get(ALERT_KIND_BATTERY, "al_snd", "alert_snd", 1) ? "on" : "off"; }
 static void open_alarm_alert_cfg(lv_event_t *e) { (void)e; alert_settings_open(ALERT_KIND_ALARM); }
@@ -31657,7 +31790,7 @@ static const char *timer_alert_tag(void) { return alert_snd_vib_tag(ALERT_KIND_T
 static const alert_kind_t k_alert_types[] = {   /* alphabetical by alert_kind_name */
     ALERT_KIND_ALARM, ALERT_KIND_BATTERY, ALERT_KIND_CAMERA, ALERT_KIND_CELL, ALERT_KIND_DRONE,
     ALERT_KIND_GLASSES, ALERT_KIND_PHONE, ALERT_KIND_LORA, ALERT_KIND_SKIMMER, ALERT_KIND_TIMER,
-    ALERT_KIND_TRACKER, ALERT_KIND_WEATHER, ALERT_KIND_WIFI,
+    ALERT_KIND_TOWER, ALERT_KIND_TRACKER, ALERT_KIND_WEATHER, ALERT_KIND_WIFI,
 };
 static void alert_types_refresh_cb(lv_event_t *e)
 {
@@ -33081,7 +33214,7 @@ static void companion_stale_add(const lv_area_t *a)
     rect_list_add(s_stale_r, &s_stale_n, a->x1, a->y1, a->x2, a->y2);
 }
 /* Merge one capture's changed tiles (tile rows ty0..ty1) into the grid the mirror takes. */
-static void companion_wm_merge(const uint32_t *rows, int ty0, int ty1)
+NOCSIF_HOT static void companion_wm_merge(const uint32_t *rows, int ty0, int ty1)
 {
     if (!s_wm_tiles) return;
     bool any = false;
@@ -37460,6 +37593,7 @@ static int32_t ui_base_brightness(void)
     if (s_saver_active && b > SAVER_BRIGHT_CAP) b = SAVER_BRIGHT_CAP;
     return b;
 }
+uint8_t nocsif_ui_panel_brightness(void) { return (uint8_t)ui_base_brightness(); }
 static void ui_predim_cancel(void)
 {
     if (s_predim) {
@@ -37658,8 +37792,9 @@ static void movie_geofence_tick(void)
         autom_movie_set(false);                     /* left the set location: un-dims, restores, stops GNSS */
 }
 static void cc_wifi_cb(lv_event_t *e) { (void)e; if (s_cc_air) return;
-    if (nocsif_gov_wifi_parked()) {                         /* (section 4.6 P1) parked by the Governor, intent still on */
-        nocsif_gov_wifi_wake();                             /* a tap wakes it; the intent stays on */
+    if (nocsif_ltemode_active()) { nocsif_toast("WiFi is off in LTE Mode"); return; }
+    if (nocsif_gov_wifi_parked()) {                         /* §4.6 P1: parked by the Governor (intent on) */
+        nocsif_gov_wifi_wake();                             /* -> a tap wakes it; intent stays on */
         cc_radios_reflect();
         return;
     }
@@ -37673,10 +37808,13 @@ static void cc_ble_cb(lv_event_t *e)  { (void)e; if (s_cc_air) return;
      * held for the session). nocsif_ble_bt_set_enabled updates the master synchronously + persists
      * 'bt_master' itself, so the reflect below reads the new state immediately. */
     if (nocsif_trmode_active()) { nocsif_toast("Bluetooth is paused in Travel Router mode"); return; }
+    if (nocsif_ltemode_active()) { nocsif_toast("Bluetooth is off in LTE Mode"); return; }
     nocsif_ble_bt_set_enabled(!nocsif_ble_bt_enabled());
     cc_radios_reflect(); }
-static void cc_air_cb(lv_event_t *e)  { (void)e; s_cc_air = !s_cc_air;
-    if (s_cc_air) {                                         /* entering: captures the pre-state, cuts both radios */
+static void cc_air_cb(lv_event_t *e)  { (void)e;
+    if (nocsif_ltemode_active()) { nocsif_toast("WiFi and Bluetooth are off in LTE Mode"); return; }   /* the saved radios stay as they are */
+    s_cc_air = !s_cc_air;
+    if (s_cc_air) {                                         /* entering: capture pre-state, cut both radios */
         s_cc_wifi_was = nocsif_wifi_enabled();
         s_cc_ble_was  = nocsif_ble_bt_enabled();
         nocsif_gov_wifi_user(false);                        /* (section 4.6 P1) airplane mode means intent off, with no retries */
@@ -38458,7 +38596,14 @@ static bool app_id_live(const char *id)
     if (!id) return false;
     if (strcmp(id, "wifi")  == 0) return nocsif_wifi_connected();
     if (strcmp(id, "ble")   == 0) { nocsif_radio_state_t rs; nocsif_radio_state(&rs); return rs.ble_link_live; }  /* real phone link (was a dead s_cc_ble stub) */
-    if (strcmp(id, "usb")   == 0) return usb_hid_badge_str()[0] != '\0' || nocsif_webdl_busy();  /* HID armed OR a download in flight -> USB Gadget lit */
+    if (nocsif_ltemode_active() && (strcmp(id, "cyber") == 0 || strcmp(id, "ltescan") == 0 || strcmp(id, "lte.find") == 0)) {   /* the receiver is at work */
+        struct nomodem_now n;
+        nomodem_now(&n);
+        if (strcmp(id, "lte.find") == 0) return n.job == NOMODEM_SCAN;
+        return n.job != NOMODEM_IDLE || nocsif_lte_watch_tag()[0];
+    }
+    if (strcmp(id, "lte.watch") == 0) return nocsif_ltemode_active() && nocsif_lte_watch_tag()[0];
+    if (strcmp(id, "usb")   == 0) return nocsif_usb_gadget_mode() == NOCSIF_USB_MODE_HID || nocsif_webdl_busy();  /* HID armed OR a download in flight -> USB Gadget lit */
     /* Cyber (moon) glows ONLY on active BACKGROUND scanning — WiFi monitor/capture or BLE scan/sniff — not
      * for a plain connection. A live WiFi/BLE link instead lights that radio's own row + planet (wifi/ble below). */
     if (strcmp(id, "cyber") == 0) return nocsif_wifi_monitor_active() || nocsif_ble_scan_active() || nocsif_ble_pcap_active();
@@ -38569,7 +38714,7 @@ static void peek_info_tick(void)
     peek_alm_tick();                                     /* (section 4.14) the sun/moon countdown line */
     /* The current-activity pill: the live "what's running" cue. Today that's the HID keyboard being the live USB class — armed or running a macro; hidden when nothing is running, so an idle face stays clean. Its text is set update-on-change. Later this could name the specific macro or show progress. */
     if (s_peek_act && s_peek_act_lb) {
-        bool on = usb_hid_badge_str()[0] != '\0';
+        bool on = nocsif_usb_gadget_mode() == NOCSIF_USB_MODE_HID;
         bool hidden = lv_obj_has_flag(s_peek_act, LV_OBJ_FLAG_HIDDEN);
         if (on) {
             if (strcmp(lv_label_get_text(s_peek_act_lb), "HID keyboard armed") != 0)
@@ -39188,8 +39333,8 @@ static void boot_finish(void)
         lv_screen_load_anim(dest, LV_SCR_LOAD_ANIM_FADE_OUT,
                             reduce ? 0 : NOCSIF_BOOT_FADE_MS, 0, true);
     }
-    s_boot = NULL;                               /* the animation auto-deletes the splash; drops our own handles */
-    s_boot_log = s_boot_sd_lbl = s_boot_usb_lbl = NULL;
+    s_boot = NULL;                               /* the anim auto-deletes the splash; drop our handles */
+    s_boot_log = s_boot_sd_lbl = s_boot_usb_lbl = NULL;      /* every boot ends here, on the watchface: into and out of LTE Mode, too */
 }
 
 /* Builds the boot splash and starts its reveal. Returns the screen, which the caller loads as the first frame. NULL only on an allocation failure — nocsif_ui_init then falls back to loading the watchface directly. */
@@ -39378,7 +39523,7 @@ static bool flush_trans_done_cb(esp_lcd_panel_io_handle_t io,
  * already holds and written only when it changed (an unchanged run never dirties a PSRAM cache line); the
  * tiles that changed are marked for the phone mirror. LVGL redraws whole object areas, so most of a flush is
  * usually identical to the previous capture. */
-static void companion_capture_rows(const lv_area_t *area, const uint8_t *src, int r0, int n)
+NOCSIF_HOT static void companion_capture_rows(const lv_area_t *area, const uint8_t *src, int r0, int n)
 {
     if (!s_mirror_fb) {
         s_mirror_fb = heap_caps_malloc((size_t)MIR_W * MIR_H * 2, MALLOC_CAP_SPIRAM);
@@ -39469,7 +39614,7 @@ bool nocsif_ui_screenshot(uint8_t *out, size_t out_len, int *w, int *h)
 
 /* §4.15 live view — see ui.h. A poll that finds the tap lapsed (no poll for ~2 s) forces a full repaint,
  * because regions flushed while the tap was off never reached the mirror buffer. */
-int nocsif_ui_mirror_poll(bool full, int scale, bool *delta, uint8_t *out, size_t out_len, int *x, int *y, int *w,
+NOCSIF_HOT int nocsif_ui_mirror_poll(bool full, int scale, bool *delta, uint8_t *out, size_t out_len, int *x, int *y, int *w,
                           int *h, uint32_t *seq)
 {
     static bool     s_usb_was_asleep;
@@ -39561,7 +39706,7 @@ void nocsif_ui_mirror_flags(bool *asleep, bool *blank, bool *focused)
     if (focused) *focused = (s_companion_ta != NULL);
 }
 
-static void nocsif_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
+NOCSIF_HOT static void nocsif_flush_cb(lv_display_t *disp, const lv_area_t *area, uint8_t *px_map)
 {
     nocsif_ui_rlat_mark(NOCSIF_RL_FLUSH);         /* §4.8a probe: the first flush after a remote release */
     /* §4.15 screenshot + live view / §4.8a capture refresh: the tap, fed per stage band below (from the
@@ -39883,7 +40028,10 @@ esp_err_t nocsif_ui_init(void)
     /* 5. The app registry plus the nav shell. Registers the buildable screens and builds only Home now; submenus build lazily on first launch (app_ensure from the row callback). Building the whole tree at init used to trip the task watchdog — roughly 490 styled objects on the main task. */
     /* (P4.5.4) binds the global header HID-armed badge before any header is built, i.e. before Home below */
     nocsif_nav_set_header_badge(usb_hid_badge_str);
-    /* (P8 v2.7) a downward swipe on any scaffold header snaps the Control Center open, bound before the first header is built so every menu/app surface gets it. No finger-follow — begin fires cc_open once the header router confirms a vertical-dominant pull; move/end are unused. */
+    nocsif_nav_set_header_badge_yields(nocsif_ltemode_active());
+    /* P8 v2.7 — a downward SWIPE on any scaffold header snaps the Control Center open (bound before the
+     * first header is built so every menu/app surface gets it). No finger-follow — begin fires cc_open once
+     * the header router confirms a vertical-dominant pull; move/end are unused. */
     nocsif_nav_set_top_drag_cbs(cc_open, NULL, NULL);
     ui_live_pools_init();   /* PSRAM row pools before any screen (incl. Home) can build */
     apps_init();

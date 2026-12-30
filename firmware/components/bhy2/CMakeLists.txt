@@ -18,12 +18,14 @@
 # Provenance: git clone --depth 1 --branch v0.3.1 https://github.com/lewisxhe/SensorLib.git
 #   src/bosch/{bhy2,bhy2_hif,bhy2_parse}.{c,h} + bhy2_defs.h  -> bhy2_core/
 #   src/bosch/firmware/bosch_bhi260_gpio.h                    -> bhy2_core/bhi260_fw_image.h
+# Only its packed copy is compiled: bhi260_fw_image_z.h, made by bhy2_core/gen_fw_image_z.py (run it again
+# after replacing the image).
 
 idf_component_register(
     SRCS "bhy2_core/bhy2.c" "bhy2_core/bhy2_hif.c" "bhy2_core/bhy2_parse.c"
          "bhy2_core/bhi260_fw.c"
     INCLUDE_DIRS "bhy2_core"
-    PRIV_REQUIRES esp_timer
+    PRIV_REQUIRES esp_timer esp_rom heap log
 )
 
 # Vendored third-party sources: silence their warnings so they don't drown NocSif's own.

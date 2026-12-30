@@ -109,6 +109,7 @@ static live_label_t s_live[LIVE_LABELS_MAX];
  * until nocsif_nav_set_header_badge is called; once set, build_header adds a badge
  * label bound to it, hidden while the getter returns "". */
 static nocsif_live_getter_t s_badge_getter;
+static bool s_badge_yields;
 
 /* (P8 v2.3/2.7) Header swipe-down opens the Control Center. header_drag_cb fires
  * the registered "begin" callback exactly once, when a downward, vertical-dominant
@@ -159,6 +160,8 @@ void nocsif_nav_set_header_badge(nocsif_live_getter_t getter)
 {
     s_badge_getter = getter;   /* takes effect starting with the next header that's built (call before nav_init) */
 }
+
+void nocsif_nav_set_header_badge_yields(bool yields) { s_badge_yields = yields; }
 
 void nocsif_nav_set_top_drag_cbs(nocsif_drag_begin_cb_t begin,
                                  nocsif_drag_move_cb_t move,
@@ -587,15 +590,14 @@ static void build_header(lv_obj_t *screen_root, const char *title)
     lv_obj_set_flex_grow(sp, 1);
     lv_obj_remove_flag(sp, LV_OBJ_FLAG_CLICKABLE);
 
-    /* Optional status badge (P4.5.4), in the right cluster just left of the clock: a
-     * small violet hairline pill bound to the app's getter. It's seeded here immediately
-     * so a header built while something is already armed shows it right away; the header
-     * tick then keeps it current and hides it whenever the getter returns "" (so there's
-     * no visible gap while idle). ui.c binds this to the HID-armed indicator, naming the
-     * HID keyboard whenever it's the currently active USB class. */
+    /* Optional status badge (P4.5.4), right cluster, left of the clock: a small violet hairline pill
+     * bound to the app getter. Seeded now so a header built while something is armed shows it at once;
+     * the header tick keeps it current and HIDES it while the getter returns "" (no gap when idle).
+     * ui.c binds this to the HID-armed indicator (names the HID keyboard when it is the live class). */
+    lv_obj_t *bdg = NULL;
     if (s_badge_getter != NULL) {
         const char *b0 = s_badge_getter();
-        lv_obj_t *bdg = lv_label_create(h);
+        bdg = lv_label_create(h);
         lv_label_set_text(bdg, (b0 != NULL) ? b0 : "");
         nocsif_label_font_scaled(bdg, &nocsif_mono_11);
         lv_obj_set_style_text_color(bdg, NOCSIF_VIOLET, 0);
@@ -647,6 +649,12 @@ static void build_header(lv_obj_t *screen_root, const char *title)
     lv_label_set_text(bat, nocsif_power_batt_str());
     lv_obj_add_style(bat, &nocsif_style_battery, 0);
     nocsif_nav_register_live_label(bat, nocsif_power_batt_str);
+
+    /* The badge goes unless the row holds it. Hidden for the charging bolt right now: it is 24 px wider than the bolt. */
+    if (bdg != NULL && s_badge_yields) {
+        lv_obj_update_layout(h);
+        if (lv_obj_get_width(sp) < (lv_obj_has_flag(bdg, LV_OBJ_FLAG_HIDDEN) ? 24 : 1)) lv_obj_delete(bdg);
+    }
 }
 
 /* ---- screen scaffold ---- */

@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 
 #include "esp_log.h"
+#include "esp_lvgl_port.h"
 #include "esp_system.h"
 #include "esp_ota_ops.h"
 #include "esp_partition.h"
@@ -731,14 +732,9 @@ void nocsif_ota_request_sd_scan(void)
     xTaskNotifyGive(s_web_task);
 }
 
-void nocsif_ota_request_install_sd(void)
+/* The worker, or (false) why it could not start: s_status / s_state are set. */
+static bool ota_worker_start(void)
 {
-    if (s_state == NOCSIF_OTA_RUNNING || !s_sd_present) return;
-    if (nocsif_power_batt_pct() < OTA_INSTALL_BATT_MIN && !nocsif_power_vbus_present()) {
-        s_status = "battery under 30% " "\xE2\x80\x94" " plug in to install";   /* worker is idle, safe to set directly */
-        s_state  = NOCSIF_OTA_FAILED;
-        return;
-    }
     if (!ota_task_ensure()) {
         /* No contiguous 8 KB internal block for the installer's stack. That stack MUST be internal
          * (esp_ota_write runs with the flash cache disabled, so a PSRAM stack faults) and under WiFi/BLE
@@ -755,10 +751,22 @@ void nocsif_ota_request_install_sd(void)
             s_state  = NOCSIF_OTA_FAILED;
             ESP_LOGE(TAG, "OTA install: no 8 KB internal stack even after the entry-reserve (largest=%u)",
                      (unsigned)nocsif_int_dma_largest());
-            return;
+            return false;
         }
         nocsif_log_dma_free("ota: installer task created from the entry-reserve hole");
     }
+    return true;
+}
+
+void nocsif_ota_request_install_sd(void)
+{
+    if (s_state == NOCSIF_OTA_RUNNING || !s_sd_present) return;
+    if (nocsif_power_batt_pct() < OTA_INSTALL_BATT_MIN && !nocsif_power_vbus_present()) {
+        s_status = "battery under 30% " "\xE2\x80\x94" " plug in to install";   /* worker idle: safe to set */
+        s_state  = NOCSIF_OTA_FAILED;
+        return;
+    }
+    if (!ota_worker_start()) return;
     s_req = REQ_INSTALL;
     xTaskNotifyGive(s_task);
 }

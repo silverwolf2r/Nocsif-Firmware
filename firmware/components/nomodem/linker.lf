@@ -1,0 +1,14 @@
+# The code that runs while a stream does (ESP_SDR_HOT, esp_sdr_rx.h) in one piece of the flash, so that it can be held in the instruction cache.
+[sections:lte_hot_code]
+entries:
+    .lte_hot+
+
+[scheme:lte_hot_place]
+entries:
+    lte_hot_code -> flash_text
+
+[mapping:nomodem]
+archive: libnomodem.a
+entries:
+    * (lte_hot_place);
+        lte_hot_code -> flash_text KEEP() SURROUND(lte_hot)

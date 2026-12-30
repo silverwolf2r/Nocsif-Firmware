@@ -2,16 +2,16 @@
  * NocSif — Bluetooth LE (on-SoC 2.4 GHz, NimBLE host) worker (M7-P1). See ble.h.
  *
  * Architecture (mirrors wifi.c / nfc.cpp):
- *   - A dedicated worker task owns every stack action. LVGL callbacks only post a command onto the
- *     worker's queue instead of touching the stack themselves, so LVGL stays single-threaded and
- *     can never stall on the radio.
- *   - NimBLE runs its own host task (nimble_port_freertos_init). Its GAP discovery callback fires
- *     there whenever an advertisement report arrives; it does O(1) work — parse the ~31-byte adv
- *     payload, then upsert one row into a BDA-keyed table under a short spinlock. The UI reads a
- *     lock-free snapshot. Nothing here calls LVGL, and nothing here blocks.
- *   - Bring-up (nimble_port_init + the host task) is LAZY: it happens on the first scan request and
- *     is gated on nocsif_reliability_safe_mode(), so boot stays fast and the coexistence risk (BLE
- *     controller RAM competing with the display-flush DMA path) only shows up on first use.
+ *   - A dedicated worker task owns the stack actions. The LVGL callbacks only post a command to the
+ *     worker's queue (never touch the stack) so LVGL stays single-threaded and can't stall.
+ *   - NimBLE runs its own host task (nimble_port_freertos_init). Its GAP discovery callback — an
+ *     advertisement report arrived — fires on that host task; it does O(1) work: parse the ~31-byte
+ *     adv payload, then upsert one row into a BDA-keyed table under a short spinlock. The UI reads a
+ *     lock-free snapshot. Nothing here calls LVGL or blocks.
+ *   - Bring-up (nimble_port_init + host task) is LAZY on the first scan request and gated on
+ *     nocsif_radios_off(), so boot stays fast and the coexistence risk (BLE controller RAM
+ *     vs the display-flush DMA path) is isolated to first use. The host stays up between scans; Stop
+ *     just cancels discovery.
  *
  * Coexistence: WiFi + BLE share the single 2.4 GHz radio via esp_coex software coexistence
  * (CONFIG_ESP_COEX_SW_COEXIST_ENABLE, sdkconfig.defaults). Enabling BT claws back internal DMA RAM,
@@ -58,6 +58,7 @@
 #include "store/config/ble_store_config.h"  /* ble_store_config_init — NVS-backed bond store (ANCS) */
 
 #include "coex.h"           /* NOCSIF_DMA_CAPS + nocsif_int_dma_largest/_free + per-radio gates   */
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"    /* nocsif_reliability_safe_mode */
 #include "settings.h"       /* nocsif_settings_* — persists the advertise config (M7-P3)          */
 #include "wifi.h"           /* WiFi state getters (the controller is resident; BLE never yields WiFi) */
@@ -3217,10 +3218,10 @@ static void ble_quiesce(void)
         hid_teardown();
     }
     ble_clear_recon_tables();
-    /* Re-asserts the persistent phone advert so a bonded phone reconnects (the master governs
-     * this). Skips if a phone link is already live, or if the controller isn't synced yet
-     * (ancs_adv_start then arms s_want_ancs and on_sync starts it). */
-    if (s_bt_master && !nocsif_reliability_safe_mode() && s_host_up &&
+    /* Re-assert the persistent phone advert so a bonded phone reconnects (the master governs this).
+     * Skips if a phone link is already live or the controller isn't synced yet (ancs_adv_start then
+     * arms s_want_ancs and on_sync starts it). */
+    if (s_bt_master && !nocsif_radios_off() && s_host_up &&
         s_anc_conn == BLE_HS_CONN_HANDLE_NONE) {
         s_want_ancs = true;
         ancs_adv_start();
@@ -3278,7 +3279,7 @@ static void do_ble_release(void)
 /* ---- worker command handlers ------------------------------------------------------- */
 static void scan_on_core(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — scan request ignored");
         return;
     }
@@ -3344,7 +3345,7 @@ static void do_scan_off(void)
  * capture, allocates the PSRAM ring on first use, then flags the worker loop to open the file and drain. */
 static void do_pcap_on(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — capture request ignored");
         return;
     }
@@ -3384,7 +3385,7 @@ static void do_pcap_off(void)
 /* ---- worker command handlers (advertise / beacon, M7-P3) --------------------------- */
 static void do_adv_start(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — advertise request ignored");
         return;
     }
@@ -3408,7 +3409,7 @@ static void do_adv_stop(void)
 /* ---- worker handlers (Advertisement Resilience Test) ------------------------------- */
 static void do_restest_start(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — resilience test ignored");
         return;
     }
@@ -3432,7 +3433,7 @@ static void do_restest_stop(void)
 /* ---- Phone Notifications worker handlers (M7 ANCS) --------------------------------- */
 static void do_ancs_start(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — ANCS request ignored");
         return;
     }
@@ -3734,7 +3735,7 @@ static void hidbond_meta_remove(const uint8_t addr[6])
 static void do_ble_reserve(void)
 {
     phone_cfg_load();
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!bring_up()) {
@@ -4120,7 +4121,7 @@ static void hid_teardown(void)
 /* Enter controller mode */
 static void do_hid_start(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — controllers request ignored");
         s_hid_state = NOCSIF_HID_FAILED;
         return;
@@ -4505,7 +4506,7 @@ esp_err_t nocsif_ble_init(void)
     if (s_task != NULL) {
         return ESP_OK;          /* already initialized */
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — BLE bring-up skipped");
         return ESP_OK;          /* no task; nocsif_ble_available() stays false */
     }
@@ -4790,7 +4791,7 @@ bool nocsif_ble_ios_kbd_toggle(void)
 
 const char *nocsif_ble_hid_status_str(void)
 {
-    if (nocsif_reliability_safe_mode())  return "safe mode " BLE_DOT " controllers off";
+    if (nocsif_radios_off())  return "safe mode " BLE_DOT " controllers off";
     if (s_hid_mode && !s_synced)         return "starting " BLE_DOT " releasing WiFi" BLE_ELL;
     switch (s_hid_state) {
         case NOCSIF_HID_ADVERTISING: return "advertising " BLE_DOT " pair \"NocSif Kbd\" from Bluetooth settings";
@@ -4803,7 +4804,7 @@ const char *nocsif_ble_hid_status_str(void)
 
 const char *nocsif_ble_hid_tag_str(void)
 {
-    if (nocsif_reliability_safe_mode()) return "off";
+    if (nocsif_radios_off()) return "off";
     switch (s_hid_state) {
         case NOCSIF_HID_ADVERTISING: return "pair";
         case NOCSIF_HID_CONNECTED:   return "linking";
@@ -4842,7 +4843,7 @@ void nocsif_ble_boot_reserve(void)
 {
     phone_cfg_load();
     s_boot_reserve_ran = true;          /* the reserve step ran BEFORE WiFi — wifi bring_up asserts this */
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     post(CMD_BLE_RESERVE);              /* claims the controller block resident (advertises iff the master is on) */
@@ -5530,7 +5531,7 @@ bool nocsif_ble_tracker_get(int idx, nocsif_ble_dev_t *out)
 const char *nocsif_ble_tracker_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_starting) return BLE_ELL;
     int n = nocsif_ble_tracker_count();
     if (n > 0) { snprintf(b, sizeof b, "%d found", n); return b; }
@@ -5629,7 +5630,7 @@ const char *nocsif_ble_skimmer_reason(const nocsif_ble_dev_t *d)
 const char *nocsif_ble_skimmer_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_starting) return BLE_ELL;
     int n = nocsif_ble_skimmer_count();
     if (n > 0) { snprintf(b, sizeof b, "%d found", n); return b; }
@@ -5700,7 +5701,7 @@ const char *nocsif_ble_cam_reason(const nocsif_ble_dev_t *d)
 const char *nocsif_ble_cam_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_starting) return BLE_ELL;
     int n = nocsif_ble_cam_count();
     if (n > 0) { snprintf(b, sizeof b, "%d found", n); return b; }
@@ -5771,7 +5772,7 @@ const char *nocsif_ble_glass_reason(const nocsif_ble_dev_t *d)
 const char *nocsif_ble_glass_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_starting) return BLE_ELL;
     int n = nocsif_ble_glass_count();
     if (n > 0) { snprintf(b, sizeof b, "%d found", n); return b; }
@@ -5970,7 +5971,7 @@ const char *nocsif_ble_hunt_target_str(void)
 const char *nocsif_ble_hunt_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (!s_hunt_active) return "pick";
     nocsif_ble_hunt_t h;
     if (nocsif_ble_hunt_snapshot(&h) && h.age_ms != 0xFFFFFFFFu) {
@@ -5983,7 +5984,7 @@ const char *nocsif_ble_hunt_tag_str(void)
 const char *nocsif_ble_status_str(void)
 {
     static char b[40];
-    if (nocsif_reliability_safe_mode()) return "safe mode " BLE_DOT " BLE off";
+    if (nocsif_radios_off()) return "safe mode " BLE_DOT " BLE off";
     if (s_starting) return "starting " BLE_DOT " releasing WiFi" BLE_ELL;
     int n = s_dev_cnt;
     if (s_scan_active) {
@@ -5999,7 +6000,7 @@ const char *nocsif_ble_status_str(void)
 const char *nocsif_ble_scan_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_starting) return BLE_ELL;
     int n = s_dev_cnt;
     if (s_scan_active) {
@@ -6109,7 +6110,7 @@ const char *nocsif_ble_gatt_state_str(void)
 const char *nocsif_ble_gatt_tag_str(void)
 {
     static char b[16];
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     switch (s_gatt_state) {
     case NOCSIF_BLE_GATT_CONNECTING:  return "linking";
     case NOCSIF_BLE_GATT_DISCOVERING: return "reading";
@@ -6287,7 +6288,7 @@ const char *nocsif_ble_adv_mode_str(void)
 const char *nocsif_ble_adv_status_str(void)
 {
     static char b[56];
-    if (nocsif_reliability_safe_mode()) return "safe mode " BLE_DOT " advertise off";
+    if (nocsif_radios_off()) return "safe mode " BLE_DOT " advertise off";
     if (s_adv_starting) return "starting " BLE_DOT " releasing WiFi" BLE_ELL;
     if (s_adv_active) {
         if (s_adv_mode == NOCSIF_BLE_ADV_IBEACON) return "broadcasting " BLE_DOT " iBeacon (NOCSIF)";
@@ -6299,7 +6300,7 @@ const char *nocsif_ble_adv_status_str(void)
 
 const char *nocsif_ble_adv_tag_str(void)
 {
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     if (s_adv_starting) return BLE_ELL;
     if (s_adv_active)   return "on air";
     return "off";
@@ -6351,7 +6352,7 @@ const char *nocsif_ble_restest_variant_str(void) { return s_rt_variant_lbl; }
 const char *nocsif_ble_restest_status_str(void)
 {
     static char b[64];
-    if (nocsif_reliability_safe_mode()) return "safe mode " BLE_DOT " test off";
+    if (nocsif_radios_off()) return "safe mode " BLE_DOT " test off";
     if (s_rt_active) {
         snprintf(b, sizeof b, "%s " BLE_DOT " %us left " BLE_DOT " %u sent",
                  s_rt_connect ? "pop-ups (connectable)" : "pop-ups",
@@ -6362,6 +6363,6 @@ const char *nocsif_ble_restest_status_str(void)
 }
 const char *nocsif_ble_restest_tag_str(void)
 {
-    if (nocsif_reliability_safe_mode()) return "\xE2\x80\x94";   /* — */
+    if (nocsif_radios_off()) return "\xE2\x80\x94";   /* — */
     return s_rt_active ? "on air" : "off";
 }

@@ -579,6 +579,12 @@ void nocsif_wp_set_comets(int style, bool on)
     /* no repaint needed — comets are a live overlay checked on each streak timer beat */
 }
 
+const uint8_t *nocsif_ui_background_pixels(uint32_t *stride)
+{
+    *stride = (uint32_t)s_orrery_stride;
+    return s_orrery_buf;
+}
+
 int nocsif_ui_background_style(void) { return s_wp_style; }
 
 const char *nocsif_ui_background_style_name(int style)

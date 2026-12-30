@@ -100,6 +100,11 @@ class RfalMf1Class {
       uint8_t      authFail;       /* sector auths attempted with a key we could not match           */
       uint8_t      blocksServed;   /* encrypted READ replies transmitted                             */
       uint16_t     respLatencyUs;  /* firmware AUTH->nonce turnaround (the ISO14443-3 FDT finding)    */
+      /* W5-E3 — breakdown of respLatencyUs (AUTH edge -> pre-transceive), to localise where the nonce's
+       * sub-86.4us budget is spent. Sum ~= respLatencyUs. Set on the first auth of a session. */
+      uint16_t     ntDispatchUs;   /* AUTH hw edge -> emuAuth entry (listen-worker RX dispatch)        */
+      uint16_t     ntCryptoUs;     /* key resolve + cryptoInit + cryptoWord(nt^uid)                    */
+      uint16_t     ntBuildUs;      /* build nonce frame + rfalSetFDTListen -> pre-transceive           */
       /* W5-E2c — per-leg FDT diagnostics. The MIFARE Classic AUTH handshake has TWO FDT-critical card
        * replies: the first nonce `nt` (now fixed/pre-derived, so its reply carries no crypto compute)
        * and `{at}` (which depends on the reader's in-exchange `nr` and so CANNOT be pre-computed). These
@@ -110,12 +115,37 @@ class RfalMf1Class {
                                       fallback the TRANSMIT edge is inside the FSM so it degrades to the
                                       compute-only value (== atComputeUs).                             */
       uint16_t     atComputeUs;    /* W5-E2d: {nr}{ar}-received -> cipher done (compute-only portion)  */
+      uint16_t     atLatRealUs;    /* W5-E5: {nr}{ar} RX-DONE edge -> {at} ON-AIR — the TRUE FDT turnaround
+                                      (includes the worker->emuAuth dispatch atLatencyUs omits). The number
+                                      that must fit 86.4 us at a real door. 0 on the non-pre-fired path.   */
+      uint16_t     atDispatchUs;   /* W5-E5: {nr}{ar} RX-done edge -> emuAuth tNrAr (the dispatch gap)      */
       uint8_t      reachedNrAr;    /* 1 = reader sent {nr}{ar}  => our `nt` landed inside its FDT grid */
       uint8_t      reachedFollow;  /* 1 = reader sent a frame after our {at} => {at} was accepted      */
       uint8_t      atFastPath;     /* W5-E2d: 1 = {at} sent via the bare-metal arm, 0 = transceiveBits */
       uint16_t     atArmUs[6];     /* W5-E2d probe: per-burst us of the {at} bare-metal arm —
                                       [0]=IRQ-clear [1]=CLEAR_FIFO [2]=parity-RMW [3]=NUM_TX
                                       [4]=FIFO-load [5]=TRANSMIT. Diagnostic only; 0 on the fallback. */
+      /* W5-H diag — split a `follow:>0 served:0` stall between a nested AUTH (the reader auths a 2nd
+       * sector before reading: cmd0=0x60/0x61, hitting the §3.10 nested-nonce defect) and a no_rx_par
+       * hold lapse across the RMT {at} (followBitsRaw not a multiple of 9 => the /9 unpack misparses the
+       * post-auth command). First-auth exchange only. */
+      uint16_t     followBitsRaw;  /* raw bit count of the post-{at} follow frame (9/byte => 36 for a 4B READ, 32 if the hold lapsed) */
+      int16_t      followErr;      /* ReturnCode the post-{at} follow receive returned (0=NONE); non-zero w/ bytes => the receive flagged the CRYPTO1-parity frame */
+      uint8_t      cmdClen;        /* followBytes (= followBitsRaw/9) handed to the serve loop */
+      uint8_t      cmd0;           /* first decoded post-auth command byte (0x30 READ / 0x60-0x61 nested AUTH / 0x50 HALT / else garbage) */
+      uint8_t      cmd1;           /* second decoded post-auth byte (block number for a READ) */
+      /* sylvan deep-diagnostic: the FULL ordered command trace of this session. One entry per reader
+       * command processed (first AUTH + every follow-up). stepCmd = command byte (0x60/0x61 AUTH,
+       * 0x30 READ, 0x50 HLTA, else raw); stepArg = block (-> sector); stepRes =
+       *   0 ok (READ served / AUTH {ar} matched => our key is correct)
+       *   1 AUTH key-miss  (resolver had NO key for that sector)
+       *   2 AUTH wrong-key ({ar} mismatch: we had a key but the wrong value)
+       *   3 reader stopped (empty receive after this command)
+       *   4 HLTA        5 unsupported (WRITE/INC/DEC/...)   6 transceive/other error */
+      uint8_t      stepCmd[12];
+      uint8_t      stepArg[12];
+      uint8_t      stepRes[12];
+      uint8_t      stepLen;
     } EmuCtx;
 
     /* Drive one emulated Classic session, starting from the reader's first (cleartext) AUTH frame that
@@ -125,6 +155,14 @@ class RfalMf1Class {
      * continued), ERR_PROTO/ERR_PARAM on a key/framing problem, or the transceive error. Serves encrypted
      * READs (and best-effort nested AUTH) until the reader halts or sends an unsupported command. */
     ReturnCode serveClassicEmu(EmuCtx *ctx, const uint8_t *firstCmd, uint16_t firstLen, int64_t tAuthUs);
+
+    /* W5-E4 — arm/disarm the fixed-nonce fast reply. Call emuArmFastNonce() once when the reader selects
+     * us (ACTIVE_A), in the select->AUTH gap: it pre-sets the chip so the listen worker can fire the
+     * cleartext nonce the instant it reads the AUTH frame, beating the ~86.4us FDT grid (the responder's
+     * emuAuth then sees the nonce was pre-fired and only receives {nr}{ar}). emuDisarmFastNonce() at the
+     * end of the emulation session. No-op if the low-level reader is unavailable. Classic emu only. */
+    void emuArmFastNonce(void);
+    void emuDisarmFastNonce(void);
 
     /* On-target known-answer test for the responder cipher: runs a full CRYPTO1 handshake + encrypted
      * READ entirely in memory, between the validated reader auth math and the responder decrypt/encrypt

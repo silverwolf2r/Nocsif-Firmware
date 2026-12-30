@@ -50,6 +50,7 @@
 #include "mbedtls/x509_crt.h"
 
 #include "wifi.h"                     /* nocsif_wifi_connected */
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"              /* nocsif_reliability_safe_mode */
 #include "sdcard.h"                   /* nocsif_sdcard_lock/unlock */
 #include "usb_gadget.h"               /* nocsif_usb_gadget_claim_sd */
@@ -1742,7 +1743,7 @@ static void nt_task(void *arg)
 esp_err_t nocsif_nettools_init(void)
 {
     if (s_task) return ESP_OK;
-    if (nocsif_reliability_safe_mode()) return ESP_OK;   /* stay inert in safe mode */
+    if (nocsif_radios_off()) return ESP_OK;   /* stay inert in safe mode */
     if (!s_mtx) s_mtx = xSemaphoreCreateMutex();
     if (!s_mtx) return ESP_ERR_NO_MEM;
     if (!s_hosts) s_hosts = heap_caps_calloc(NOCSIF_NT_HOST_MAX, sizeof *s_hosts, MALLOC_CAP_SPIRAM);

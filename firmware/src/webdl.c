@@ -25,6 +25,7 @@
 #include "wifi.h"
 #include "sdcard.h"
 #include "usb_gadget.h"
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "netstore.h"          /* pair a grabbed portal page with its network in the Networks folder */
 
@@ -455,7 +456,7 @@ static void webdl_task(void *arg)
 esp_err_t nocsif_webdl_init(void)
 {
     if (s_task) return ESP_OK;
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — downloader disabled");
         return ESP_OK;
     }

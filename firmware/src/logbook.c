@@ -21,6 +21,7 @@
 #include "freertos/semphr.h"
 #include "esp_log.h"
 #include "esp_partition.h"
+#include "nomodem.h"       /* LTE Mode: when a write has to wait */
 #include "flash_safe.h"   /* read_tail / flush may run on a PSRAM-stacked task (taskLVGL Diagnostics) */
 
 static const char *TAG = "logbook";
@@ -133,6 +134,7 @@ static void lb_flush_task(void *arg)
         portEXIT_CRITICAL(&s_spin);
         if (len == 0) { dirty_ms = 0; continue; }
         dirty_ms += LB_POLL_MS;
+        if (nomodem_streaming()) continue;      /* for some seconds at most; the erase would break it */
         if (len >= LB_HIGH_WATER || dirty_ms >= LB_FLUSH_IDLE_MS) {
             lb_commit();
             dirty_ms = 0;

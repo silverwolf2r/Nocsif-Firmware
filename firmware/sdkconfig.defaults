@@ -152,6 +152,10 @@ CONFIG_TINYUSB_HID_COUNT=1
 # already 80 MHz/quad max and QSPI pclk already 80 MHz):
 #   - Build at -O2 (PERF) instead of -Og: LVGL's blend/copy inner loops run ~2x faster.
 #     Assertions stay ENABLED (a separate symbol) so the on-device soak still catches issues.
+#     (SILENT = every check still runs and still aborts with a core dump + backtrace; only the
+#     "assert failed: file:line" text is left out, which saves its strings in flash. When chasing a
+#     crash on the serial console, comment the SILENT line out and delete the generated sdkconfig.)
+CONFIG_COMPILER_OPTIMIZATION_ASSERTIONS_SILENT=y
 CONFIG_COMPILER_OPTIMIZATION_PERF=y
 #   - Core 160 -> 240 MHz: the compositor is CPU-bound, so ~1.5x headroom.
 CONFIG_ESP_DEFAULT_CPU_FREQ_MHZ_240=y
@@ -506,3 +510,46 @@ CONFIG_RINGBUF_PLACE_FUNCTIONS_INTO_FLASH=y
 #  - GPTIMER_ISR_HANDLER_IN_IRAM=n: 134 B; would skew the NFC timing harness's interrupt-jitter number.
 # ⚠ A warm checkout's generated sdkconfig.<env> pins the old values ("# ... is not set" wins over this
 #   file): delete it so it regenerates, then check the three keys above in .pio/build/<env>/config/sdkconfig.h.
+
+# ---- Flash size: LVGL parts nothing on the watch uses -----------------------------------------
+# The panel, the wallpaper canvas and every layer are RGB888 / ARGB8888 and the art is A8, so the software
+# renderer's other colour formats are never reached. (QR codes are an indexed image that LVGL decodes to
+# ARGB8888 before drawing; the I1 switch below is only for drawing INTO a 1-bit buffer or from raw 1-bit
+# luminance.) If a new screen draws an RGB565 / L8 image or snapshot, turn that format back on here: with it
+# off LVGL logs a warning and draws nothing.
+# CONFIG_LV_DRAW_SW_SUPPORT_RGB565 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_RGB565A8 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_L8 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_AL88 is not set
+# CONFIG_LV_DRAW_SW_SUPPORT_I1 is not set
+# Widgets no screen creates. LVGL's default theme refers to every enabled widget, so they were all linked in.
+# Using one of them again fails at compile time (implicit declaration) until it is turned back on.
+# LVGL's examples and demos are compiled by default (never linked) and use these widgets, so they must be off too.
+CONFIG_LV_BUILD_EXAMPLES=n
+CONFIG_LV_BUILD_DEMOS=n
+# CONFIG_LV_USE_ANIMIMG is not set
+# CONFIG_LV_USE_CALENDAR is not set
+# CONFIG_LV_USE_CHART is not set
+# CONFIG_LV_USE_CHECKBOX is not set
+# CONFIG_LV_USE_DROPDOWN is not set
+# CONFIG_LV_USE_IMAGEBUTTON is not set
+# CONFIG_LV_USE_KEYBOARD is not set
+# CONFIG_LV_USE_LED is not set
+# CONFIG_LV_USE_LIST is not set
+# CONFIG_LV_USE_MENU is not set
+# CONFIG_LV_USE_MSGBOX is not set
+# CONFIG_LV_USE_SLIDER is not set
+# CONFIG_LV_USE_SPAN is not set
+# CONFIG_LV_USE_SPINBOX is not set
+# CONFIG_LV_USE_SWITCH is not set
+# CONFIG_LV_USE_TABLE is not set
+# CONFIG_LV_USE_TABVIEW is not set
+# CONFIG_LV_USE_TILEVIEW is not set
+# CONFIG_LV_USE_WIN is not set
+# CONFIG_LV_USE_GRID is not set
+# CONFIG_LV_USE_THEME_SIMPLE is not set
+
+# ---- Flash size: TLS client only -------------------------------------------------------------
+# The watch opens TLS connections but never accepts them (the companion page is plain HTTP), so the server
+# half of the handshake is left out. Certificate checks are unchanged. An HTTPS server would need this removed.
+CONFIG_MBEDTLS_TLS_CLIENT_ONLY=y

@@ -4,6 +4,7 @@
 #include "pm.h"
 
 #include "settings.h"
+#include "ltemode.h"    /* LTE Mode too: the receiver counts on it */
 #include "trmode.h"     /* Travel Router mode pins the CPU at full speed */
 
 #include "esp_pm.h"
@@ -21,8 +22,8 @@ esp_err_t nocsif_pm_set_dfs(bool dfs_on)
     /* Travel Router mode: forwarding runs on the CPU, and Wi-Fi only holds the APB-max lock, so with DFS the
      * CPU forwarded at 80 MHz between bursts. The mode keeps 240 MHz; the saved preference is untouched and
      * applies again after exit. */
-    if (dfs_on && nocsif_trmode_active()) {
-        ESP_LOGI(TAG, "DFS held off: Travel Router mode keeps the CPU at %d MHz", PM_MAX_MHZ);
+    if (dfs_on && (nocsif_trmode_active() || nocsif_ltemode_active())) {
+        ESP_LOGI(TAG, "DFS held off: this mode keeps the CPU at %d MHz", PM_MAX_MHZ);
         dfs_on = false;
     }
     esp_pm_config_t cfg = {

@@ -46,6 +46,7 @@
 #include "weather.h"                  /* fetch the forecast once the internet opens up            */
 #include "settings.h"                 /* flash-safe NVS (any stack)                               */
 #include "trmode.h"                   /* Travel Router mode always checks                         */
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"              /* safe mode: stay out of the way                           */
 
 static const char *TAG = "signin";
@@ -820,7 +821,7 @@ static void si_task(void *arg)
 
 static void si_kick(uint8_t flags)
 {
-    if (!s_inited || nocsif_reliability_safe_mode()) return;
+    if (!s_inited || nocsif_radios_off()) return;
     bool spawn = false;
     portENTER_CRITICAL(&s_mux);
     if (s_busy) s_pending |= (uint8_t)(flags | SI_F_QUEUED);
@@ -884,7 +885,7 @@ void nocsif_signin_link_up(void)
     e->url[0] = e->host[0] = e->needs[0] = '\0';
     scpy(e->detail, sizeof e->detail, check ? "checking soon" : "not checked (off)");
     txt_flip(NOCSIF_SI_NONE);
-    if (check && !nocsif_reliability_safe_mode()) timer_once(s_t_settle, SI_SETTLE_US);
+    if (check && !nocsif_radios_off()) timer_once(s_t_settle, SI_SETTLE_US);
 }
 
 void nocsif_signin_link_down(void)
@@ -978,7 +979,7 @@ bool nocsif_signin_form(nocsif_signin_form_t *out)
 
 bool nocsif_signin_fill(const nocsif_signin_fill_t *vals)
 {
-    if (!s_inited || !vals || !nocsif_wifi_connected() || nocsif_reliability_safe_mode()) return false;
+    if (!s_inited || !vals || !nocsif_wifi_connected() || nocsif_radios_off()) return false;
     if (xSemaphoreTake(s_tlock, pdMS_TO_TICKS(100)) != pdTRUE) return false;
     /* The form is current while it's published (n > 0): a background re-check of the same page keeps it. */
     bool ok = s_form->n > 0 && vals->form_id == s_form->id && !s_fill_ready && !s_fill_running;

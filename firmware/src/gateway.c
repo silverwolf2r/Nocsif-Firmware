@@ -60,6 +60,7 @@
 #include "memdiag.h"         /* extmem threshold around httpd_start (server scratch -> PSRAM) */
 #include "wifi.h"            /* uplink preconditions: nocsif_wifi_connected / _ip_str */
 #include "settings.h"        /* NVS desired-flag persistence (caller task only)  */
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"     /* safe-mode gate                                   */
 #include "sdcard.h"          /* /sd access lock (blocklist + config reads)       */
 #include "usb_gadget.h"      /* claim/release the card for the gateway session   */
@@ -312,7 +313,7 @@ static bool            s_wg_inited;
 static void publish_strings(void);   /* fwd */
 static void post(gw_cmd_t c);        /* fwd */
 
-static bool safe_mode(void) { return nocsif_reliability_safe_mode(); }
+static bool safe_mode(void) { return nocsif_radios_off(); }
 
 static void str_lower(char *s) { for (; *s; ++s) *s = (char)tolower((unsigned char)*s); }
 

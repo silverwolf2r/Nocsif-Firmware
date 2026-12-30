@@ -339,11 +339,14 @@ static esp_err_t imu_bring_up(void)
     bhy2_set_host_interrupt_ctrl(hic, &s_bhy2);
     bhy2_set_host_intf_ctrl(BHY2_HIF_CTRL_ASYNC_STATUS_CHANNEL, &s_bhy2);
 
-    /* Upload firmware to RAM + boot. ~117 KB over I2C takes a couple of seconds. */
-    uint32_t fw_len = nocsif_bhi260_fw_size();
+    /* Upload firmware to RAM + boot. ~117 KB over I2C ≈ a couple of seconds. */
+    uint32_t fw_len = 0;
+    uint8_t *fw = nocsif_bhi260_fw_unpack(&fw_len);   /* packed in flash; ~117 KB of PSRAM until uploaded */
+    if (!fw) { ESP_LOGE(TAG, "firmware unpack failed"); return ESP_ERR_NO_MEM; }
     ESP_LOGI(TAG, "uploading firmware to RAM (%u bytes)...", (unsigned)fw_len);
     int64_t t0 = esp_timer_get_time();
-    r = bhy2_upload_firmware_to_ram(nocsif_bhi260_fw_image(), fw_len, &s_bhy2);
+    r = bhy2_upload_firmware_to_ram(fw, fw_len, &s_bhy2);
+    heap_caps_free(fw);
     if (r != BHY2_OK) { ESP_LOGE(TAG, "upload_firmware_to_ram %d", r); return ESP_FAIL; }
     r = bhy2_boot_from_ram(&s_bhy2);
     if (r != BHY2_OK) { ESP_LOGE(TAG, "boot_from_ram %d", r); return ESP_FAIL; }

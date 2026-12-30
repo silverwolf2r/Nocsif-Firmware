@@ -35,6 +35,10 @@
 #include "haptic.h"         /* #4 recovery feedback — card-detect + run-complete buzz          */
 #include "audio.h"          /* #4 recovery feedback — audio cue (alert channel on no-haptic units) */
 #include "reliability.h"    /* nocsif_reliability_safe_mode */
+#include "wifi.h"           /* W5-Q: suspend Wi-Fi for a card-emulation session (snapshot + restore)      */
+#include "ble.h"            /* W5-Q: hold the BLE background scan during a card-emulation session         */
+#include "ltemode.h"        /* nocsif_ltemode_active: a boot without Wi-Fi and Bluetooth, short of internal RAM */
+#include "lora.h"           /* W5-Q: pause SX1262 survey/listen/activity (shares SPI3) during emulation   */
 #include "freertos/idf_additions.h" /* xTaskCreateWithCaps — PSRAM worker stack (RAM Phase A2) */
 #include "esp_heap_caps.h"          /* MALLOC_CAP_SPIRAM */
 #include "esp_memory_utils.h"       /* esp_ptr_external_ram — PSRAM-stack placement probe */
@@ -47,6 +51,7 @@
 #include "rfal_rfst25r3916.h"
 #include "rfal_nfc.h"
 #include "rfal_mf1.h"      /* T7: MIFARE Classic CRYPTO1 auth + block read (dictionary dump) */
+#include "nocsif_iso14443a_rmt.h" /* W5-F: force the bare-metal READ-reply stream (sylvan door path) */
 #include "mfkey32.h"       /* P3: on-watch mfkey32 sector-key solver */
 #include "nfc_fm11rf08s.h" /* Fudan FM11RF08S / FM11RF08 backdoor dump + static-nested recovery */
 #include "nfc_darkside.h"  /* TL16: darkside card-only key recovery (RF collection drives the solver) */
@@ -192,6 +197,21 @@ static uint8_t                s_cap_uid[4] = { 0xDE, 0xAD, 0xBE, 0xEF };
  * each time), and mfkey32 works for any nt we pick (it just computes suc64(nt)). Kept constant so the
  * captured pairs share one nt. */
 static const uint32_t         s_cap_nt = 0x01200145u;
+
+/* W5-E4 nonce pre-fire gate. 0 = OFF (match the field-proven sylvan build, SYLVAN_PREFIRE_NONCE 0): the
+ * cleartext first-auth nonce goes out via the PROVEN transceiveBits responder path (clean, auto parity).
+ * The RXE bare-metal pre-fire carried into #396 is the 2026-12-14 version (be2f9e8) which LACKS the stale-
+ * AUTH-IRQ read-to-clear that 16bafb9 later added on zen-bhabha (never merged into #396): without it the
+ * fire mangles the nonce tail on the wire (PM3 trace: 0C A8 1D 4F -> 0C A8 5D 00!, parity errors), the
+ * reader's CRYPTO1 never syncs, and AUTH fails even on a lenient reader. Re-enable ONLY once the fire site
+ * at rfalRunListenModeWorker() carries that stale-IRQ-clear. See gotcha-nonce-fdt-stale-irq-clear. */
+#define NOCSIF_EMU_PREFIRE_NONCE 0
+
+/* W5-F/depth: emulated load-modulation depth = PT_MOD (reg 0x29) ptm_res[7:4]. Stock ships 5 (17.1x);
+ * the field-proven sylvan door build pins 15 (max contrast). The coupling campaign showed ptm_res 11-15
+ * is what crosses a strict reader's ENGAGE threshold where stock 5 drew zero response. Analog-only (no
+ * data/timing path); re-pinned each listen arm because the listen (re)init resets PT_MOD. */
+#define NOCSIF_EMU_PTM_RES 15
 
 /* Capture-flow state + result, polled by the Capture Reader screen (nocsif_nfc_cap_state_t /
  * nocsif_nfc_capture_t). s_cap is written live by classic_reader_capture so the UI sees progress. */
@@ -356,11 +376,15 @@ static void magic_commit(void) { s_magic_i ^= 1; }  /* publish the back slot (lo
 static volatile bool          s_emu_on;            /* UI wants the emulation loop running           */
 static volatile int           s_emu_state;         /* nocsif_nfc_emu_state_t (UI-polled)            */
 static nocsif_nfc_emu_t       s_emu;               /* live snapshot, polled by the Emulating screen */
+static nocsif_nfc_emu_t       s_emu_last;          /* W5-E3: latched at session end; survives re-arm + log churn for bridge readback */
 static uint8_t                s_emu_uid[NOCSIF_NFC_UID_MAX];
 static uint8_t                s_emu_uid_len;
 static uint8_t                s_emu_atqa[2];
 static uint8_t                s_emu_sak;
 static int                    s_emu_mode;          /* nocsif_nfc_emu_mode_t, resolved at start      */
+/* W5-F — Classic-emu {at} reply path: 1 = Flipper transparent-mode + RMT waveform (default), 0 = FIFO
+ * fast reply. Toggled via the bridge ("nfc emuat rmt|fifo"); applied at each emu session start. */
+static int                    s_emu_at_mode = 1;
 static uint8_t               *s_emu_img;           /* PSRAM image the T2T/Classic modes READ from   */
 static size_t                 s_emu_img_cap;
 static volatile size_t        s_emu_img_len;
@@ -525,6 +549,10 @@ const nocsif_nfc_wr_result_t *nocsif_nfc_last_write(void) { return &s_wr; }
 
 nocsif_nfc_emu_state_t nocsif_nfc_emulate_state(void) { return (nocsif_nfc_emu_state_t)s_emu_state; }
 const nocsif_nfc_emu_t *nocsif_nfc_emulate_data(void) { return &s_emu; }
+const nocsif_nfc_emu_t *nocsif_nfc_emulate_last(void) { return &s_emu_last; }
+
+void nocsif_nfc_set_emu_at_mode(int mode) { s_emu_at_mode = (mode == 1) ? 1 : ((mode == 2) ? 2 : 0); }
+int  nocsif_nfc_get_emu_at_mode(void)     { return s_emu_at_mode; }
 const nocsif_nfc_timing_t *nocsif_nfc_timing_data(void) { return &s_timing; }   /* W5-E1 */
 
 nocsif_nfc_magic_state_t nocsif_nfc_magic_probe_state(void) { return (nocsif_nfc_magic_state_t)s_magic_state; }
@@ -2455,13 +2483,21 @@ static void classic_nested_selftest(void)
 {
     s_nested_state = (int)NOCSIF_NFC_NESTED_RUNNING;
     publish_readout("nested self-test\xE2\x80\xA6");
-    bool ok = nocsif_nested_selftest(solve_progress_cb, NULL);
+    /* The solver is pure computation (host-proven); on-watch it still needs the ~5.8 MB PSRAM
+     * meet-in-the-middle scratch that every real recovery uses. When free PSRAM is below that floor the
+     * solve can't allocate and would surface as a bare NO_MEMORY "FAIL" \xE2\x80\x94 report that honestly so the
+     * owner frees memory (close the mirror / other apps) instead of suspecting a broken solver. */
+    bool ready = nocsif_mfkey_scratch_ready();
+    bool ok    = ready && nocsif_nested_selftest(solve_progress_cb, NULL);
+    const char *v = ok    ? "PASS"
+                  : ready ? "FAIL \xE2\x80\x94 check the log"
+                          : "PSRAM low \xE2\x80\x94 solver OK, free+retry";
     s_nested.sectors_recovered = 0;
     s_nested.last_sector       = -1;
-    snprintf(s_nested.verdict, sizeof s_nested.verdict, "nested self-test: %s", ok ? "PASS" : "FAIL");
+    snprintf(s_nested.verdict, sizeof s_nested.verdict, "nested self-test: %s", v);
     s_nested_state = (int)NOCSIF_NFC_NESTED_DONE;
     publish_readout(s_nested.verdict);
-    ESP_LOGW(TAG, "nested known-answer self-test: %s", ok ? "PASS" : "FAIL");
+    ESP_LOGW(TAG, "nested known-answer self-test: %s (psram_ready=%d)", ok ? "PASS" : "FAIL", (int)ready);
 }
 
 /* ---------- TL16 — darkside: card-only MIFARE Classic key recovery -------------------------
@@ -7588,19 +7624,42 @@ static void emu_serve_session(RfalRfST25R3916Class *r, const uint8_t *firstCmd,
         ReturnCode er = s_mf1->serveClassicEmu(&ec, cmd, clen, t_first);
         r->rfalEmuParityHold(false);
         s_emu.reads_served += ec.blocksServed;
+        s_emu.reached_nrar += ec.reachedNrAr;   /* W5-E4: count exchanges where our nonce landed (wall #1) */
+        s_emu.reached_follow += ec.reachedFollow; /* W5-E5: count exchanges where our {at} was accepted (wall #2) */
+        if (ec.reachedFollow) {   /* W5-H diag: latch the post-{at} follow decode (identical each exchange) */
+            s_emu.follow_bits_raw = ec.followBitsRaw;
+            s_emu.follow_err      = ec.followErr;
+            s_emu.cmd_clen        = ec.cmdClen;
+            s_emu.cmd0            = ec.cmd0;
+            s_emu.cmd1            = ec.cmd1;
+        }
+        if (ec.atFastPath != 0) { s_emu.at_fast = ec.atFastPath; }  /* W5-F: which {at} path ran (2=transparent/RMT) */
         if (ec.respLatencyUs != 0 &&
             (s_emu.resp_latency_us == 0 || ec.respLatencyUs < s_emu.resp_latency_us)) {
             s_emu.resp_latency_us = ec.respLatencyUs;
+            s_emu.nt_dispatch_us  = ec.ntDispatchUs;   /* W5-E3: breakdown of the fastest nonce */
+            s_emu.nt_crypto_us    = ec.ntCryptoUs;
+            s_emu.nt_build_us     = ec.ntBuildUs;
+        }
+        /* W5-E5: keep the FASTEST real {at} turnaround + its paired split (the wall-#2 finding, retained
+         * so an unplugged door tap reads back via emustat). at_real_us is the true FDT number. */
+        if (ec.atLatRealUs != 0 &&
+            (s_emu.at_real_us == 0 || ec.atLatRealUs < s_emu.at_real_us)) {
+            s_emu.at_real_us     = ec.atLatRealUs;
+            s_emu.at_lat_us      = ec.atLatencyUs;
+            s_emu.at_compute_us  = ec.atComputeUs;
+            s_emu.at_dispatch_us = ec.atDispatchUs;
         }
         if (er == ERR_NONE && (ec.authOk > 0 || ec.blocksServed > 0)) { s_emu.responded_in_time = true; }
         /* W5-E2c: reachedNrAr / reachedFollow localise which of the two FDT-critical card replies
          * (fixed `nt`, or reader-dependent `{at}`) missed its 86.4 us window; ntLat/atLat are the two
          * turnarounds. responded_in_time (session line) still means "a reply was accepted". */
         ESP_LOGW(TAG, "  E2 Classic responder: authOk=%u authFail=%u blocks=%u nt=%08X "
-                      "ntLat=%u us atCompute=%u us atLat=%u us (fast=%u) nt_in_time=%u at_accepted=%u "
-                      "lat=%u us rc=%d",
+                      "ntLat=%u us (disp=%u crypto=%u build=%u) atCompute=%u us atLat=%u us (fast=%u) "
+                      "nt_in_time=%u at_accepted=%u lat=%u us rc=%d",
                  ec.authOk, ec.authFail, ec.blocksServed, (unsigned)ec.nt,
-                 ec.respLatencyUs, ec.atComputeUs, ec.atLatencyUs, ec.atFastPath,
+                 ec.respLatencyUs, ec.ntDispatchUs, ec.ntCryptoUs, ec.ntBuildUs,
+                 ec.atComputeUs, ec.atLatencyUs, ec.atFastPath,
                  ec.reachedNrAr, ec.reachedFollow, ec.respLatencyUs, (int)er);
         /* W5-E2d probe: where the {at} arm's microseconds go, burst by burst. atCompute (cipher) +
          * sum(atArm) should ≈ atLat; the fattest segment is the cut target for the FDT fix. */
@@ -8083,6 +8142,61 @@ static void emu_feed_idle(TickType_t min_ticks)
     }
 }
 
+/* ---- W5-Q: quiesce the rest of the system for a card-emulation session ------------------------------
+ * The FDT-critical reply path (serveClassicEmu) is the SAME code the stripped `nocsif-sylvan` build runs
+ * to open the door; on the loaded daily firmware it misses the ~86 us grid for reasons sylvan does not
+ * have — Wi-Fi/BLE coexistence arbitration + their ISR / cache / memory-bus churn on core 0, and the
+ * SX1262 survey contending on the shared SPI3. So recreate sylvan's quiet room ON DEMAND: suspend those
+ * contenders at session start and restore EXACTLY what was running at the end, so the daily firmware is
+ * unchanged after a tap. Every call here only enqueues a command to the owning worker (non-blocking, no
+ * radio / stack / flash / lock touch on THIS task), so all are safe from the prio-19 NFC worker. The
+ * same-core taskLVGL is already handled by the prio-19 raise + emu_feed_idle, so it is left alone. */
+static bool s_q_applied;
+static bool s_q_wifi_on;
+static bool s_q_ble_bg_held;
+static bool s_q_lora_survey, s_q_lora_listen, s_q_lora_activity;
+
+static void emu_quiesce(bool on)
+{
+    if (on) {
+        if (s_q_applied) { return; }
+        s_q_applied = true;
+
+        /* Wi-Fi: the biggest core-0 load + the Wi-Fi/BLE coex arbitration. Snapshot intent so a user who
+         * had it off stays off, and one who had it on gets it back (async reconnect) at session end. */
+        s_q_wifi_on = nocsif_wifi_enabled();
+        if (s_q_wifi_on) { nocsif_wifi_request_enable(false); }
+
+        /* BLE: pause the background watcher scan (the heavy, cache-churning part). The phone link and the
+         * controller stay up (never torn down); bg_hold has a clean symmetric resume. */
+        s_q_ble_bg_held = nocsif_ble_bg_held();
+        if (!s_q_ble_bg_held) { nocsif_ble_bg_hold(true); }
+
+        /* LoRa: the SX1262 shares SPI3 with the ST25R3916 — a survey/listen/scan burst mid-FDT-window is
+         * fatal. Idle, its worker blocks on its queue (no SPI3). Snapshot + stop only what was running. */
+        s_q_lora_survey   = nocsif_lora_surveying();
+        s_q_lora_listen   = nocsif_lora_listening();
+        s_q_lora_activity = nocsif_lora_activity_scanning();
+        if (s_q_lora_survey)   { nocsif_lora_set_survey(false); }
+        if (s_q_lora_listen)   { nocsif_lora_set_listen(false); }
+        if (s_q_lora_activity) { nocsif_lora_set_activity(false); }
+
+        ESP_LOGW(TAG, "  emu quiesce ON (wifi=%d ble_bg_held=%d lora s/l/a=%d/%d/%d) — restored at stop",
+                 s_q_wifi_on, s_q_ble_bg_held, s_q_lora_survey, s_q_lora_listen, s_q_lora_activity);
+    } else {
+        if (!s_q_applied) { return; }
+        s_q_applied = false;
+
+        if (s_q_wifi_on)        { nocsif_wifi_request_enable(true); }
+        if (!s_q_ble_bg_held)   { nocsif_ble_bg_hold(false); }
+        if (s_q_lora_survey)    { nocsif_lora_set_survey(true); }
+        if (s_q_lora_listen)    { nocsif_lora_set_listen(true); }
+        if (s_q_lora_activity)  { nocsif_lora_set_activity(true); }
+
+        ESP_LOGW(TAG, "  emu quiesce OFF — system restored");
+    }
+}
+
 /* Continuous emulation loop (runs while s_emu_on, like scan_loop / probe_loop). Arms NFC-A listen in
  * bounded windows so the shared SPI3 / SD bus is released between reader taps and Stop stays responsive;
  * an active reader exchange is served to completion within its window. Drops the field + re-inits the
@@ -8160,11 +8274,32 @@ static void emu_loop(void)
     emu_idle_hook_ensure();   /* before the prio raise: the yields below must be able to confirm IDLE1 ran */
     vTaskPrioritySet(NULL, 19);
 
+    /* W5-Q — recreate the stripped build's quiet room: suspend Wi-Fi / BLE bg scan / LoRa for the whole
+     * session so the FDT-critical reply isn't knocked past the 86 us grid by coexistence + bus churn.
+     * Snapshotted inside; restored right after the priority is dropped on exit (every path flows there). */
+    emu_quiesce(true);
+
+    /* W5-F — pick the Classic {at} reply path for this session, off the FDT-critical path. Mode 1 creates
+     * the RMT load-mod channel (idempotent; on GPIO MOSI, pad handed straight back to SPI) so the Flipper
+     * transparent-mode waveform is ready; if it can't be brought up the driver stays on the FIFO reply. */
+    if (s_emu_mode == (int)NOCSIF_NFC_EMU_MODE_CLASSIC) {
+        r->rfalMf1EmuSetAtMode(s_emu_at_mode, NFC_PIN_MOSI, NFC_PIN_SCK);
+        /* W5-F: force the bare-metal READ-reply stream (not rmt_transmit) — the long-reply path the
+         * field-proven sylvan build used to open doors (SYLVAN_LONG_REPLY_AB 0). rmt_transmit reads fine
+         * on a lenient PM3 but is the path that drew ZERO engagement at strict doors (sylvan finding). */
+        nocsif_iso14443a_rmt_set_stream_transmit(false);
+    }
+
     while (s_emu_on) {
         if (!nocsif_sdcard_lock(1000)) { vTaskDelay(pdMS_TO_TICKS(60)); continue; }
 
         r->rfalFieldOff();   /* listen mode is passive — do not energize the field */
         nfc_listen_efd_auto(r);   /* field detector on, or listen never sees the reader */
+        /* W5-F/depth: (re-)pin max load-mod depth each listen arm (the listen (re)init resets PT_MOD) —
+         * matches the sylvan door build; crosses the strict-reader engage threshold. Analog-only, off the
+         * FDT-critical path (we are still waiting for the reader's first frame here). */
+        r->st25r3916ChangeRegisterBits(ST25R3916_REG_PT_MOD, ST25R3916_REG_PT_MOD_ptm_res_mask,
+                                       (uint8_t)(NOCSIF_EMU_PTM_RES << ST25R3916_REG_PT_MOD_ptm_res_shift));
         ReturnCode ls = r->rfalListenStart(RFAL_LM_MASK_NFCA, &confA, NULL, NULL,
                                            rxBuf, (uint16_t)(sizeof rxBuf * 8U), &rxLenBits);
         if (ls != ERR_NONE) {
@@ -8204,6 +8339,16 @@ static void emu_loop(void)
                      * acquire + warm-up happen in the reader's select->auth gap, not in the reply budget.
                      * enterFastMode() is a no-op if already fast (reader re-selecting within this window). */
                     s_spi.enterFastMode(NFC_PIN_CS);
+                    /* W5-E4: arm the fixed-nonce fast reply in this same select->AUTH gap. The listen
+                     * worker then fires the cleartext nonce the instant it reads the AUTH frame — before
+                     * the ~87us dispatch + ~44us crypto — so it beats the ~86.4us FDT grid at a real door
+                     * (where the transceiveBits path measured resp_min 138us, served=0). Classic emu only;
+                     * every other path leaves the arm clear, so the worker fire is a no-op for them. */
+#if NOCSIF_EMU_PREFIRE_NONCE
+                    if (s_emu_mode == (int)NOCSIF_NFC_EMU_MODE_CLASSIC && s_mf1 != NULL) {
+                        s_mf1->emuArmFastNonce();
+                    }
+#endif
                 }
                 lastState = (uint32_t)st;
             }
@@ -8269,6 +8414,10 @@ static void emu_loop(void)
     }
 
     vTaskPrioritySet(NULL, s_prio_saved);   /* W5-E2b: restore the worker's normal priority */
+    emu_quiesce(false);                     /* W5-Q: restore Wi-Fi / BLE bg scan / LoRa to the pre-session state */
+
+    /* W5-E4: disarm the fixed-nonce fast reply so no later listen use (nor the next re-init) can fire it. */
+    if (s_mf1 != NULL) { s_mf1->emuDisarmFastNonce(); }
 
     /* W5-E1: tear down the hardware edge ISR (leaves the shared GPIO ISR service installed). */
     nfc_irq_uninstall();
@@ -8276,6 +8425,8 @@ static void emu_loop(void)
     /* Listen bypassed the high-level poller; drop the field + re-init so the next Read starts clean. */
     if (nocsif_sdcard_lock(1000)) {
         r->rfalFieldOff();
+        /* LTE Mode is short of internal RAM, and its 3G search wants it: the reply's frame (3.6 KB) goes back. */
+        if (nocsif_ltemode_active()) { nocsif_iso14443a_rmt_rest(); }
         s_nfc->rfalNfcInitialize();
         nocsif_sdcard_unlock();
     }
@@ -8291,11 +8442,22 @@ static void emu_loop(void)
         publish_status("tap");
         publish_readout("Tap Read Tag to scan for a tag.");
     }
-    ESP_LOGW(TAG, "  emulation stopped: selections=%d frames=%d served=%d auth=%d resp_min=%u us in_time=%d edges=%u maxLmState=0x%02X",
-             s_emu.selections, s_emu.frames, s_emu.reads_served, s_emu.auth_seen,
-             s_emu.resp_latency_us, (int)s_emu.responded_in_time, (unsigned)s_irq_edge_count, maxLmState);
+    ESP_LOGW(TAG, "  emulation stopped: selections=%d frames=%d served=%d auth=%d nrar=%d resp_min=%u us "
+                  "nt[disp=%u crypto=%u build=%u] in_time=%d edges=%u maxLmState=0x%02X",
+             s_emu.selections, s_emu.frames, s_emu.reads_served, s_emu.auth_seen, s_emu.reached_nrar,
+             s_emu.resp_latency_us, s_emu.nt_dispatch_us, s_emu.nt_crypto_us, s_emu.nt_build_us,
+             (int)s_emu.responded_in_time, (unsigned)s_irq_edge_count, maxLmState);
+    /* W5-E5 — wall #2 ({at}) line: at_real = the TRUE {nr}{ar}->{at}-on-air turnaround vs the 86.4 us FDT;
+     * at_real = dispatch + compute(cipher) + arm. follow>0 means a real door accepted {at} (wall #2 cleared). */
+    ESP_LOGW(TAG, "  {at} wall#2: follow=%d at_real_min=%u us [dispatch=%u compute=%u lat(tNrAr)=%u] (need < 86.4)",
+             s_emu.reached_follow, s_emu.at_real_us, s_emu.at_dispatch_us, s_emu.at_compute_us, s_emu.at_lat_us);
     ESP_LOGW(TAG, "  (maxLmState: 0x02=IDLE field-only  0x03=READY_A answered REQA, in anticollision  "
                   "0x06=ACTIVE_A reader selected us)");
+
+    /* W5-E3: latch this finished session for bridge readback (`emustat`), so a door tap taken while
+     * unplugged can be fetched after reconnect — unaffected by the next re-arm or heartbeat log churn. */
+    s_emu.max_lm_state = maxLmState;
+    s_emu_last = s_emu;
 }
 
 static void nfc_task(void *arg)

@@ -1,6 +1,7 @@
 /*
- * NocSif - Signal Hunt (registry id "hunt"): pin one BLE device, WiFi transmitter or LoRa frequency and hunt
- * it by live RSSI + the wrist's heading. UI apps framework, Batch 1 (docs/UI-APPS-PLAN.md): moved out of
+ * NocSif - Signal Hunt (registry id "hunt"): pin one BLE device, WiFi transmitter, LoRa frequency, cell tower or
+ * sending phone (hunt_lte.h) and hunt it by live RSSI + the wrist's heading. In LTE Mode there are LTE and LoRa only.
+ * UI apps framework, Batch 1 (docs/UI-APPS-PLAN.md): moved out of
  * ui.c as-is; the screen's state now lives in a PSRAM block that exists only while the screen is open (hunt_t
  * below) instead of internal-DRAM statics. Everything here runs on the LVGL task (two lv_timers, the event
  * callbacks, and the ui.c hand-offs in apps/apps.h); no ISR or other task touches the state.
@@ -13,6 +14,10 @@
 #include <string.h>
 
 #include "apps/apps.h"
+#include "apps/hunt_lte.h"
+#include "apps/lte_ui.h"
+#include "ltemode.h"
+#include "hot.h"            /* NOCSIF_HOT: this file is -Os; the needle rasteriser stays -O2 */
 #include "ui.h"
 #include "ui_theme.h"
 #include "ui_nav.h"
@@ -224,13 +229,16 @@ typedef struct {
     lv_obj_t   *dot[HUNT_BINS];
     uint8_t    *needle_buf;                /* the needle canvas buffer (PSRAM, freed on delete) */
     lv_obj_t   *audio_lbl, *mode_lbl, *range_row, *range_lbl, *freeze_lbl;
+    lv_obj_t   *lte_rows[2], *where_lbl;   /* LTE pick view: "Where you are", "Find Towers"; a normal boot: only "LTE Mode" */
     lv_timer_t *fast;                      /* the ~90 ms dial-repaint timer */
     bool        meter_vis, frozen;
     int         page, ref_x10;
     char        tgt_str[24];               /* hunt_target_str's LoRa text */
     int32_t     name_min_w;                /* min width given to the name column (hunt_fit_name; 0 = none) */
     /* radio + target */
-    bool        wifi, lora, lora_targeted, wifi_hold;
+    bool        wifi, lora, lora_targeted, wifi_hold;   /* the radio: at most one of wifi, lora, lte; none = BLE */
+    bool        lte;
+    hunt_lte_t  le;
     float       lora_mhz, lora_bw;
     int         rssi_min, lora_floor;
     bool        sig_ok;
@@ -294,6 +302,10 @@ typedef struct {
     float       beep_phase, cue_lvl;
 } hunt_t;
 static hunt_t *s_h;   /* NULL while Signal Hunt is closed */
+
+static bool hunt_is_ble(void) { return !s_h->wifi && !s_h->lora && !s_h->lte; }
+static bool hunt_lte_tgt(bool phone) { return s_h->lte && s_h->le.on && s_h->le.phone == phone; }
+static const char *hunt_radio_name(void) { return s_h->lte ? "LTE" : s_h->lora ? "LoRa" : s_h->wifi ? "WiFi" : "BLE"; }
 
 static int hunt_binbuf_median(const hunt_binbuf_t *b)   /* b->n >= 1 */
 {
@@ -625,6 +637,7 @@ static bool      s_bh_ble_have;    /* a BLE target address has been captured (pi
  * Band-Survey-detected signal) by its RSSI. When s_h->lora is set it OVERRIDES s_h->wifi. The target
  * is a frequency (no device list); entering from Band Survey presets it via nocsif_hunt_open_lora. */
 /* state: lora — true = LoRa hunt mode (overrides s_h->wifi) */
+/* state: lte, le — true = towers and phones, by LTE Mode's receiver: hunt_lte.h has the lists, its jobs and the level */
 /* state: lora_targeted — a frequency has been chosen (meter) vs. still picking (survey list) */
 /* state: lora_mhz — the chosen frequency, MHz */
 /* state: wh_active — a WiFi transmitter is pinned */
@@ -828,7 +841,7 @@ static hunt_profile_t hunt_profile(void)
     hunt_profile_t p = { HUNT_SHADOW_STRONG, HUNT_KIND_ISM, 0.5f, 1.0f, false, NULL, 0, false };
     /* 2.4 GHz: BLE / WiFi. BLE adverts are always bursty; a WiFi AP beacons steadily (not bursty) but a client /
      * probe transmits only when active, so it is as sporadic as a BLE advertiser and gets the same treatment. */
-    p.bursty = s_h->wifi ? (s_h->wh_kind != WH_AP) : true;
+    p.bursty = s_h->wifi ? (s_h->wh_kind != WH_AP) : !hunt_lte_tgt(false);   /* a tower is there all the time, a phone now and then */
     return p;
 }
 
@@ -861,7 +874,7 @@ static void hunt_windows_update(void)
          * between packets. Only ever SLOWER than the motion-chosen rate (a fast emitter keeps the walking/still
          * rate); extend the sample TTL + fit window to the learned interval. A WiFi AP is not bursty (steady
          * beacons) and skips this. */
-        uint32_t gap = s_h->wifi ? s_h->wh_gap_ms : s_h->ble_gap_ms;
+        uint32_t gap = s_h->lte ? s_h->le.gap_ms : s_h->wifi ? s_h->wh_gap_ms : s_h->ble_gap_ms;
         if (gap > 0) {
             float r = 6.0f / ((float)gap / 1000.0f);             /* recency-weight tau (6 dB / rate) >= one gap */
             if (r < 0.05f) r = 0.05f; if (r > rate) r = rate;
@@ -879,6 +892,8 @@ static void hunt_windows_update(void)
  * inconsistency: the gradient fit's residual climbs when the field it is fitting keeps changing. */
 static void hunt_target_judge(uint32_t now, int smoothed, bool heard)
 {
+    if (hunt_lte_tgt(false)) { s_h->tgt_moving = false; return; }      /* a tower stays where it is */
+    const int swing = s_h->lte ? 10 : 6;     /* dB; a phone changes its power by itself, too */
     bool evidence = false;
     bool i_still  = !s_h->walking && !s_h->track && (now - s_h->step_move_ms > 3000);
     /* LoRa: a 6 dB swing while TURNING is the body shadow the slow-turn coaching asks for, not the target
@@ -886,7 +901,7 @@ static void hunt_target_judge(uint32_t now, int smoothed, bool heard)
     if (s_h->lora && s_h->lh && s_h->lh->turn_ms && now - s_h->lh->turn_ms < 5000) i_still = false;
     if (heard && i_still && s_h->hist_n > 10) {
         int old = s_h->hist[((int)s_h->hist_w - 11 + HUNT_HIST_N) % HUNT_HIST_N];   /* 5 s ago */
-        if (abs(smoothed - old) >= 6) evidence = true;
+        if (abs(smoothed - old) >= swing) evidence = true;
     }
     if (s_h->grad_have && s_h->grad_rms > 9.0f) evidence = true;
     if (evidence) {
@@ -1111,7 +1126,7 @@ static hunt_lobe_t *hunt_lobe_find(const uint8_t addr[6], bool create, uint32_t 
 
 static void hunt_lobes_tick(uint32_t now)
 {
-    if (!s_h->lobe || !s_h->hd_have || s_h->wifi || s_h->lora) return;
+    if (!s_h->lobe || !s_h->hd_have || !hunt_is_ble()) return;
     int hb = hunt_bin_of(s_h->hd_smooth);
     int n = nocsif_ble_dev_count();
     for (int i = 0; i < n && i < HUNT_LOBE_N; i++) {
@@ -1159,7 +1174,7 @@ static bool hunt_fp_match(const hunt_fp_t *f, const nocsif_ble_dev_t *d)
 
 static void hunt_repin_tick(const huntview_t *v, uint32_t now)
 {
-    if (s_h->wifi || s_h->lora || !s_bh_ble_have) return;
+    if (!hunt_is_ble() || !s_bh_ble_have) return;
     int n = nocsif_ble_dev_count();
     if (v->heard && v->age_ms < 2000) {                       /* heard: refresh the fingerprint */
         for (int i = 0; i < n; i++) {
@@ -1281,7 +1296,7 @@ static lv_color_t hunt_accent_bright(float t)
 
 /* One needle pixel into the ARGB8888 buffer (B,G,R,A in memory), keeping the strongest coverage so the
  * oversampled spans anti-alias the edges without dark seams where they overlap. */
-static inline void hunt_ndl_px(uint8_t *buf, int dim, size_t stride, int x, int y,
+NOCSIF_HOT static inline void hunt_ndl_px(uint8_t *buf, int dim, size_t stride, int x, int y,
                                uint8_t r, uint8_t g, uint8_t b, uint8_t a)
 {
     if ((unsigned)x >= (unsigned)dim || (unsigned)y >= (unsigned)dim) return;
@@ -1291,7 +1306,7 @@ static inline void hunt_ndl_px(uint8_t *buf, int dim, size_t stride, int x, int 
 
 /* Rasterise the needle at `ang_deg` (0 = up) from the canvas centre outward to `len` px. Walk the spine,
  * laying an anti-aliased perpendicular span whose half-width tapers per the profile — cheap and gap-free. */
-static void hunt_needle_draw(uint8_t *buf, int dim, size_t stride, float ang_deg, float len,
+NOCSIF_HOT static void hunt_needle_draw(uint8_t *buf, int dim, size_t stride, float ang_deg, float len,
                              lv_color_t col, uint8_t max_a)
 {
     memset(buf, 0, stride * (size_t)dim);                 /* clear to transparent */
@@ -1331,7 +1346,7 @@ static uint32_t hunt_stale_ms(void)
 {
     /* LoRa: the learned burst gap (a carrier commits every 1 s -> 3 s); before three bursts give a gap, 5 s, so
      * a slow emitter's second burst does not land on a faded dial */
-    uint32_t gap = s_h->lora ? s_h->burst_gap_ms : s_h->wifi ? s_h->wh_gap_ms : s_h->ble_gap_ms;
+    uint32_t gap = s_h->lte ? s_h->le.gap_ms : s_h->lora ? s_h->burst_gap_ms : s_h->wifi ? s_h->wh_gap_ms : s_h->ble_gap_ms;
     uint32_t s   = gap * 3;
     if (s_h->lora && !gap)     s = 5000;
     if (s < HUNT_STALE_MIN_MS) s = HUNT_STALE_MIN_MS;
@@ -1497,6 +1512,7 @@ static void hunt_dial_paint(int prox, bool heard, uint32_t age_ms)
                        : (s_h->lora && !s_h->sig_ok)  ? (nocsif_lora_hunting()
                                                           ? "listening " NOCSIF_DOT " no transmission yet"
                                                           : "LoRa engine unavailable " NOCSIF_DOT " retrying")
+                       : (s_h->lte && !heard)         ? hunt_lte_waits(&s_h->le, true)
                        : !have_hd                     ? "heading settling\xE2\x80\xA6"
                        : (s_h->wifi && !heard && s_h->wh_kind != WH_AP) ? "waiting for the device to transmit"   /* clients send only when active (P4); no U+2026: not in the fonts */
                        : (!s_h->lora && !heard)       ? "waiting for the signal\xE2\x80\xA6"   /* BLE/WiFi: honest when no packet yet (P4) */
@@ -1510,6 +1526,8 @@ static void hunt_dial_paint(int prox, bool heard, uint32_t age_ms)
                         * 8 s turn to fill 12 sectors; a slow turn fixes it (sim: 61% -> 82% within 30 deg) */
                        : (s_h->wifi && s_h->wh_kind != WH_AP && s_h->wh_gap_ms >= 500 && seen_cnt < HUNT_CALIB_BINS)
                                                       ? "quiet device " NOCSIF_DOT " turn slowly, ~20 s a turn"
+                       : (hunt_lte_tgt(true) && s_h->le.gap_ms >= 500 && seen_cnt < HUNT_CALIB_BINS)
+                                                      ? "it sends now and then " NOCSIF_DOT " turn slowly"
                        : seen_cnt == 0                ? (prof.shadow == HUNT_SHADOW_STRONG ? "spin once to set the bearing"
                                                          : prof.shadow == HUNT_SHADOW_WEAK ? "spin once, then walk"
                                                          : "walk or drive " NOCSIF_DOT " spinning won't help here")
@@ -1520,6 +1538,7 @@ static void hunt_dial_paint(int prox, bool heard, uint32_t age_ms)
 
 static int hunt_pct(int sm)
 {
+    if (s_h->lte) return (int)lroundf(s_h->le.pct);      /* its receiver knows how close that is: its levels are no dBm */
     /* Two-slope scale: the far field (floor..-55 dBm) fills 0..80 %; the last few metres (-55..-30 dBm), where
      * RSSI flattens and the old single slope pegged at 100 %, get their own 80..100 % so "closer" still reads
      * at arm's length in a crowded room. §4.14: the floor is radio-aware. */
@@ -1588,6 +1607,14 @@ static void wifi_hunt_pin(uint8_t kind, int idx)
     else                     nocsif_wifi_request_monitor_hop(true);      /* unknown ch → keep hopping */
 }
 
+/* A new LTE target, or none again: the map starts anew. */
+static void hunt_lte_fresh(void)
+{
+    s_h->ref_x10 = 0;
+    hunt_bins_reset();
+    hunt_scale_reset();
+}
+
 /* Tap a pick-list row: pin that device/AP/frequency as the hunt target. */
 /* "Freeze list": the pick list re-sorts strongest-first every 500 ms, and in a busy room BLE levels swap rows
  * under your finger. Frozen = the ORDER is held (rows keep their place; contents and bars stay live, a device
@@ -1634,6 +1661,10 @@ static void ble_hunt_row_cb(lv_event_t *e)
         return;
     }
 
+    if (s_h->lte) {
+        if (hunt_lte_pick(&s_h->le, idx)) hunt_lte_fresh();
+        return;
+    }
     if (s_h->wifi) {
         wifi_hunt_pin(s_h->wkind[slot], idx);   /* unified list: kind + within-kind table index */
         return;
@@ -1676,6 +1707,11 @@ static void ble_hunt_row_longpress_cb(lv_event_t *e)
         }
         return;
     }
+    if (s_h->lte) {
+        const cellscan_cell_t *c = hunt_lte_tower(&s_h->le, idx);
+        if (c) lte_tower_open(c);                      /* of a phone there is nothing more to tell */
+        return;
+    }
     if (s_h->wifi) {
         uint8_t kind = s_h->wkind[slot];
         uint8_t mac[6]; char nm[40] = "";
@@ -1707,6 +1743,10 @@ static void ble_hunt_name_cb(lv_event_t *e)
         if (s_h->lora_targeted && s_h->lora_mhz > 0.0f) nocsif_app_lora_devinfo_open(s_h->lora_mhz, true);
         return;
     }
+    if (s_h->lte) {
+        if (hunt_lte_tgt(false)) lte_tower_open(&s_h->le.cell);
+        return;
+    }
     if (s_h->wifi) {
         if (s_h->wh_active) nocsif_app_wifi_devinfo_open(s_h->wh_kind, s_h->wh_bssid, s_h->wh_name);
         return;
@@ -1728,6 +1768,11 @@ static void ble_hunt_unpin_cb(lv_event_t *e)
         hunt_set_radio();   /* stop the hunt, resume the survey → back to the LoRa signal pick list */
         return;
     }
+    if (s_h->lte) {      /* the next tick listens for phones again */
+        hunt_lte_drop(&s_h->le);
+        hunt_lte_fresh();
+        return;
+    }
     if (s_h->wifi) { s_h->wh_active = false; nocsif_wifi_request_monitor_hop(true); }   /* resume discovery */
     else           { nocsif_ble_hunt_clear(); }
     hunt_scale_reset();
@@ -1735,20 +1780,22 @@ static void ble_hunt_unpin_cb(lv_event_t *e)
 
 static void ble_hunt_sweep_reset_cb(lv_event_t *e) { (void)e; if (s_h) hunt_bins_reset(); }
 
-/* Cycle BLE → WiFi → LoRa hunt mode: drop the current target, hand the radio over, reset the sweep.
- * (BLE/WiFi share the one 2.4 GHz radio; LoRa is the separate SX1262 — direction-finds a frequency.) */
-static void ble_hunt_mode_cb(lv_event_t *e)
+/* Cycle BLE → WiFi → LoRa → LTE hunt mode, in LTE Mode LTE ⇄ LoRa: drop the current target, hand the radio over,
+ * reset the sweep. (BLE/WiFi share the one 2.4 GHz radio; LoRa is the separate SX1262 — direction-finds a
+ * frequency. LTE's receiver is the 2.4 GHz radio, too, and runs in LTE Mode only: in a normal boot its list has the
+ * towers of the last search.) */
+static void hunt_mode_next(void)
 {
-    if (!s_h) return;
-    (void)e;
     hunt_freeze_set(false);                            /* a new radio = a new list */
-    if (s_h->lora)      { nocsif_lora_hunt_stop(); nocsif_lora_set_survey(false); }
+    if (s_h->lte)       hunt_lte_end(&s_h->le);
+    else if (s_h->lora) { nocsif_lora_hunt_stop(); nocsif_lora_set_survey(false); }
     else if (s_h->wifi) s_h->wh_active = false;
     else                nocsif_ble_hunt_clear();
 
-    if (!s_h->wifi && !s_h->lora) { s_h->wifi = true;  s_h->lora = false; }   /* BLE  → WiFi */
-    else if (s_h->wifi)           { s_h->wifi = false; s_h->lora = true;  }   /* WiFi → LoRa */
-    else                          { s_h->wifi = false; s_h->lora = false; }   /* LoRa → BLE  */
+    const bool ble = hunt_is_ble(), wifi = s_h->wifi, lora = s_h->lora;
+    s_h->wifi = ble;                                   /* BLE  → WiFi */
+    s_h->lora = wifi || (s_h->lte && nocsif_ltemode_active());      /* WiFi → LoRa; in LTE Mode it is LTE's next one */
+    s_h->lte  = lora;                                  /* LoRa → LTE, → BLE */
     s_h->lora_targeted = false;   /* enter LoRa on the signal pick list, not straight into a hunt */
 
     s_h->page = 0;
@@ -1759,8 +1806,25 @@ static void ble_hunt_mode_cb(lv_event_t *e)
     s_h->fp.valid = false;
     hunt_scale_reset();
     for (int i = 0; i < HUNT_PICK; i++) if (s_h->rows[i].row) { lv_obj_add_flag(s_h->rows[i].row, LV_OBJ_FLAG_HIDDEN); s_h->rows[i].bars = -1; }
-    if (s_h->mode_lbl) lv_label_set_text(s_h->mode_lbl, s_h->lora ? "LoRa" : s_h->wifi ? "WiFi" : "BLE");
+    if (s_h->mode_lbl) lv_label_set_text(s_h->mode_lbl, hunt_radio_name());
     hunt_set_radio();
+}
+static void ble_hunt_mode_cb(lv_event_t *e) { (void)e; if (s_h) hunt_mode_next(); }
+
+/* LTE's own rows in the pick view. */
+static void hunt_where_cb(lv_event_t *e)
+{
+    (void)e;
+    if (!s_h) return;
+    lte_where_next();
+    if (s_h->where_lbl) nocsif_app_label_set(s_h->where_lbl, lte_where_name());
+    s_h->le.begun = false;                             /* it listens there from the next tick on */
+}
+static void hunt_find_cb(lv_event_t *e)
+{
+    (void)e;
+    lv_obj_t *root = s_h ? nocsif_app_open(nocsif_ltemode_active() ? &nocsif_app_lte_find : &nocsif_app_ltescan, NULL) : NULL;
+    if (root) nocsif_nav_push(root);
 }
 
 static void ble_hunt_audio_cb(lv_event_t *e)
@@ -1794,6 +1858,7 @@ static void ble_hunt_page_cb(lv_event_t *e)
 /* ---- radio-agnostic hunt view (BLE device OR WiFi AP) --------------------------------- */
 static bool hunt_target_active(void)
 {
+    if (s_h->lte)  return s_h->le.on;
     if (s_h->lora) return s_h->lora_targeted;
     return s_h->wifi ? s_h->wh_active : nocsif_ble_hunt_active();
 }
@@ -1919,6 +1984,7 @@ static const char *hunt_target_str(void)
         snprintf(s_h->tgt_str, sizeof s_h->tgt_str, "%.2f MHz", (double)s_h->lora_mhz);
         return s_h->tgt_str;
     }
+    if (s_h->lte)  return s_h->le.name;
     if (s_h->wifi) return s_h->wh_active ? s_h->wh_name : "no target";
     return nocsif_ble_hunt_target_str();
 }
@@ -2054,6 +2120,14 @@ static void huntview_get(huntview_t *v)
 {
     v->heard = false; v->smoothed = HUNT_RSSI_MIN; v->peak = HUNT_RSSI_MIN; v->raw = HUNT_RSSI_MIN;
     v->age_ms = 0xFFFFFFFFu; v->frames = 0;
+    if (s_h->lte) {
+        const hunt_lte_t *l = &s_h->le;
+        if (!l->on || !l->readings) return;
+        v->heard = true;
+        v->smoothed = (int)lroundf(l->level); v->peak = l->peak; v->raw = l->last;
+        v->age_ms = lv_tick_get() - l->heard_ms; v->frames = l->readings;
+        return;
+    }
     if (s_h->lora) {
         /* the looks (hunt_lora_look_tick): "heard" = a look this target; the level HOLDS between looks and
          * hunt_fade_of fades it, as BLE / WiFi (the engine's envelope decayed to the floor between bursts) */
@@ -2131,11 +2205,20 @@ static void hunt_lora_bringup(void)
 static void hunt_set_radio(void)
 {
     ESP_LOGI(TAG, "hunt radio -> %s; int-dma free=%u largest=%u",
-             s_h->lora ? "LoRa" : s_h->wifi ? "WiFi" : "BLE",
+             hunt_radio_name(),
              (unsigned)nocsif_int_dma_free(),
              (unsigned)nocsif_int_dma_largest());
     s_h->wifi_hold = false;                     /* re-set below for WiFi; the alert tick releases the hold */
-    if (s_h->lora) {
+    if (nocsif_ltemode_active()) {              /* WiFi and BLE are off for good, and not to be asked for anything */
+        if (s_h->lora) hunt_lora_bringup();     /* LTE: hunt_lte_drive() by the ticks */
+        else { nocsif_lora_set_survey(false); nocsif_lora_hunt_stop(); }
+    } else if (s_h->lte) {
+        nocsif_ble_request_scan(false);         /* only the towers of the last search: nothing listens */
+        nocsif_lora_set_survey(false);
+        nocsif_lora_hunt_stop();
+        nocsif_wifi_request_parse(false);
+        nocsif_wifi_request_monitor(false);
+    } else if (s_h->lora) {
         /* LoRa (SX1262): stop BLE scan (controller RESIDENT) + WiFi sniffer (STA stays associated). */
         nocsif_ble_request_scan(false);
         nocsif_wifi_request_parse(false);
@@ -2186,6 +2269,20 @@ static void hunt_ble_drain_tick(uint32_t now, bool heard)
         if (can_bin && now_ms - smp[k].ms <= 250) {
             hunt_bin_sample(hunt_bin_of(s_h->hd_raw), (float)smp[k].rssi, now);
             hunt_pos_push(s_h->px, s_h->py, smp[k].rssi, now);
+        }
+    }
+}
+
+/* LTE: every round of the meter and every sweep that heard the target, at the heading it was heard at. */
+static void hunt_lte_read_tick(uint32_t now)
+{
+    struct nomodem_reading r[8];
+    for (int n; (n = hunt_lte_read(&s_h->le, r, 8)) > 0;) {
+        for (int k = 0; k < n; k++) {
+            const bool late = (uint32_t)(esp_timer_get_time() / 1000) - r[k].ms > 1000;      /* the screen was covered: heard elsewhere */
+            if (late || !s_h->hd_have || !s_h->sig_ok) continue;
+            hunt_bin_sample(hunt_bin_of(r[k].heading >= 0 ? r[k].heading : s_h->hd_raw), r[k].db, now);
+            hunt_pos_push(s_h->px, s_h->py, (int)lroundf(r[k].db), now);
         }
     }
 }
@@ -2243,6 +2340,7 @@ static void ble_hunt_fast_tick(lv_timer_t *t)
     }
 
     if (hunt_target_active()) {
+        if (s_h->lte)  hunt_lte_read_tick(now);
         if (s_h->lora) hunt_lora_look_tick(now);   /* this window's 10 ms reads -> a look: bins, level, floor */
         huntview_t v; huntview_get(&v);
         int pct = v.heard ? hunt_pct(v.smoothed) : 0;
@@ -2264,7 +2362,8 @@ static void ble_hunt_fast_tick(lv_timer_t *t)
             /* BLE: every advert since the last tick is binned at its own heading by hunt_ble_drain_tick (no EMA
              * smear, no drops), so the shared single-sample block below must not log it again. WiFi bins ONE
              * raw packet per fresh tick (arm below). The EMA still drives the proximity % / audio below. */
-            if (!s_h->wifi) {
+            if (s_h->lte) fresh = false;           /* hunt_lte_read_tick above */
+            else if (!s_h->wifi) {
                 hunt_ble_drain_tick(now, v.heard);
                 fresh = false;
             }
@@ -2381,6 +2480,7 @@ static void ble_hunt_tick(lv_timer_t *t)
         if (on_top && s_h->lora && s_h->lora_targeted && !nocsif_reliability_safe_mode()) {
             hunt_lora_bringup();
         }
+        if (on_top && s_h->lte) hunt_lte_drive(&s_h->le);
 
         huntview_t v;
         huntview_get(&v);
@@ -2445,16 +2545,17 @@ static void ble_hunt_tick(lv_timer_t *t)
 
         char buf[64];
         if (s_h->lora && !nocsif_lora_hunting()) {         /* §4.14: honest — the engine is not running */
-            nocsif_app_label_set(s_h->pct, "\xE2\x80\x94");
+            nocsif_app_label_set(s_h->pct, "");         /* the big font has digits only: a dash would be an empty box */
             static const char *const unavail[] = { "LoRa engine", "unavailable" };
             hunt_join_fit(buf, sizeof buf, s_h->dbm, pcol_w, " ", unavail, 2);
             nocsif_app_label_set(s_h->dbm, buf);
             nocsif_app_label_set(s_h->seen, "retrying the radio worker\xE2\x80\xA6");
         } else if (!v.heard) {
-            nocsif_app_label_set(s_h->pct, "\xE2\x80\x94");   /* em dash */
+            nocsif_app_label_set(s_h->pct, "");
             lv_obj_set_style_text_color(s_h->pct, NOCSIF_WHITE, 0);
             nocsif_app_label_set(s_h->dbm, "acquiring\xE2\x80\xA6");
-            nocsif_app_label_set(s_h->seen, s_h->lora ? "reading the channel " NOCSIF_DOT " keep still"
+            nocsif_app_label_set(s_h->seen, s_h->lte ? hunt_lte_waits(&s_h->le, false)
+                                    : s_h->lora ? "reading the channel " NOCSIF_DOT " keep still"
                                     : s_h->wifi  ? "no frames yet " NOCSIF_DOT " it may transmit in bursts"
                                                  : "no adverts yet " NOCSIF_DOT " keep still");
         } else {
@@ -2472,9 +2573,10 @@ static void ble_hunt_tick(lv_timer_t *t)
                 const char *const seg[] = { s0, s1, s2 };
                 hunt_join_fit(buf, sizeof buf, s_h->dbm, pcol_w, " " NOCSIF_DOT " ", seg, 3);
             }
+            else if (s_h->lte) hunt_lte_level(&s_h->le, buf, sizeof buf);
             else           snprintf(buf, sizeof buf, "%d dBm " NOCSIF_DOT " peak %d", v.smoothed, v.peak);
             /* distance hint from the advertised TX power (log-distance, n = 2.5): rough, but it reads */
-            if (!s_h->lora && !s_h->wifi && s_h->fp.valid && s_h->fp.tx_pwr_ok) {
+            if (hunt_is_ble() && s_h->fp.valid && s_h->fp.tx_pwr_ok) {
                 float dm = powf(10.0f, ((float)s_h->fp.tx_pwr - (float)v.smoothed) / 25.0f);
                 size_t l = strlen(buf);
                 if (dm < 1.0f)       snprintf(buf + l, sizeof buf - l, " " NOCSIF_DOT " <1 m");
@@ -2543,7 +2645,7 @@ static void ble_hunt_tick(lv_timer_t *t)
                 else               snprintf(buf, sizeof buf, "follow it " NOCSIF_DOT " re-spin at each doorway");
             }
             else if (tr)           snprintf(buf, sizeof buf, "live " NOCSIF_DOT " %s", tr);
-            else                   snprintf(buf, sizeof buf, "live " NOCSIF_DOT " %u frames", v.frames);
+            else                   snprintf(buf, sizeof buf, "live " NOCSIF_DOT " %u %s", v.frames, s_h->lte ? "readings" : "frames");
             nocsif_app_label_set(s_h->seen, buf);
         }
         return;
@@ -2570,11 +2672,15 @@ static void ble_hunt_tick(lv_timer_t *t)
         }
     }
 
+    for (int i = 0; i < 2; i++) if (s_h->lte_rows[i]) lv_obj_set_flag(s_h->lte_rows[i], LV_OBJ_FLAG_HIDDEN, !s_h->lte);
+
     /* Radio-mode self-heal (requests are async). Nothing is re-inited or power-cycled here — WiFi's
      * sniffer is toggled on the already-running STA, BLE scans on the resident controller, LoRa is
      * best-effort. A request that lands a tick early simply gets re-asserted next tick. Skipped while a
      * child screen owns the radio (on_top). */
-    if (on_top && s_h->lora) {
+    if (s_h->lte) {
+        if (on_top) hunt_lte_drive(&s_h->le);
+    } else if (on_top && s_h->lora) {
         /* Keep trying to spawn the 8 KB LoRa worker (only fits when the phone link is idle — best-effort),
          * then keep the band survey running so the signal list fills. */
         hunt_lora_bringup();
@@ -2596,7 +2702,11 @@ static void ble_hunt_tick(lv_timer_t *t)
     const char *msg;
     bool active;
     int  n;
-    if (s_h->lora) {
+    if (s_h->lte) {
+        if (!s_h->frozen) s_h->order_n = hunt_lte_list(&s_h->le, s_h->order, HUNT_ORDER_MAX);
+        n   = s_h->order_n;
+        msg = hunt_lte_status(&s_h->le, &active);
+    } else if (s_h->lora) {
         nocsif_lora_survey_t sv;
         int nsig = nocsif_lora_survey_snapshot(&sv) ? sv.nsig : 0;
         active = nocsif_lora_surveying();
@@ -2641,14 +2751,17 @@ static void ble_hunt_tick(lv_timer_t *t)
     int base = s_h->page * HUNT_PICK;
     nocsif_lora_survey_t lsv;
     bool lsv_have = s_h->lora && nocsif_lora_survey_snapshot(&lsv);
-    if (!s_h->wifi && !s_h->frozen) hunt_order_build(n, lsv_have ? &lsv : NULL);   /* WiFi order already built above;
+    if (!s_h->wifi && !s_h->lte && !s_h->frozen) hunt_order_build(n, lsv_have ? &lsv : NULL);   /* WiFi + LTE order already built above;
                                                                                     * strongest first; held when frozen */
     for (int i = 0; i < HUNT_PICK; i++) {
         int slot = base + i;
         bool filled = false;
         if (slot < s_h->order_n) {
             int idx = s_h->order[slot];
-            if (s_h->lora) {
+            if (s_h->lte) {
+                hunt_lte_row(&s_h->le, idx, &s_h->rows[i]);
+                filled = true;
+            } else if (s_h->lora) {
                 if (lsv_have && idx < lsv.nsig) {
                     const nocsif_lora_signal_t *sg = &lsv.sig[idx];
                     char sub[64];
@@ -2736,6 +2849,7 @@ static void ble_hunt_deleted_cb(lv_event_t *e)
     nocsif_imu_set_heading(false);  /* F2: drop the gyro-backed heading sensor (idle draw back to accel) */
     nocsif_ble_hunt_clear();
     s_h->wh_active = false;
+    hunt_lte_end(&s_h->le);
     /* Stop whichever radio this screen was driving and restore the coexistence baseline. The BLE controller
      * is only QUIESCED (nocsif_ble_request_release → resident + phone advert re-armed, never torn down), so
      * Bluetooth is instantly back with no reboot. WiFi (which Signal Hunt yields off in BLE/LoRa modes) is
@@ -2743,6 +2857,7 @@ static void ble_hunt_deleted_cb(lv_event_t *e)
     nocsif_lora_deinit();           /* LoRa: sleep radio + rail off + free the 8 KB worker (no-op if it wasn't up) */
     s_h->lora = false;
     s_h->lora_targeted = false;
+    if (nocsif_ltemode_active()) return;    /* there WiFi and BLE never ran */
     nocsif_wifi_request_parse(false);   /* stop the sniffer; the STA link was never touched, so it stays up */
     nocsif_wifi_request_monitor(false);
     nocsif_ble_request_release();   /* QUIESCE — controller stays resident (no teardown, no reboot) */
@@ -2776,9 +2891,9 @@ static void hunt_build_starfield(lv_obj_t *scr)
     }
 }
 
-/* How Signal Hunt was opened: by id (arg NULL: the BLE pick list), or pre-aimed by another screen. */
-enum { HUNT_IN_WIFI_AP = 1, HUNT_IN_LORA = 2 };
-typedef struct { uint8_t kind; uint8_t bssid[6]; const char *name; uint8_t channel; float lora_mhz; } hunt_entry_t;
+/* How Signal Hunt was opened: by id (arg NULL: the BLE pick list, in LTE Mode the LTE one), or pre-aimed by another screen. */
+enum { HUNT_IN_WIFI_AP = 1, HUNT_IN_LORA = 2, HUNT_IN_LTE = 3 };
+typedef struct { uint8_t kind; uint8_t bssid[6]; const char *name; uint8_t channel; float lora_mhz; const cellscan_cell_t *cell; } hunt_entry_t;
 
 static lv_obj_t *hunt_enter(void *arg)
 {
@@ -2787,7 +2902,7 @@ static lv_obj_t *hunt_enter(void *arg)
     s_h->decay_dbs = HUNT_DECAY_STILL_DBS; s_h->ttl_ms = HUNT_BIN_TTL_STILL_MS; s_h->pos_min_m = 0.5f;
     s_h->grad_win_ms = HUNT_GRAD_WIN_MS; s_h->rssi_min = HUNT_RSSI_MIN; s_h->lora_floor = HUNT_LORA_FLOOR_DFLT;
     s_h->lora_bw = 125.0f; s_h->fit_amp = -1.0f;
-    nocsif_ble_init();
+    if (!nocsif_ltemode_active()) nocsif_ble_init();
     /* LoRa worker is created ON DEMAND by hunt_lora_bringup() when the Radio toggle enters LoRa mode —
      * eager creation here failed ("failed to create lora worker task") whenever WiFi held the RAM. */
     s_h->page = 0;
@@ -2861,6 +2976,12 @@ static lv_obj_t *hunt_enter(void *arg)
         }
         hunt_set_radio();   /* RAM-managed LoRa bring-up (frees WiFi if tight) + park on the frequency;
                              * the hunt-view tick self-heals until the worker actually spawns */
+    } else if (nocsif_ltemode_active()) {
+        s_h->lte = true;
+        const cellscan_cell_t *cell = hunt_lte_planned();       /* the first time only, used or not */
+        if (in && in->kind == HUNT_IN_LTE) cell = in->cell;
+        if (cell) hunt_lte_aim(&s_h->le, cell);
+        hunt_set_radio();
     } else {
         s_h->lora = false;
         s_h->lora_targeted = false;
@@ -2894,9 +3015,9 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_set_flex_flow(s_h->pick, LV_FLEX_FLOW_COLUMN);
     lv_obj_clear_flag(s_h->pick, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* radio mode toggle (BLE devices ⇄ WiFi APs) at the top of the pick list */
+    /* radio mode toggle (hunt_mode_next) at the top of the pick list */
     lv_obj_t *moderow = nocsif_app_action_row(s_h->pick, "Radio", NOCSIF_VIOLET,
-                                      s_h->lora ? "LoRa" : s_h->wifi ? "WiFi" : "BLE",
+                                      hunt_radio_name(),
                                       &s_h->mode_lbl, ble_hunt_mode_cb, NULL);
     lv_obj_set_width(moderow, lv_pct(100));
 
@@ -2911,6 +3032,14 @@ static lv_obj_t *hunt_enter(void *arg)
     s_h->range_row = nocsif_app_action_row(s_h->pick, "Range", NOCSIF_VIOLET, "", &s_h->range_lbl, nocsif_app_lora_range_open_cb, NULL);
     lv_obj_set_width(s_h->range_row, lv_pct(100));
     lv_obj_add_flag(s_h->range_row, LV_OBJ_FLAG_HIDDEN);
+    /* LTE-only, likewise */
+    if (nocsif_ltemode_active())
+        s_h->lte_rows[0] = nocsif_app_action_row(s_h->pick, "Where you are", NOCSIF_VIOLET, lte_where_name(), &s_h->where_lbl, hunt_where_cb, NULL);
+    s_h->lte_rows[1] = nocsif_app_action_row(s_h->pick, nocsif_ltemode_active() ? "Find Towers" : "LTE Mode", NOCSIF_VIOLET, NULL, NULL, hunt_find_cb, NULL);
+    for (int i = 0; i < 2; i++) if (s_h->lte_rows[i]) {
+        lv_obj_set_width(s_h->lte_rows[i], lv_pct(100));
+        lv_obj_add_flag(s_h->lte_rows[i], LV_OBJ_FLAG_HIDDEN);
+    }
 
     s_h->status = lv_label_create(s_h->pick);
     lv_label_set_long_mode(s_h->status, LV_LABEL_LONG_WRAP);
@@ -3022,7 +3151,7 @@ static lv_obj_t *hunt_enter(void *arg)
     s_h->pct = lv_label_create(pctrow);
     lv_obj_set_style_text_font(s_h->pct, &nocsif_num_48, 0);
     lv_obj_set_style_text_color(s_h->pct, NOCSIF_WHITE, 0);
-    lv_label_set_text(s_h->pct, "\xE2\x80\x94");       /* em dash until heard */
+    lv_label_set_text(s_h->pct, "");             /* nothing until heard */
     lv_obj_t *unit = lv_label_create(pctrow);
     nocsif_label_font_scaled(unit, &nocsif_mono_15);
     lv_obj_set_style_text_color(unit, NOCSIF_STEEL, 0);
@@ -3208,4 +3337,17 @@ void nocsif_hunt_repin_lora(float mhz)
     hunt_bins_reset();
     hunt_scale_reset();
     hunt_set_radio();                       /* stops the survey, parks + hunts this frequency */
+}
+
+void nocsif_hunt_tower(const cellscan_cell_t *cell)
+{
+    if (!nocsif_hunt_is_open()) {
+        lv_obj_t *root = nocsif_app_open(&nocsif_app_hunt, &(hunt_entry_t){ .kind = HUNT_IN_LTE, .cell = cell });
+        if (root) nocsif_nav_push(root);
+        return;
+    }
+    if (!s_h->lte) hunt_mode_next();        /* in LTE Mode it is LoRa's next one */
+    hunt_lte_aim(&s_h->le, cell);
+    hunt_lte_fresh();
+    nocsif_nav_pop_to(s_h->scr);            /* the tower's page, and Find Towers when it was opened there */
 }

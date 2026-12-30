@@ -43,13 +43,16 @@ esp_err_t nocsif_lora_init(void);
  * from the worker. */
 void nocsif_lora_deinit(void);
 
-/* Requests the SX1262 bring-up + TX test: non-blocking and
- * LVGL-callback-safe (only signals the worker). The first request performs
- * the lazy bring-up (ALDO3 rail -> built-in antenna -> RadioLib begin
- * @915 MHz) then transmits a few test packets, confirming TX_DONE, and logs
- * a structured block plus a plain-English verdict over serial. This emits
- * briefly on 915 MHz ISM. Trigger it at boot with
- * -DNOCSIF_LORA_BOOT_SELFTEST=1 (see main.c). */
+/* The chip for somebody else's driver (LTE Mode's tower search), until it is given back with false. The worker is torn down for it and
+ * nocsif_lora_init() fails meanwhile. false: the worker is at something (listening, a survey, a hunt, sending). Blocks as deinit does. */
+bool nocsif_lora_lend(bool lend);
+bool nocsif_lora_lent(void);
+
+/* Request the SX1262 bring-up + TX test: non-blocking and LVGL-callback-safe (only signals the
+ * worker). The first request performs the lazy bring-up (ALDO3 rail -> built-in antenna -> RadioLib
+ * begin @915 MHz) then TRANSMITS a few test packets, confirming TX_DONE, and logs a structured block
+ * + a plain-English VERDICT over serial. ⚠ This EMITS briefly on 915 MHz ISM. Trigger it at boot with
+ * -DNOCSIF_LORA_BOOT_SELFTEST=1 (see main.c). See docs/RESUME.md for the flash + capture recipe. */
 void nocsif_lora_request_selftest(void);
 
 /* True once the SX1262 has been brought up (RadioLib begin() succeeded —

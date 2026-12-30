@@ -28,6 +28,7 @@
 #include "gnss.h"
 #include "imu.h"
 #include "settings.h"
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "coex.h"             /* nocsif_viewer_dma_room — GPS cycle beside a web-remote viewer */
 
@@ -386,7 +387,7 @@ static void wifi_tick(void)
 {
     char line[56];
 
-    if (!s_user_on || nocsif_reliability_safe_mode()) {
+    if (!s_user_on || nocsif_radios_off()) {
         s_parked = false;
         set_state(NOCSIF_GOV_WIFI_OFF, "off (intent off)");
         publish_status("off");

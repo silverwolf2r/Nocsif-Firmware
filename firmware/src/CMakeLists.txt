@@ -180,7 +180,9 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # UI apps framework — per-screen state in PSRAM only while the screen is open
                             # (ui_app.h); migrated screens live one app per file under apps/ (docs/UI-APPS-PLAN.md)
                             "ui_app.c"
-                            "apps/omit.c" "apps/tuner.c" "apps/hunt.c" "apps/lora_survey.c" "apps/cellmon.c"
+                            "apps/omit.c" "apps/tuner.c" "apps/hunt.c" "apps/hunt_lte.c" "apps/lora_survey.c" "apps/cellmon.c"
+                            # LTE Mode — the boot mode (its receiver: components/nomodem), the way into it, and its tools
+                            "ltemode.c" "ltewatch.c" "apps/ltescan.c" "apps/lte.c" "apps/lte_watch.c"
                             # UI-shell P1/P3.2 — embedded LVGL fonts (generated 4bpp, see fonts/README.md)
                             "fonts/nocsif_serif_30.c" "fonts/nocsif_serif_21.c"
                             "fonts/nocsif_serif_23.c" "fonts/nocsif_serif_26.c"
@@ -197,8 +199,7 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             "fonts/nocsif_num_64.c" "fonts/nocsif_num_48.c"
                             # Generated A8 image assets (see img/README.md).
                             "img/nocsif_img_star.c"
-                            # Engraved celestial planet icons (A8, resvg-traced; Home ring).
-                            "img/nocsif_cel_sun.c" "img/nocsif_cel_star.c" "img/nocsif_cel_moon.c"
+                            # P8 v2.6 — engraved celestial planet icons (A8, resvg-traced; Home ring)
                             "img/nocsif_cel_sun_flame.c" "img/nocsif_cel_sun_ray.c"
                             "img/nocsif_cel_moon_full.c" "img/nocsif_cel_moon_crescent.c" "img/nocsif_cel_moon_stars.c"
                             "img/nocsif_cel_star_spark.c" "img/nocsif_cel_star_burst.c"
@@ -234,7 +235,9 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                                      # The vendored Bosch BHY2 sensor-hub API (C component in
                                      # firmware/components/bhy2); imu.c calls it.
                                      bhy2
-                                     # minimp3 (header-only, CC0) for the Carts MP3 path (audio.c).
+                                     # LTE Mode — the receive-only 4G / 5G scanner (ltemode.c).
+                                     nomodem
+                                     # Phase B — minimp3 (header-only, CC0) for the Carts MP3 path (audio.c).
                                      minimp3
                                      # M5-P1 — WiFi station: esp_wifi driver + esp_netif + the
                                      # default event loop (wifi.c). NVS is already required above.
@@ -266,7 +269,23 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
 # (managed components); the component manager adds them to this component's
 # requires automatically, so ui.c can #include "esp_lvgl_port.h" / "lvgl.h".
 
+# Flash size: these files are not speed-critical, so they are compiled for size (-Os) instead of the build's -O2.
+# Files NOT listed stay -O2: the display / touch path, SD, the background painter, the menu + theme code, audio
+# and mic DSP, NFC (frame timing; nfc_store.c deepens the 6 KB NFC worker stack by 512 B at -Os) and the
+# key-recovery crypto. The few per-pixel / per-packet functions inside a listed file are marked NOCSIF_HOT
+# (hot.h) and stay -O2 too. A new file is -O2 until it is added here.
+set(NOCSIF_COLD_SRCS
+    ui.c wifi.c lora.cpp ble.c bridge.c portal_form.c gateway.c nettools.c signin.c gnss.c ota.c governor.c
+    usb_gadget.c webdl.c almanac.c ducky.c power.c weather.c ndef.c imu.c relay.c i2c_scan.c
+    netstore.c haptic.c rtc.c main.c reliability.c settings.c hid_kbd.c xl9555.c buttons.c logbook.c bootos.c
+    memdiag.c ltemode.c ltewatch.c apps/ltescan.c apps/lte.c apps/lte_watch.c apps/omit.c apps/tuner.c apps/hunt.c apps/hunt_lte.c apps/lora_survey.c apps/cellmon.c)
+set_source_files_properties(${NOCSIF_COLD_SRCS} PROPERTIES COMPILE_OPTIONS "-Os")
+
 # Static internal-RAM budget (docs/RAM-BUDGET.md "Static DRAM is the contiguous pool"): the link fails
 # if IRAM + .data + .bss grow far enough to shrink the main internal heap region below 164 KiB — the
 # silent ~41 KB static regression that starved WiFi/LoRa/mic on 2026-11. See coex_budget.ld.
 target_linker_script(${COMPONENT_LIB} INTERFACE "${CMAKE_CURRENT_LIST_DIR}/coex_budget.ld")
+# Keep LTE Mode's mailbox (top of RTC slow RAM) free of linked data. See cellscan_box.ld.
+target_linker_script(${COMPONENT_LIB} INTERFACE "${CMAKE_CURRENT_LIST_DIR}/cellscan_box.ld")
+# Keep static data out of the memory the receiver writes into. See lte_banks.ld.
+target_linker_script(${COMPONENT_LIB} INTERFACE "${CMAKE_CURRENT_LIST_DIR}/lte_banks.ld")

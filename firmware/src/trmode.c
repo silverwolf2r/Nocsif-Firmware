@@ -39,6 +39,7 @@ static const char *const k_paused[] = {
     "system.mic", "voice", "tuner", "pianotuner",           /* microphone                               */
     "audio.player",                                         /* SD playback                              */
     "system.companion",                                     /* Web control / phone mirror (own project) */
+    "ltescan",                                              /* restarts the watch: the router would stop */
 };
 
 static bool id_has_prefix(const char *id, const char *p)
@@ -60,7 +61,7 @@ bool nocsif_trmode_app_paused(const char *app_id)
 const char *nocsif_trmode_paused_text(void)
 {
     return "Bluetooth, File Share & USB, Web control, Sub-GHz, NFC, Location, microphone, Audio Player, "
-           "Signal Hunt and background alerts";
+           "Signal Hunt, LTE Mode and background alerts";
 }
 
 void nocsif_trmode_set_and_restart(bool on)
