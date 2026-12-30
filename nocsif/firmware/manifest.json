@@ -1,17 +1,17 @@
 {
-  "version": "fe7ec84",
-  "build": "2026-12-29T14:46:46Z",
+  "version": "d24bc4d",
+  "build": "2026-12-30T13:08:44Z",
   "file": "firmware.bin",
-  "size": 3566832,
-  "sha256": "4bbf3702fb720cb988d9c5313579ce749dc8452032c353faeb67fece45107eb0",
-  "notes": "NFC key-recovery suite with on-watch recovery and read path, a cleaner recovery flow (wait-for-card, haptic, full-width buttons), an offer to save recovered keys back to a fob, and a fix so a cold tap fills in all sectors again.",
-  "source": "fe7ec84",
+  "size": 3486608,
+  "sha256": "4f5368b71e6d24d7e23cfdbae6986127f729a3666d48a9e9047eff6a0dff0959",
+  "notes": "Full MIFARE Classic CRYPTO1 card emulation now in the daily firmware (door-validated); Key Dictionary folded into Key Recovery with an honest solver self-test verdict; new LTE Mode, a receive-only 2G-to-5G tower finder.",
+  "source": "d24bc4d",
   "parts": [
     {
       "file": "bootloader.bin",
       "offset": "0x0",
-      "size": 22368,
-      "sha256": "eaeadd329df08ce313703642b25fac0db76fee9997074fec7fdeece59afb8a26"
+      "size": 21248,
+      "sha256": "201ab5cb0a84ac760023b4547b723a9653ae0b434ec1fd9658e46320907764a7"
     },
     {
       "file": "partitions.bin",
@@ -28,8 +28,8 @@
     {
       "file": "firmware.bin",
       "offset": "0x20000",
-      "size": 3566832,
-      "sha256": "4bbf3702fb720cb988d9c5313579ce749dc8452032c353faeb67fece45107eb0"
+      "size": 3486608,
+      "sha256": "4f5368b71e6d24d7e23cfdbae6986127f729a3666d48a9e9047eff6a0dff0959"
     }
   ]
 }
