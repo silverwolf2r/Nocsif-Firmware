@@ -189,6 +189,8 @@ void nocsif_nav_header_tick(void);
  * class. This keeps ui_nav itself app-agnostic: ui_nav owns the badge's appearance
  * and lifecycle, while the app decides what it says, if anything. */
 void nocsif_nav_set_header_badge(nocsif_live_getter_t getter);
+/* The badge only reminds (LTE Mode's): a header whose title leaves no room for it is built without. A warning stays (HID). */
+void nocsif_nav_set_header_badge_yields(bool yields);
 
 /* (P8 v2.3) Registers finger-follow drag callbacks for a downward pull gesture that
  * starts on a scaffold header. Since the header is the fixed, non-scrolling top band,

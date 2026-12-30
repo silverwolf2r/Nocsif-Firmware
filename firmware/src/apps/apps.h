@@ -8,6 +8,7 @@
 
 #include "ui_app.h"
 #include "ble.h"   /* nocsif_ble_dev_t (Signal Hunt kit below) */
+#include "cellscan_box.h"
 
 /* apps/omit.c — Signal Hunt omit lists */
 extern const nocsif_app_desc_t nocsif_app_ble_omit;      /* ble.omit   — Omitted Devices */
@@ -18,7 +19,7 @@ extern const nocsif_app_desc_t nocsif_app_lora_omit;     /* lora.omit  — Omitt
 extern const nocsif_app_desc_t nocsif_app_tuner;         /* tuner      — instrument picker -> tuner */
 extern const nocsif_app_desc_t nocsif_app_piano_tuner;   /* pianotuner — chromatic tuner            */
 
-/* apps/hunt.c — Signal Hunt (BLE / WiFi / LoRa pointing) */
+/* apps/hunt.c — Signal Hunt (BLE / WiFi / LoRa / LTE pointing) */
 extern const nocsif_app_desc_t nocsif_app_hunt;          /* hunt       — Signal Hunt                */
 
 /* Open Signal Hunt pre-aimed (the root is returned, not pushed; NULL if PSRAM is exhausted). */
@@ -29,6 +30,7 @@ bool nocsif_hunt_is_open(void);
 void nocsif_hunt_pin_ble(const uint8_t addr[6], uint8_t addr_type);   /* + nocsif_ble_hunt_set_target */
 void nocsif_hunt_pin_wifi(uint8_t kind, int idx);        /* a WiFi detail's Hunt (the hunt is beneath it) */
 void nocsif_hunt_repin_lora(float mhz);                  /* a LoRa detail's Hunt (the hunt is beneath it) */
+void nocsif_hunt_tower(const cellscan_cell_t *cell);     /* LTE Mode: a tower page's Hunt; the hunt beneath it, or a new one */
 /* Radio arbitration for the background watchers (false while closed). */
 bool nocsif_hunt_wifi_hold(void);   /* hunting on WiFi: the background BLE detector scan stands down */
 bool nocsif_hunt_lora_fg(void);     /* hunting on LoRa with the hunt on top: the LoRa watches stand down */
@@ -45,6 +47,25 @@ int  nocsif_cellmon_band(float *lo, float *hi);   /* the chosen cellular window:
 bool nocsif_cellmon_baseline(int idx);            /* make idx's baseline resident; true if one is learned */
 int  nocsif_cellmon_base_dbm(int bin);            /* the resident baseline level of a bin (dBm) */
 bool nocsif_cellmon_fg(void);       /* the monitor or its probe is the top screen: the LoRa watches stand down */
+
+/* apps/ltescan.c — LTE Mode (ltemode.h): the way into it, and the towers its last search found */
+extern const nocsif_app_desc_t nocsif_app_ltescan;       /* ltescan — LTE Mode */
+
+/* apps/lte.c — LTE Mode's tools, only in that mode */
+extern const nocsif_app_desc_t nocsif_app_lte_find;      /* lte.find     — Find Towers  */
+extern const nocsif_app_desc_t nocsif_app_lte_live;      /* lte.live     — Live Radio   */
+extern const nocsif_app_desc_t nocsif_app_lte_settings;  /* lte.settings — LTE Settings */
+const char *nocsif_lte_tag(void);            /* Cyber's LTE Mode row: what the receiver is at, "" outside the mode */
+const char *nocsif_lte_find_tag(void);       /* Find Towers' menu tag: how far a search is */
+const char *nocsif_lte_bg_tick(void);        /* once a second: what to tell when a search ends unwatched, else NULL */
+
+/* apps/lte_watch.c — LTE Mode's "Watch for changes" (ltewatch.h) */
+extern const nocsif_app_desc_t nocsif_app_lte_watch;     /* lte.watch    — Watch for changes */
+const char *nocsif_lte_watch_tag(void);      /* its menu tag */
+/* The header tick, LTE Mode only: moves the watching on. 0 = nothing to tell, 1 = softly, 2 = worth a look; then title and body hold it. */
+int nocsif_lte_watch_tick(char *title, size_t ntitle, char *body, size_t nbody);
+void nocsif_app_open_tower_alert_cfg(lv_event_t *e);    /* ui.c: "Alert settings" for its alert type */
+uint8_t nocsif_ui_panel_brightness(void);   /* ui.c: the panel level in use while awake (Control Center / savers) */
 
 /* ui.c screens + rows Signal Hunt opens / fills (app kit, radio-specific) */
 /* Which passive WiFi table a target lives in (a WiFi detail panel's `kind`; Signal Hunt's WiFi pin). */

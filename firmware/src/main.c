@@ -23,6 +23,7 @@
 #include "power.h"
 #include "xl9555.h"
 #include "display.h"
+#include "ltemode.h"          /* LTE Mode: a boot without Wi-Fi and Bluetooth */
 #include "touch.h"
 #include "ui.h"
 #include "sdcard.h"
@@ -189,6 +190,9 @@ void app_main(void)
      * driver's `mem fail` bursts are too short for the heartbeat's gauge to see. */
     nocsif_memdiag_init();
 
+    /* Before anything starts the radio: LTE mode may have left it tuned for the cellular bands. */
+    nocsif_ltemode_radio_back();
+
     esp_chip_info_t chip;
     esp_chip_info(&chip);
     ESP_LOGI(TAG, "chip: ESP32-S3 rev v%d.%d, %d core(s), features=0x%08x",
@@ -346,8 +350,17 @@ void app_main(void)
      * WiFi is therefore always armed lean (the block is always held). Only safe mode skips it. */
     nocsif_trmode_boot_init(safe);    /* Travel Router mode: read the flag for this boot (before any radio) */
     if (nocsif_trmode_active()) nocsif_pm_set_dfs(false);   /* the mode forwards at full CPU speed (pm.c) */
+    const bool lte = nocsif_ltemode_active();
     COEXV_SNAP("pre-BLE");            /* pristine pool (display/touch/RTC up): ~86-90 KB largest */
-    if (!safe) {
+    if (lte) {
+        /* LTE Mode (ltemode.h): the radio and the memory of Wi-Fi / Bluetooth belong to the receiver. All the rest runs as
+         * always, so sound and NFC keep their claims. Not USB: without Wi-Fi the pool has the 8 KB its first attach needs, and a 3G search
+         * makes better use of them until then (docs/design/lte-coexistence.md). */
+        nocsif_ble_boot_skip_reserve();
+        if (!safe) nocsif_audio_boot_reserve();
+        if (!safe) nocsif_nfc_boot_reserve();
+        nocsif_ltemode_start();
+    } else if (!safe) {
         nocsif_ble_init();
         nocsif_wifi_set_lean(true);   /* set before the worker exists; applies at first bring-up */
         /* Travel Router throughput: if the owner left "share" persisted on, arm the gateway WiFi profile
@@ -439,6 +452,7 @@ void app_main(void)
     nocsif_power_sd_rail(true);                   /* AXP2101 ALDO1 = 3.3V (microSD) */
     vTaskDelay(pdMS_TO_TICKS(50));                /* let the rail settle before I/O */
     bool sd_ok = (nocsif_sdcard_init() == ESP_OK);
+    nocsif_ltemode_bus_up();
     if (!sd_ok) {
         ESP_LOGE(TAG, "M4-P1 SD init FAILED — see errors above (MSC will be unavailable).");
     }
@@ -468,8 +482,8 @@ void app_main(void)
     int32_t usb_def = nocsif_settings_get_i32("usb_def_mode", NOCSIF_USB_MODE_DETACHED);
     /* Reliability: a non-detached default installs TinyUSB at boot (memory pressure — the DMA-hang
      * class), so in safe mode force detached to keep the boot light and COM7 live for recovery. */
-    if (usb_def != NOCSIF_USB_MODE_DETACHED && !safe && nocsif_trmode_active()) {
-        ESP_LOGW(TAG, "Travel Router mode: USB default (%d) kept but not started this boot", (int)usb_def);
+    if (usb_def != NOCSIF_USB_MODE_DETACHED && !safe && (nocsif_trmode_active() || lte)) {
+        ESP_LOGW(TAG, "%s: USB default (%d) kept but not started this boot", lte ? "LTE Mode" : "Travel Router mode", (int)usb_def);
     } else if (usb_def != NOCSIF_USB_MODE_DETACHED && !safe) {
         nocsif_usb_gadget_request_mode((nocsif_usb_mode_t)usb_def);
     } else if (usb_def != NOCSIF_USB_MODE_DETACHED && safe) {
@@ -477,7 +491,7 @@ void app_main(void)
     }
     /* P5 — resolve the boot splash 'usb' line. Boot stays detached (COM7/USB-Serial-JTAG console
      * live) unless a non-detached default is persisted (and not suppressed by safe mode). */
-    nocsif_ui_boot_report_usb((usb_def == NOCSIF_USB_MODE_DETACHED || safe || nocsif_trmode_active()) ? "detached" : "starting");
+    nocsif_ui_boot_report_usb((usb_def == NOCSIF_USB_MODE_DETACHED || safe || lte || nocsif_trmode_active()) ? "detached" : "starting");
 
     /* M4-P4 DuckyScript + M-OTA workers are created lazily, by the screens
      * that use them (see ui.c: build_hid / build_ble_hid / the macro
@@ -593,14 +607,12 @@ void app_main(void)
      * touch otadata) is final. */
     nocsif_bridge_init();
 
-    /* M7 phone companion — boot auto-connect. The controller was already
-     * brought up (and advertising started) by nocsif_ble_boot_reserve()
-     * above, ahead of WiFi, so a saved phone reconnects on its own from
-     * here — the watch is the peripheral and iOS reconnects to a bonded
-     * accessory once it advertises. This call is the belt-and-suspenders
-     * path for the case where the reservation was skipped or the worker
-     * came up late; it is idempotent (a live session is left alone). */
-    if (ui_ok && !safe && nocsif_ble_bt_enabled() && nocsif_ble_phone_count() > 0) {
+    /* M7 phone companion — boot auto-connect. The controller was already brought up (and advertising
+     * started) by nocsif_ble_boot_reserve() above, ahead of WiFi, so a saved phone reconnects on its
+     * own from here — the watch is the peripheral and iOS reconnects to a bonded accessory once it
+     * advertises. This call is the belt-and-suspenders path for the case where the reservation was
+     * skipped or the worker came up late; it is idempotent (a live session is left alone). */
+    if (ui_ok && !safe && !lte && nocsif_ble_bt_enabled() && nocsif_ble_phone_count() > 0) {
         ESP_LOGI(TAG, "phone: boot auto-connect (Bluetooth on, %d saved)", nocsif_ble_phone_count());
         nocsif_ble_phone_boot_autostart();
     }
@@ -1061,9 +1073,10 @@ void app_main(void)
             }
         }
 #endif
-        /* Re-scan every ~30 s so devices that appear as rails/resets are
-         * toggled during later bring-up show up without a reflash. */
-        if (beat > 0 && beat % 6 == 0) {
+        /* Re-scan every ~30 s so devices that appear as rails/resets are toggled
+         * during later bring-up show up without a reflash. Not in LTE Mode: a 2G / 3G stream takes this core
+         * for up to 2.6 s, and the bus with the touch panel on it would be held for as long. */
+        if (beat > 0 && beat % 6 == 0 && !nocsif_ltemode_active()) {
             nocsif_i2c_scan_compact();
         }
         /* Reliability: after a healthy ~30 s dwell, clear the crash streak

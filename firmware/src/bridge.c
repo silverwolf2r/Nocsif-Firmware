@@ -2,7 +2,9 @@
  * NocSif §4.15 desktop bridge implementation (see bridge.h for the protocol).
  */
 #include "bridge.h"
+#include "hot.h"                         /* NOCSIF_HOT: this file is -Os; the mirror RLE loop stays -O2 */
 
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -69,6 +71,9 @@
 #include "reliability.h"
 #include "logbook.h"
 #include "memdiag.h"                   /* mem — failed-allocation ring, heap walk, malloc threshold knob */
+#include "ltemode.h"
+#include "ltewatch.h"
+#include "nomodem.h"
 #include "trmode.h"                    /* tr — Travel Router mode status / enter / exit / router Wi-Fi set */
 #include "ota.h"
 #include "settings.h"
@@ -444,6 +449,8 @@ static void cmd_health(int id)
      * begin() to answer, report the RSSI, then tear the radio back down unless a screen already had it up. */
     if (nocsif_reliability_safe_mode()) {
         chk(id, "lora", -1, "not probed (safe mode — radio suppressed)"); skip++;
+    } else if (nocsif_lora_lent()) {
+        chk(id, "lora", -1, "not probed (a tower search has the chip)"); skip++;
     } else {
         bool lora_was_up = nocsif_lora_available();
         nocsif_lora_init();
@@ -493,11 +500,13 @@ static void cmd_health(int id)
     ok = nocsif_wifi_available() ? 1 : 0;
     snprintf(d, sizeof d, ok ? "driver up · STA %s · %s" : "driver not up",
              rs.wifi_sta_on ? (rs.wifi_parked ? "parked" : "on") : "off", rs.wifi_link_live ? "linked" : "no link");
+    if (nocsif_ltemode_active()) { ok = -1; snprintf(d, sizeof d, "off in LTE Mode"); }
     chk(id, "wifi", ok, d); TALLY(ok);
 
     ok = (nocsif_ble_available() && nocsif_ble_boot_reserve_ran()) ? 1 : 0;
     snprintf(d, sizeof d, ok ? "controller resident · Bluetooth %s · phone %s" : "controller not up",
              rs.ble_logical_on ? "on" : "off", rs.ble_link_live ? "linked" : "not linked");
+    if (nocsif_ltemode_active()) { ok = -1; snprintf(d, sizeof d, "off in LTE Mode"); }
     chk(id, "ble", ok, d); TALLY(ok);
 
     nocsif_usb_gadget_state_t us = nocsif_usb_gadget_state();
@@ -642,6 +651,9 @@ static void cmd_test(int id, cJSON *root)
     else if (!strcmp(t, "nested-solve")) { nocsif_nfc_request_nested_selftest(); reply_end(id, "\"msg\":\"nested solver known-answer self-test started — PASS/FAIL in the log\""); }
     else if (!strcmp(t, "emu"))  { nocsif_nfc_request_emulate_selftest();      reply_end(id, "\"msg\":\"W5-E2 CRYPTO1 responder cipher self-test started — PASS/FAIL in the log/readout\""); }
     else if (!strcmp(t, "darkside-solve")) { nocsif_nfc_request_darkside_selftest(); reply_end(id, "\"msg\":\"darkside solver known-answer self-test started — PASS/FAIL in the log\""); }
+    else if (!strcmp(t, "emurmt"))  { nocsif_nfc_set_emu_at_mode(1); reply_end(id, "\"msg\":\"Classic {at} reply = transparent-mode + RMT waveform (Flipper method); applies next emu session\""); }
+    else if (!strcmp(t, "emufifo")) { nocsif_nfc_set_emu_at_mode(0); reply_end(id, "\"msg\":\"Classic {at} reply = FIFO fast arm (software FDT gate); applies next emu session\""); }
+    else if (!strcmp(t, "emufdt"))  { nocsif_nfc_set_emu_at_mode(2); reply_end(id, "\"msg\":\"Classic {at} reply = FIFO + chip-FDT hardware grid placement (nonce mechanism); applies next emu session\""); }
     else if (!strcmp(t, "autopwn")) { nocsif_nfc_request_autopwn();           reply_end(id, "\"msg\":\"NFC autopwn started (dictionary -> nested) — hold a MIFARE Classic; verdict in the log\""); }
     else if (!strcmp(t, "darkside")) { nocsif_nfc_request_darkside();         reply_end(id, "\"msg\":\"NFC darkside started (parity oracle, straight at the card, no dict grind) — hold a MIFARE Classic; verdict in the log\""); }
     else if (!strcmp(t, "lora")) { nocsif_lora_request_hunt_selftest();       reply_end(id, "\"msg\":\"LoRa passive RSSI probe started — verdict in the log\""); }
@@ -675,7 +687,7 @@ static void cmd_test(int id, cJSON *root)
                                       (uint32_t)(us < 0 ? 0 : us), (uint32_t)(cyc < 1 ? 1 : cyc));
         reply_end(id, "\"msg\":\"UL tear-off started — hold a UL/NTAG tag; before/after page + verdict in the log\"");
     }
-    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | darkside-solve | autopwn | darkside | capture | solve | magic | magic-gen3 | magic-gen4gdm | magic-super | magic-gen3-lock | ul-pwd | ul-tear | lora | lora-reset | gnss)");
+    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | emurmt | emufifo | emufdt | darkside-solve | autopwn | darkside | capture | solve | magic | magic-gen3 | magic-gen4gdm | magic-super | magic-gen3-lock | ul-pwd | ul-tear | lora | lora-reset | gnss)");
 }
 
 /* ---- NFC read-parity surface (bridge-driven key dictionary + recovered-image export) ----------
@@ -1120,7 +1132,7 @@ static void mirror_flags_str(char *out, size_t len)
     snprintf(out, len, ",\"asleep\":%d,\"blank\":%d,\"focused\":%d", asleep ? 1 : 0, blank ? 1 : 0, focused ? 1 : 0);
 }
 
-static size_t rle565_encode(const uint8_t *src, size_t npx, uint8_t *dst, size_t cap)
+NOCSIF_HOT static size_t rle565_encode(const uint8_t *src, size_t npx, uint8_t *dst, size_t cap)
 {
     const uint16_t *p = (const uint16_t *)src;           /* src is a malloc'd (aligned) buffer */
     size_t i = 0, o = 0;
@@ -1295,6 +1307,182 @@ static void cmd_log_tail(int id, cJSON *root)
     reply_blob(id, (const uint8_t *)r->buf, strlen(r->buf));
     heap_caps_free(r->buf); vSemaphoreDelete(r->done); heap_caps_free(r);
     reply_end(id, "\"enc\":\"text\"");
+}
+
+/* W5-E3: last finished NFC emulation session's stats (latched at session end; survives the unplug the
+ * owner needs to reach a door reader, plus re-arm and heartbeat log churn). */
+static void cmd_emustat(int id, cJSON *root)
+{
+    (void)root;
+    const nocsif_nfc_emu_t *e = nocsif_nfc_emulate_last();
+    char out[512];
+    snprintf(out, sizeof out,
+             "\"emu\":{\"sel\":%d,\"frames\":%d,\"served\":%d,\"auth\":%d,\"nrar\":%d,\"respMin\":%u,"
+             "\"ntDisp\":%u,\"ntCrypto\":%u,\"ntBuild\":%u,\"inTime\":%d,\"maxLm\":%u,\"mode\":%d,"
+             "\"uidLen\":%u,\"follow\":%d,\"atReal\":%u,\"atDisp\":%u,\"atCompute\":%u,\"atLat\":%u,\"atFast\":%u,\"atGate\":%d,\"rGate\":%d,"
+             "\"fBits\":%u,\"fErr\":%d,\"cClen\":%u,\"cmd0\":%u,\"cmd1\":%u,\"atMode\":%d,\"atMrt\":%d,"
+             "\"atFireBM\":%d,\"atFireAvail\":%d}",
+             e->selections, e->frames, e->reads_served, e->auth_seen, e->reached_nrar, e->resp_latency_us,
+             e->nt_dispatch_us, e->nt_crypto_us, e->nt_build_us, (int)e->responded_in_time,
+             e->max_lm_state, (int)e->mode, e->uid_len,
+             e->reached_follow, e->at_real_us, e->at_dispatch_us, e->at_compute_us, e->at_lat_us, e->at_fast,
+             nocsif_emu_at_gate_get(), nocsif_emu_read_gate_get(),
+             e->follow_bits_raw, e->follow_err, e->cmd_clen, e->cmd0, e->cmd1,
+             nocsif_nfc_get_emu_at_mode(), nocsif_emu_at_mrt_get(),
+             nocsif_emu_at_fire_get(), nocsif_emu_at_fire_available());
+    reply_end(id, out);
+}
+
+/* W5-G: get/set the transparent-{at} FDT gate (us since {nr}{ar} RX-done) to sweep the reply onto the
+ * PICC frame-delay grid across door taps without reflashing. {"c":"atgate"} reads; add "us":N to set. */
+static void cmd_atgate(int id, cJSON *root)
+{
+    int us = jint(root, "us", -1);
+    if (us >= 0) { nocsif_emu_at_gate_set(us); }
+    char out[32];
+    snprintf(out, sizeof out, "\"atGate\":%d", nocsif_emu_at_gate_get());
+    reply_end(id, out);
+}
+
+/* W5-G3: grid-phase sweep of the transparent {at} fire. {"c":"atsweep","on":1,"lo":90,"hi":104} enables and
+ * cycles the gate across [lo,hi] us per reply (one door tap ~= 200 auth attempts = a full 9.44 us period);
+ * "on":0 reverts to the fixed atgate. {"c":"atsweep"} reads back the latched accept window. After a tap:
+ * wonCount>0 with wonLo/wonHi = the grid slot the reader tolerated -> set atgate to its centre + disable. */
+static void cmd_atsweep(int id, cJSON *root)
+{
+    int on = jint(root, "on", -1);
+    int lo = jint(root, "lo", -1);
+    int hi = jint(root, "hi", -1);
+    if (on >= 0) { nocsif_emu_at_gate_sweep_set(on, lo, hi); }
+    int o = 0, l = 0, h = 0, won = -1, wlo = -1, whi = -1, tu = 0; unsigned wc = 0;
+    nocsif_emu_at_gate_sweep_get(&o, &l, &h, &won, &wlo, &whi, &wc, &tu);
+    char out[160];
+    snprintf(out, sizeof out,
+             "\"on\":%d,\"lo\":%d,\"hi\":%d,\"won\":%d,\"wonLo\":%d,\"wonHi\":%d,\"wonCount\":%u,\"thisUs\":%d",
+             o, l, h, won, wlo, whi, wc, tu);
+    reply_end(id, out);
+}
+
+/* W5-G phase 2: get/set the FIFO READ-reply FDT gate (us since the READ command's RX-done) to sweep the
+ * encrypted block reply onto the grid across door taps without reflashing. {"c":"rgate"} reads; "us":N sets. */
+static void cmd_rgate(int id, cJSON *root)
+{
+    int us = jint(root, "us", -1);
+    if (us >= 0) { nocsif_emu_read_gate_set(us); }
+    char out[32];
+    snprintf(out, sizeof out, "\"rGate\":%d", nocsif_emu_read_gate_get());
+    reply_end(id, out);
+}
+
+/* W5-H: get/set the chip-FDT {at} MASK_RX_TIMER (64/fc steps, at-mode 2) to sweep the HARDWARE-placed {at}
+ * edge onto the grid across door taps without reflashing. {"c":"atmrt"} reads; add "reg":N (1..255) to set. */
+static void cmd_atmrt(int id, cJSON *root)
+{
+    int reg = jint(root, "reg", -1);
+    if (reg >= 0) { nocsif_emu_at_mrt_set(reg); }
+    char out[32];
+    snprintf(out, sizeof out, "\"atMrt\":%d", nocsif_emu_at_mrt_get());
+    reply_end(id, out);
+}
+
+/* W5-F3: A/B the bare-metal deterministic {at} fire (register tx_start, jitter-free) vs the IDF
+ * rmt_transmit fallback, without reflashing. {"c":"atfire"} reads; add "bm":0|1 to set. */
+static void cmd_atfire(int id, cJSON *root)
+{
+    int bm = jint(root, "bm", -1);
+    if (bm >= 0) { nocsif_emu_at_fire_set(bm); }
+    char out[64];
+    snprintf(out, sizeof out, "\"atFireBareMetal\":%d,\"available\":%d",
+             nocsif_emu_at_fire_get(), nocsif_emu_at_fire_available());
+    reply_end(id, out);
+}
+
+/* W5-F3 bench diagnostic: split the {at} transport turnaround — waveform build vs RMTMEM symbol load
+ * (us) — with synthetic data, so the ~97 us FDT cost can be profiled at the BENCH with NO reader. Run
+ * with Emulate RUNNING (so the RMT channel is up) but no reader near the watch (it shares the build
+ * buffers). {"c":"attime"} -> {"atBuildUs":..,"atLoadUs":..,"atSym":..}. 0s = RMT path not up yet. */
+static void cmd_attime(int id, cJSON *root)
+{
+    (void)root;
+    unsigned b = 0, l = 0, n = 0;
+    nocsif_emu_at_profile(&b, &l, &n);
+    char out[96];
+    snprintf(out, sizeof out, "\"atBuildUs\":%u,\"atLoadUs\":%u,\"atSym\":%u", b, l, n);
+    reply_end(id, out);
+}
+
+/* {"c":"atseg"} -> {"atCmdUs":..,"atPrepUs":..,"atGateUs":..}: the last transparent {at} reply's
+ * post-cipher window split (transparent command issue / prepare / FDT gate+stamp). Captured on a REAL
+ * reply — run a door exchange first; 0s until one has happened. Splits the stable ~19 us residual. */
+static void cmd_atseg(int id, cJSON *root)
+{
+    (void)root;
+    unsigned cmd = 0, prep = 0, gate = 0;
+    nocsif_emu_at_seg_us(&cmd, &prep, &gate);
+    char out[96];
+    snprintf(out, sizeof out, "\"atCmdUs\":%u,\"atPrepUs\":%u,\"atGateUs\":%u", cmd, prep, gate);
+    reply_end(id, out);
+}
+
+/* W5-G4 {"c":"atdiag"} -> last/won follow bits+err + follow timing vs our fire. With the sweep latching on
+ * reachedFollow (fBits>0), wonLo/wonHi from `atsweep` = the placement range the reader ANSWERED in; atdiag
+ * adds the won fBits/fErr and the timing: rearmUs = (RX-armed - fire) must be < the reader's follow FDT or
+ * a very-early follow is truncated (scenario C); rxDoneUs = (RX-done - fire) = the follow turnaround. */
+static void cmd_atdiag(int id, cJSON *root)
+{
+    (void)root;
+    int lfb = -1, lfe = 0, wfb = -1, wfe = 0, rearm = -1, rxd = -1;
+    nocsif_emu_at_diag_get(&lfb, &lfe, &wfb, &wfe, &rearm, &rxd);
+    char out[160];
+    snprintf(out, sizeof out,
+             "\"lastFBits\":%d,\"lastFErr\":%d,\"wonFBits\":%d,\"wonFErr\":%d,\"rearmUs\":%d,\"rxDoneUs\":%d",
+             lfb, lfe, wfb, wfe, rearm, rxd);
+    reply_end(id, out);
+}
+
+/* W5-G4 {"c":"atfollow"} -> the RAW follow bytes of the representative auth (hex), so the fragment can be
+ * decoded off-watch: a 7-bit short frame (REQA 0x26 / WUPA 0x52) = restart/reject, vs the tail of a real
+ * encrypted command = cold-RX-re-arm truncation (reader accepted). raw is as received; with PAR_RX_KEEP a
+ * >=1-byte frame is 9 bits/byte (parity interleaved), a 7-bit short frame carries no parity. */
+static void cmd_atfollow(int id, cJSON *root)
+{
+    (void)root;
+    uint8_t raw[18] = {0};
+    int bits = 0, err = 0;
+    nocsif_emu_last_follow_get(raw, (int)sizeof raw, &bits, &err);
+    int nby = (bits + 7) / 8;
+    if (nby > (int)sizeof raw) { nby = (int)sizeof raw; }
+    if (nby < 0) { nby = 0; }
+    char hex[2 * 18 + 1];
+    int p = 0;
+    for (int i = 0; i < nby; i++) { p += snprintf(hex + p, sizeof hex - (size_t)p, "%02X", raw[i]); }
+    hex[p] = '\0';
+    char out[128];
+    snprintf(out, sizeof out, "\"fBits\":%d,\"fErr\":%d,\"raw\":\"%s\"", bits, err, hex);
+    reply_end(id, out);
+}
+
+/* W5-G4 {"c":"atcap","on":1|0} arms/disarms per-reply follow-SEQUENCE capture; {"c":"atcap"} reads the last
+ * reply's frames as a JSON array frames:[{bits,err,doneUs},...] (doneUs = RX-done - fire). A ~36-bit frame
+ * before a 7-bit one => READ-then-repoll ({at} accepted; cold-RX-rearm is the wall); a lone late 7-bit
+ * short frame => true reject. Derive each frame's RXS = doneUs - bits*128/13.56. */
+static void cmd_atcap(int id, cJSON *root)
+{
+    int on = jint(root, "on", -1);
+    if (on >= 0) { nocsif_emu_at_cap_set(on); }
+    int o = 0, bits[6] = {0}, errs[6] = {0}, dus[6] = {0};
+    int n = nocsif_emu_at_cap_get(&o, bits, errs, dus, 6);
+    char frames[512];
+    int p = 0;
+    p += snprintf(frames + p, sizeof frames - (size_t)p, "[");
+    for (int i = 0; i < n; i++) {
+        p += snprintf(frames + p, sizeof frames - (size_t)p, "%s{\"bits\":%d,\"err\":%d,\"doneUs\":%d}",
+                      (i ? "," : ""), bits[i], errs[i], dus[i]);
+    }
+    p += snprintf(frames + p, sizeof frames - (size_t)p, "]");
+    char out[576];
+    snprintf(out, sizeof out, "\"on\":%d,\"n\":%d,\"frames\":%s", o, n, frames);
+    reply_end(id, out);
 }
 
 static void cmd_usb(int id, cJSON *root)
@@ -1886,6 +2074,247 @@ static void cmd_tr(int id, cJSON *root)
     reply_end(id, extra);
 }
 
+/* ---- LTE Mode (ltemode.h) ----------------------------------------------------------------------
+ *   lte                        in the mode?, the receiver, the job and how far it is
+ *   lte a=enter|leave          restart into / out of the mode
+ *   lte a=scan [k=gsm|umts|old|lte|nr|both|all] [b=<4G band>] [n=<5G band>] [khz=]      0 = all bands
+ *   lte a=cells | a=meter i=<cell> [hunt=1] | a=live [v=] | a=phones [w=] [i=<only that one of seen>] | a=seen | a=test | a=stop | a=xtal (forget it)
+ *   lte a=diag khz=   | a=span [khz=] [msps=16|40|80] [n=]   | a=mem   | a=speed     (their report is in the log, tag "lte")
+ *   lte a=play f=<recording on the SD> khz=     a made-up 2G or 3G tower (nomodem's old/play.h) through the readers, instead of the radio
+ *              watch=1: into the watching's made-up session instead of the list
+ *   lte a=watch [do=...]       "Watch for changes" (ltewatch.h): its state, after
+ *      do=learn [k=] [b=] [n=] | start | stop | forget | normal [i=<change>] (without i: all)
+ *      do=list | known         the changes (why: CELLSCAN_WHY_*) / the baseline, a line each
+ *      fake=1 with learn or start: a made-up session. No radio, a baseline of its own (NVS key "test"); do=forget ends it. For it:
+ *      do=feed k=gsm|umts|lte|nr [whole=0] cells=[[khz,pci,snr,mcc,mnc,area,cell,level],...]     what one search "heard"; from mcc on optional */
+static int lte_kind(const char *k)
+{
+    static const struct { const char *name; int kind; } t[] = {
+        { "gsm", CELLSCAN_KIND_GSM }, { "umts", CELLSCAN_KIND_UMTS }, { "old", CELLSCAN_KIND_OLD }, { "lte", CELLSCAN_KIND_LTE },
+        { "nr", CELLSCAN_KIND_NR }, { "both", CELLSCAN_KIND_BOTH }, { "all", CELLSCAN_KIND_ALL },
+    };
+    for (size_t i = 0; i < sizeof t / sizeof t[0]; i++) if (!strcmp(k, t[i].name)) return t[i].kind;
+    return CELLSCAN_KIND_NONE;
+}
+static const char *lte_play(const char *path, int khz, bool watch)      /* NULL, or what went wrong */
+{
+    if (!nocsif_sdfs_path_ok(path, false)) return "bad path";
+    const char *err = nocsif_sdfs_claim();
+    if (err) return err;
+    void *mem = NULL;
+    size_t n = 0;
+    if (nocsif_sdcard_lock(3000)) {
+        struct stat st;
+        FILE *f = stat(path, &st) == 0 && st.st_size > 0 ? fopen(path, "rb") : NULL;
+        if (f) {
+            mem = heap_caps_malloc((size_t)st.st_size, MALLOC_CAP_SPIRAM);
+            const size_t size = (size_t)st.st_size;
+            for (size_t k = 1; mem && n < size && k; n += k) k = fread((uint8_t *)mem + n, 1, size - n < 16384 ? size - n : 16384, f);
+            if (mem && n != size) { free(mem); mem = NULL; }
+            fclose(f);
+        }
+        nocsif_sdcard_unlock();
+    } else err = "card busy";
+    nocsif_sdfs_release();
+    if (!mem) return err ? err : "no such file, or no memory for it";
+    if (watch) return nocsif_ltewatch_play(mem, n, khz) ? NULL : "no made-up session, or busy";
+    return nomodem_play(mem, n, khz, false) ? NULL : "busy, or the receiver did not start";
+}
+static void lte_enter_async(void *arg) { (void)arg; nocsif_ltemode_enter(NULL); }
+static void lte_leave_async(void *arg) { (void)arg; nocsif_ltemode_leave(); }
+
+static void lte_cells(int id)
+{
+    cellscan_box_t *b = heap_caps_malloc(sizeof *b, MALLOC_CAP_SPIRAM);
+    if (!b) { reply_err(id, "out of memory"); return; }
+    nomodem_cells(b);
+    char js[BR_OUT_MAX];
+    for (uint32_t i = 0; i < b->ncells && i < CELLSCAN_CELLS; i++) {
+        const cellscan_cell_t *c = &b->cells[i];
+        snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"i\":%u,\"g\":%d,\"khz\":%ld,\"band\":%d,\"pci\":%d,\"snr\":%.1f,\"sig\":%.1f,"
+                 "\"flags\":%d,\"prb\":%d,\"mcc\":%d,\"mnc\":%d,\"tac\":%lu,\"cell\":%llu}}", id, (unsigned)i,
+                 c->flags & CELLSCAN_F_GSM ? 2 : c->flags & CELLSCAN_F_UMTS ? 3 : c->flags & CELLSCAN_F_NR ? 5 : 4, (long)c->khz, c->band, c->pci, c->snr_x10 / 10.0, c->signal_x10 / 10.0,
+                 c->flags, c->nprb, c->mcc, c->mnc, (unsigned long)c->tac,
+                 (unsigned long long)c->cell_id | (unsigned long long)c->cell_id_hi << 32);
+        out_line(js);
+    }
+    snprintf(js, sizeof js, "\"n\":%u,\"kind\":%d,\"stopped\":%d,\"s\":%lu", (unsigned)b->ncells, b->kind, b->stopped, (unsigned long)b->elapsed_s);
+    free(b);
+    reply_end(id, js);
+}
+
+static int lte_gen(unsigned flags) { return flags & CELLSCAN_F_GSM ? 2 : flags & CELLSCAN_F_UMTS ? 3 : flags & CELLSCAN_F_NR ? 5 : 4; }
+
+static void lte_watch_list(int id, bool known)
+{
+    union { struct base b; cellscan_cell_t c[CELLSCAN_CELLS]; } *m = heap_caps_malloc(sizeof *m, MALLOC_CAP_SPIRAM);
+    if (!m) { reply_err(id, "out of memory"); return; }
+    char js[320];
+    int n;
+    if (known) nocsif_ltewatch_base(&m->b), n = m->b.n;
+    else       n = nocsif_ltewatch_changes(m->c);
+    for (int i = 0; i < n; i++) {
+        const struct base_known *k = &m->b.cell[i];
+        const cellscan_cell_t *c = &m->c[i];
+        if (known)
+            snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"i\":%d,\"g\":%d,\"khz\":%ld,\"pci\":%d,\"snr\":%d,\"sig\":%d,\"seen\":%d,\"flags\":%d,\"mcc\":%d,\"mnc\":%d,\"tac\":%lu,\"cell\":%llu}}",
+                     id, i, lte_gen(k->flags), (long)k->khz, k->pci, k->snr, k->signal, k->seen, k->flags, k->mcc, k->mnc & 0x7FFF, (unsigned long)k->tac,
+                     (unsigned long long)k->cell_id | (unsigned long long)k->cell_id_hi << 32);
+        else
+            snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"i\":%d,\"g\":%d,\"khz\":%ld,\"pci\":%d,\"snr\":%.1f,\"why\":%u,\"odd\":%d,\"gone\":%d,\"mcc\":%d,\"mnc\":%d,\"tac\":%lu,\"cell\":%llu}}",
+                     id, i, lte_gen(c->flags), (long)c->khz, c->pci, c->snr_x10 / 10.0, c->why & ~CELLSCAN_WHY_ODD, c->why & CELLSCAN_WHY_ODD ? 1 : 0, c->why & CELLSCAN_WHY_GONE ? 1 : 0,
+                     c->mcc, c->mnc, (unsigned long)c->tac, (unsigned long long)c->cell_id | (unsigned long long)c->cell_id_hi << 32);
+        out_line(js);
+    }
+    free(m);
+    snprintf(js, sizeof js, "\"n\":%d", n);
+    reply_end(id, js);
+}
+
+static const char *lte_watch_feed(cJSON *root)      /* NULL, or what is wrong */
+{
+    const int kind = lte_kind(jstr(root, "k", ""));
+    const cJSON *list = cJSON_GetObjectItemCaseSensitive(root, "cells"), *row;
+    const int n = cJSON_GetArraySize(list);
+    if (n > NOMODEM_HEARD) return "too many cells";
+    cellscan_cell_t *c = heap_caps_calloc(NOMODEM_HEARD, sizeof *c, MALLOC_CAP_SPIRAM), *o = c;
+    if (!c) return "out of memory";
+    cJSON_ArrayForEach(row, list) {
+        double v[8] = { 0, 0, 0, 0, 0, 0, 0, NAN };
+        for (int i = 0; i < 8 && i < cJSON_GetArraySize(row); i++) v[i] = cJSON_GetArrayItem(row, i)->valuedouble;
+        const uint64_t cell = (uint64_t)v[6];
+        *o++ = (cellscan_cell_t){
+            .khz = (int32_t)v[0], .pci = (uint16_t)v[1], .snr_x10 = (int16_t)(v[2] * 10), .signal_x10 = (int16_t)((isnan(v[7]) ? v[2] - 60 : v[7]) * 10),
+            .mcc = (uint16_t)v[3], .mnc = (uint16_t)v[4], .mnc_digits = v[3] >= 310 && v[3] <= 316 ? 3 : 2, .tac = (uint32_t)v[5], .cell_id = (uint32_t)cell, .cell_id_hi = (uint8_t)(cell >> 32),
+            .tdd_config = -1, .tdd_ssp = -1,
+            .flags = (uint8_t)(CELLSCAN_F_MIB | (v[3] > 0 ? CELLSCAN_F_SIB1 : 0) | (kind == CELLSCAN_KIND_GSM ? CELLSCAN_F_GSM : kind == CELLSCAN_KIND_UMTS ? CELLSCAN_F_UMTS : kind == CELLSCAN_KIND_NR ? CELLSCAN_F_NR : 0)),
+        };
+    }
+    const bool ok = nocsif_ltewatch_feed(kind, c, n, jint(root, "whole", 1) != 0);
+    free(c);
+    return ok ? NULL : "no made-up session, or not this kind's turn";
+}
+
+static void cmd_lte_watch(int id, cJSON *root)
+{
+    const char *d = jstr(root, "do", ""), *err = NULL;
+    const bool fake = jint(root, "fake", 0) != 0;
+    if (!strcmp(d, "list") || !strcmp(d, "known")) { lte_watch_list(id, d[0] == 'k'); return; }
+    if (!strcmp(d, "learn")) {
+        const int kind = lte_kind(jstr(root, "k", "lte"));
+        if (kind == CELLSCAN_KIND_NONE) err = "k: gsm, umts, old, lte, nr, both or all";
+        else if (!nocsif_ltewatch_learn(kind, jint(root, "b", CELLSCAN_BAND_ALL_FDD), jint(root, "n", CELLSCAN_BAND_ALL), fake)) err = "the other session runs: do=stop first";
+    }
+    else if (!strcmp(d, "start"))  err = nocsif_ltewatch_start(fake) ? NULL : "nothing learned yet, or the other session runs";
+    else if (!strcmp(d, "stop"))   nocsif_ltewatch_stop();
+    else if (!strcmp(d, "forget")) nocsif_ltewatch_forget();
+    else if (!strcmp(d, "feed"))   err = lte_watch_feed(root);
+    else if (!strcmp(d, "normal")) {
+        const int i = jint(root, "i", -1);
+        cellscan_cell_t *c = heap_caps_malloc(CELLSCAN_CELLS * sizeof *c, MALLOC_CAP_SPIRAM);
+        if (!c || i >= nocsif_ltewatch_changes(c) || !nocsif_ltewatch_accept(i < 0 ? NULL : &c[i])) err = "no such change";
+        free(c);
+    }
+    else if (d[0]) err = "unknown do";
+    if (err) { reply_err(id, err); return; }
+    ltewatch_t s;
+    nocsif_ltewatch_get(&s);
+    char extra[400];
+    snprintf(extra, sizeof extra, "\"mode\":\"%s\",\"ended\":%d,\"have\":%d,\"fake\":%d,\"paused\":%d,\"listening\":%d,\"lost\":%d,\"unsaved\":%d,\"kinds\":%d,\"b\":%d,\"n\":%d,"
+             "\"known\":%d,\"round\":%d,\"done\":%d,\"now\":%d,\"holes\":%d,\"changes\":%d,\"odd\":%d",
+             s.mode == LTEWATCH_LEARN ? "learn" : s.mode == LTEWATCH_WATCH ? "watch" : "off", s.ended, s.have, s.made_up, s.paused, s.listening, s.lost, s.unsaved, s.kinds, s.lte_band, s.nr_band,
+             s.known, s.round, s.done, s.now_kind, s.holes, s.changes, s.odd);
+    reply_end(id, extra);
+}
+
+/* Watch for changes gives way to every other tool, as it does on the screens. */
+static void lte_give_way(void)
+{
+    struct nomodem_now n;
+    nomodem_now(&n);
+    if (n.job != NOMODEM_LISTEN) return;
+    nomodem_stop();
+    for (int i = 0; i < 150 && n.job == NOMODEM_LISTEN; i++) vTaskDelay(pdMS_TO_TICKS(20)), nomodem_now(&n);
+}
+
+static void lte_seen(int id)      /* where something sends, that may be a phone */
+{
+    struct phone_seen *s = heap_caps_malloc(PHONE_SEEN * sizeof *s, MALLOC_CAP_SPIRAM);
+    const int n = s ? nomodem_phones_seen(s) : 0;
+    char js[160];
+    for (int i = 0; i < n; i++) {
+        snprintf(js, sizeof js, "{\"id\":%d,\"e\":{\"i\":%d,\"khz\":%ld,\"from\":%ld,\"to\":%ld,\"carrier\":%d,\"score\":%d,\"times\":%d,\"ago\":%lu}}", id, i,
+                 (long)s[i].khz, (long)s[i].at.from, (long)s[i].at.to, s[i].carrier, s[i].score, s[i].times,
+                 (unsigned long)((uint32_t)(esp_timer_get_time() / 1000) - s[i].ms));
+        out_line(js);
+    }
+    free(s);
+    snprintf(js, sizeof js, "\"n\":%d", n);
+    reply_end(id, js);
+}
+
+static void cmd_lte(int id, cJSON *root)
+{
+    const char *a = jstr(root, "a", "status");
+    if (!strcmp(a, "enter") || !strcmp(a, "leave")) {
+        reply_end(id, "\"msg\":\"restarting\"");
+        vTaskDelay(pdMS_TO_TICKS(300));
+        if (!on_lvgl(!strcmp(a, "enter") ? lte_enter_async : lte_leave_async, NULL)) reply_err(id, "UI busy");
+        return;
+    }
+    if (strcmp(a, "status")) {
+        if (!nocsif_ltemode_active()) { reply_err(id, "not in LTE Mode"); return; }
+        const int khz = jint(root, "khz", 0);
+        bool ok = true;
+        if (strcmp(a, "cells") && strcmp(a, "watch") && strcmp(a, "seen") && strcmp(a, "mem") && strcmp(a, "stop")) lte_give_way();
+        if      (!strcmp(a, "cells")) { lte_cells(id); return; }
+        else if (!strcmp(a, "watch")) { cmd_lte_watch(id, root); return; }
+        else if (!strcmp(a, "scan")) {
+            const int kind = lte_kind(jstr(root, "k", "lte"));
+            if (kind == CELLSCAN_KIND_NONE) { reply_err(id, "k: gsm, umts, old, lte, nr, both or all"); return; }
+            ok = nomodem_scan(kind, jint(root, "b", CELLSCAN_BAND_ALL), jint(root, "n", CELLSCAN_BAND_ALL), khz);
+        } else if (!strcmp(a, "meter")) {
+            cellscan_box_t *b = heap_caps_malloc(sizeof *b, MALLOC_CAP_SPIRAM);
+            const unsigned i = (unsigned)jint(root, "i", 0);
+            if (b) nomodem_cells(b);
+            ok = b && i < b->ncells && nomodem_meter(&b->cells[i], jint(root, "hunt", 0) != 0);
+            free(b);
+        }
+        else if (!strcmp(a, "live"))   ok = nomodem_live(jint(root, "v", 0));
+        else if (!strcmp(a, "phones")) {      /* i: only that one of "seen" */
+            struct phone_seen *s = heap_caps_malloc(PHONE_SEEN * sizeof *s, MALLOC_CAP_SPIRAM);
+            const int i = jint(root, "i", -1);
+            ok = s && (i < 0 || i < nomodem_phones_seen(s)) && nomodem_phones(jint(root, "w", 0), i < 0 ? NULL : &s[i]);
+            free(s);
+        }
+        else if (!strcmp(a, "seen"))   { lte_seen(id); return; }
+        else if (!strcmp(a, "test"))   ok = nomodem_test();
+        else if (!strcmp(a, "xtal"))   ok = nomodem_forget_xtal();
+        else if (!strcmp(a, "diag"))   ok = nomodem_diag(khz);
+        else if (!strcmp(a, "span"))   ok = nomodem_span_test(khz ? khz : 2437000, jint(root, "msps", 16), jint(root, "n", 40000));
+        else if (!strcmp(a, "speed"))  ok = nomodem_speed();
+        else if (!strcmp(a, "play")) {
+            const char *err = lte_play(jstr(root, "f", ""), khz ? khz : 1935200, jint(root, "watch", 0) != 0);
+            if (err) { reply_err(id, err); return; }
+        }
+        else if (!strcmp(a, "mem"))    nomodem_report_memory();
+        else if (!strcmp(a, "stop"))   nomodem_stop();
+        else { reply_err(id, "unknown action"); return; }
+        if (!ok) { reply_err(id, "busy, or the receiver did not start"); return; }
+    }
+    struct nomodem_now n;
+    nomodem_now(&n);
+    char extra[640];
+    snprintf(extra, sizeof extra,
+             "\"active\":%d,\"rc\":%d,\"job\":%d,\"stopping\":%d,\"kind\":%d,\"naming\":%d,\"khz\":%ld,\"part\":%d,\"ms\":%lu,"
+             "\"have\":%d,\"snr\":%.1f,\"sig\":%.1f,\"rounds\":%lu,\"done\":%d,\"of\":%d,\"wrong\":%d,\"ready\":%d,\"phone_khz\":%ld,"
+             "\"live\":%lu,\"xtal\":%d,\"ppb\":%ld,\"list\":%lu,\"waits\":%d",
+             nocsif_ltemode_active() ? 1 : 0, n.rc, n.job, n.stopping, n.now_kind, n.naming, (long)n.khz, n.part, (unsigned long)n.took_ms,
+             n.have, n.snr_x10 / 10.0, n.signal_x10 / 10.0, (unsigned long)n.rounds, n.done, n.of, n.wrong, n.ready, (long)n.phone_khz,
+             (unsigned long)n.live_seq, n.xtal_known, (long)n.xtal_ppb, (unsigned long)n.list_seq, n.waits);
+    reply_end(id, extra);
+}
+
 /* ---- LoRa Signal Alerts counters (ui.c lora_alert_tick; RAM only, fixed size, never logged) ------------
  *   lal           time per state (listening / each stand-down reason), sweeps + pace, catches vs alerts,
  *                 strongest in-window reading, and the pre-fix rule run in shadow on the same sweeps
@@ -2020,6 +2449,17 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "screenshot"))   cmd_screenshot(id);
     else if (!strcmp(c, "mirror"))       cmd_mirror(id, root);
     else if (!strcmp(c, "log.tail"))     cmd_log_tail(id, root);
+    else if (!strcmp(c, "emustat"))      cmd_emustat(id, root);
+    else if (!strcmp(c, "atgate"))       cmd_atgate(id, root);
+    else if (!strcmp(c, "atsweep"))      cmd_atsweep(id, root);
+    else if (!strcmp(c, "rgate"))        cmd_rgate(id, root);
+    else if (!strcmp(c, "atmrt"))        cmd_atmrt(id, root);
+    else if (!strcmp(c, "atfire"))       cmd_atfire(id, root);
+    else if (!strcmp(c, "attime"))       cmd_attime(id, root);
+    else if (!strcmp(c, "atseg"))        cmd_atseg(id, root);
+    else if (!strcmp(c, "atdiag"))       cmd_atdiag(id, root);
+    else if (!strcmp(c, "atfollow"))     cmd_atfollow(id, root);
+    else if (!strcmp(c, "atcap"))        cmd_atcap(id, root);
     else if (!strcmp(c, "usb"))          cmd_usb(id, root);
     else if (!strcmp(c, "gw"))           cmd_gw(id, root);
     else if (!strcmp(c, "mem"))          cmd_mem(id, root);
@@ -2028,6 +2468,7 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "home"))         cmd_home(id, root);
     else if (!strcmp(c, "ble"))          cmd_ble(id);
     else if (!strcmp(c, "tr"))           cmd_tr(id, root);
+    else if (!strcmp(c, "lte"))          cmd_lte(id, root);
     else if (!strcmp(c, "lal"))          cmd_lal(id, root);
     else if (!strcmp(c, "reboot"))       { xfer_close_all(); reply_end(id, "\"msg\":\"rebooting\""); vTaskDelay(pdMS_TO_TICKS(300));
                                            if (!on_lvgl(reboot_async, NULL)) reply_err(id, "UI busy"); }

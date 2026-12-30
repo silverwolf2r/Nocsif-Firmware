@@ -8,6 +8,7 @@
 #include "esp_timer.h"   /* W5-E2: AUTH->nonce turnaround against the W5-E1 hardware-edge time */
 #include "esp_cpu.h"     /* W5-E2b: esp_cpu_get_cycle_count — tight-spin budget in the FDT window */
 #include "esp_attr.h"    /* W5-E2d: IRAM_ATTR — keep the hot CRYPTO1 bit-mill off flash (no icache miss in the FDT) */
+#include "nocsif_iso14443a_rmt.h"  /* W5-I: prebuild() the READ reply off the FDT path */
 
 namespace {
 
@@ -110,7 +111,7 @@ void cryptoInit(rfalMf1CryptoState *state, const uint8_t key[RFAL_MF1_KEY_LEN])
   }
 }
 
-uint8_t cryptoBigEndianBit(uint32_t value, uint8_t bit)
+inline __attribute__((always_inline)) uint8_t cryptoBigEndianBit(uint32_t value, uint8_t bit)
 {
   return (uint8_t)((value >> (bit ^ 24U)) & 0x01U);
 }
@@ -144,7 +145,7 @@ inline __attribute__((always_inline)) uint8_t cryptoByte(rfalMf1CryptoState *sta
   return outByte;
 }
 
-uint32_t cryptoWord(rfalMf1CryptoState *state, uint32_t inWord, bool encryptedInput)
+uint32_t IRAM_ATTR cryptoWord(rfalMf1CryptoState *state, uint32_t inWord, bool encryptedInput)
 {
   uint32_t outWord = 0U;
 
@@ -345,8 +346,13 @@ void IRAM_ATTR decryptAutonomous(rfalMf1CryptoState *s, const uint8_t *cipher, c
       pb |= (uint8_t)((((cipher[i] >> b) & 0x01U) ^ ks) << b);
     }
     plain[i] = pb;
-    const uint8_t expPar = (uint8_t)(cryptoFilter(s->odd) ^ oddParity8(pb));
-    if ((parity != NULL) && (parityOk != NULL) && (parity[i] != expPar)) { *parityOk = false; }
+    /* W5-F3: the per-byte RX-parity filter is pure verification — skip it when the caller doesn't
+     * verify (parityOk==NULL), as Flipper never checks RX parity; keeps a cryptoFilter off the {at}
+     * FDT-critical path. */
+    if (parityOk != NULL) {
+      const uint8_t expPar = (uint8_t)(cryptoFilter(s->odd) ^ oddParity8(pb));
+      if ((parity != NULL) && (parity[i] != expPar)) { *parityOk = false; }
+    }
   }
 }
 
@@ -381,6 +387,87 @@ constexpr uint32_t kFlagsEncTx =          /* encrypted frame: manual (encrypted)
     (uint32_t)RFAL_TXRX_FLAGS_NFCV_FLAG_AUTO;
 
 } // namespace
+
+/* W5-G4 follow diagnostic: the reader's follow frame after our {at} is received raw (CRC_RX_KEEP +
+ * PAR_RX_KEEP) and then DISCARDED — a 7-bit follow is 0 whole bytes (7/9) so ctx->follow stays empty and
+ * only the COUNT reaches telemetry. Capture the raw followPacked bytes of the representative (first/
+ * priorSession==NULL) auth so the bits can be decoded off-watch: NAK/short-frame (REQA 0x26 / WUPA 0x52)
+ * = genuine restart/reject, vs the tail of a real encrypted command = cold-RX-re-arm truncation (the
+ * reader DID accept). Raw as received; with PAR_RX_KEEP a >=1-byte frame is 9 bits/byte (parity
+ * interleaved), a 7-bit short frame carries no parity. */
+static uint8_t  s_lastFollowRaw[18] = {0};
+static uint16_t s_lastFollowBits    = 0U;
+static int16_t  s_lastFollowErr     = 0;
+
+extern "C" void nocsif_emu_last_follow_get(uint8_t *buf, int buflen, int *bits, int *err) {
+  if (bits) { *bits = (int)s_lastFollowBits; }
+  if (err)  { *err  = (int)s_lastFollowErr; }
+  if (buf && (buflen > 0)) {
+    int n = (int)sizeof(s_lastFollowRaw);
+    if (n > buflen) { n = buflen; }
+    for (int i = 0; i < n; i++) { buf[i] = s_lastFollowRaw[i]; }
+  }
+}
+
+/* sylvan deep-diagnostic: append one command step to the session trace (bounded). res codes documented
+ * on EmuCtx.stepRes. Harmless for the full firmware (it never reads the trace). */
+static inline void mf1TraceAdd(RfalMf1Class::EmuCtx *ctx, uint8_t cmd, uint8_t arg, uint8_t res) {
+  if (ctx->stepLen < (uint8_t)(sizeof(ctx->stepCmd))) {
+    ctx->stepCmd[ctx->stepLen] = cmd;
+    ctx->stepArg[ctx->stepLen] = arg;
+    ctx->stepRes[ctx->stepLen] = res;
+    ctx->stepLen++;
+  }
+}
+
+/* ---- W5-I READ-reply pre-build --------------------------------------------------------------------
+ * The reader's blue-then-red at the door = it ran auth + read but the READ reply landed too late to
+ * accept. The post-auth CRYPTO1 keystream is deterministic (decryptAutonomous feeds nothing back), so
+ * the whole encrypted reply is computable the instant auth completes — before the READ command even
+ * arrives. We build it during the long idle while the {at} reply waits for that command (the rfst idle
+ * hook), so the READ reply's FDT path is just the jitter-free fire: on-grid like a real card.
+ *
+ * The reply is block-specific, so we pre-build for a PREDICTED block (s_expectedReadBlk = the last block
+ * read; seed 0 so the bench's block-0 read is fast from the first tap, and a door that reads block 240
+ * is pre-built from the second tap on). A prediction match fires the armed waveform; a miss falls back
+ * to the on-demand build. The idle hook only builds+arms (pad stays on SPI for the command RX). */
+extern "C" void nocsif_emu_set_idle_hook(void (*cb)(void));
+
+static const rfalMf1CryptoState *s_pbSession  = NULL;   /* post-{at} session to clone (hook reads at idle) */
+static RfalRfST25R3916Class     *s_pbReader   = NULL;   /* for appendCrcA (hardware CRC) */
+static const uint8_t            *s_pbImage    = NULL;   /* card image */
+static uint32_t                  s_pbImageLen = 0U;
+static uint8_t                   s_pbBlk      = 0xFFU;  /* block the armed reply is for (0xFF = none armed) */
+static bool                      s_pbReady    = false;  /* a valid pre-built reply is armed in the RMT ch */
+static uint8_t                   s_expectedReadBlk = 0U;/* predictor; seed 0 (the PM3 bench reads block 0) */
+
+static void nocsif_emu_prebuild_read_hook(void)
+{
+  s_pbReady = false;
+  s_pbBlk   = 0xFFU;
+  if ((s_pbSession == NULL) || (s_pbReader == NULL)) { return; }
+
+  /* Clone the post-{at} session so advancing it never disturbs the live one the serve loop uses. Advance
+   * past the 4-byte READ command slot (autonomous => the command bytes don't feed the cipher), exactly as
+   * serveClassicEmu's decryptAutonomous(clen=4) will, so the reply keystream lines up. */
+  rfalMf1CryptoState clone = *s_pbSession;
+  uint8_t cmdIn[4] = {0}, cmdOut[4];
+  decryptAutonomous(&clone, cmdIn, NULL, 4U, cmdOut, NULL);
+
+  const uint8_t blk = s_expectedReadBlk;
+  uint8_t plainReply[18] = {0};
+  const uint32_t off = (uint32_t)blk * RFAL_MF1_BLOCK_LEN;
+  for (uint8_t i = 0; i < RFAL_MF1_BLOCK_LEN; i++) {
+    plainReply[i] = ((s_pbImage != NULL) && ((off + i) < s_pbImageLen)) ? s_pbImage[off + i] : 0x00U;
+  }
+  appendCrcA(s_pbReader, plainReply, RFAL_MF1_BLOCK_LEN);
+  uint8_t cipherReply[18], parReply[18];
+  buildEncryptedFrame(plainReply, 18U, &clone, cipherReply, parReply);
+  if (nocsif_iso14443a_rmt_prebuild(cipherReply, parReply, 18U)) {
+    s_pbBlk   = blk;
+    s_pbReady = true;
+  }
+}
 
 RfalMf1Class::RfalMf1Class(RfalRfST25R3916Class *reader)
   : reader_(reader)
@@ -939,6 +1026,22 @@ static void emuEnsureNtDerived(void)
   s_emuNtReady = true;
 }
 
+/* W5-E4 — arm the fixed-nonce fast reply once per Classic emu session, at selection (ACTIVE_A), off the
+ * FDT-critical path. Hands the pre-derived cleartext nonce bytes to the reader, which pre-sets parity +
+ * NUM_TX and re-asserts the FDT-listen grid; the listen worker then fires the nonce the instant it reads
+ * the reader's AUTH frame (see rfalMf1EmuArmNonce / the ACTIVE_A RXE hook). Disarm at session end. */
+void RfalMf1Class::emuArmFastNonce(void)
+{
+  if (reader_ == NULL) { return; }
+  emuEnsureNtDerived();
+  reader_->rfalMf1EmuArmNonce(s_emuNtBytes, 4U, kFlagsNonceTx, 1172U);
+}
+
+void RfalMf1Class::emuDisarmFastNonce(void)
+{
+  if (reader_ != NULL) { reader_->rfalMf1EmuDisarmNonce(); }
+}
+
 ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
                                  const rfalMf1CryptoState *priorSession, rfalMf1CryptoState *session,
                                  uint8_t *follow, uint16_t *followLen, int64_t tAuthUs)
@@ -948,6 +1051,10 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
     return ERR_PARAM;
   }
   *followLen = 0U;
+
+  /* W5-E3: timestamp emuAuth entry so respLatencyUs (AUTH edge -> pre-transceive) can be split into
+   * RX-dispatch (edge -> here) vs crypto/setup vs frame build. */
+  const int64_t tEnter = esp_timer_get_time();
 
   const int16_t sec16 = blockToSector(blockNo);
   if (sec16 < 0) { return ERR_PARAM; }
@@ -977,41 +1084,74 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
   cryptoInit(session, key);
   (void)cryptoWord(session, nt ^ ctx->uid, false);
 
-  /* (2) Send nt and receive the reader's encrypted {nr}{ar} in one transceive. First auth: nt is
-   *     cleartext with standard parity. Nested auth: nt is encrypted under the continuing prior
-   *     keystream with encrypted parity. */
-  uint8_t  txNt[kPackedShortBytes] = {0};
-  uint16_t txNtBits;
-  uint32_t txFlags;
-  if (priorSession == NULL) {
-    /* W5-E2d iter-5: the cleartext nonce stays on its PROVEN auto-parity path. Sending it in the {at}'s
-     * 36-bit manual-parity packed framing (iter-4) was NOT accepted by a live reader — a non-byte-aligned
-     * manual-parity frame through the standard FSM transceiveBits goes out malformed (nt_in_time=0 on the
-     * pm3 rig, even at ntLat 169 us, well inside the baseline that worked at 291 us). Instead the {at}'s
-     * parity + NUM_TX are pre-armed during THIS transceive's {nr}{ar} RX wait (preArmAtReply below), held
-     * across the session by rfalEmuParityHold(), so {at} still skips both bursts — without the nonce
-     * having to carry the framing. The chip appends standard odd parity (PAR_TX_AUTO), 4 data bytes. */
-    memcpy(txNt, ntBytes, 4U);
-    txNtBits = 32U;
-    txFlags  = kFlagsNonceTx;
-  } else {
-    rfalMf1CryptoState old = *priorSession;
-    uint8_t cipherNt[4], parNt[4];
-    buildEncryptedFrame(ntBytes, 4U, &old, cipherNt, parNt);
-    packBytesWithParity(cipherNt, parNt, 4U, txNt, sizeof(txNt));
-    txNtBits = kPackedShortBits;
-    txFlags  = kFlagsEncTx;
-  }
+  /* W5-E3: crypto/setup done (key resolve + cipher establish up to nt^uid). */
+  const int64_t tCrypto = esp_timer_get_time();
 
   uint8_t  rxPacked[kPackedBlockBytes] = {0};
   uint16_t rxBits = 0U;
-  reader_->rfalSetFDTListen(1172U);                 /* chip hardware-times the reply edge to the FDT grid */
-  const int64_t tIssue = esp_timer_get_time();
-  ReturnCode err = transceiveBits(txNt, txNtBits, rxPacked, (uint16_t)(sizeof(rxPacked) * 8U),
-                                  &rxBits, txFlags, kTxRxFwt, (priorSession == NULL) /*preArmAtReply*/);
-  if ((tAuthUs > 0) && (ctx->respLatencyUs == 0U)) {
-    int64_t lat = tIssue - tAuthUs; if (lat < 0) { lat = 0; }
-    ctx->respLatencyUs = (uint16_t)(lat > 65535 ? 65535 : lat);
+  ReturnCode err;
+
+  /* W5-E4 — did the listen worker already fire the fixed nonce the instant it read THIS AUTH frame?
+   * (First auth only; the worker fires once per session.) If so the cleartext reply left the chip
+   * ~130us+ earlier than the transceiveBits path — before the worker-dispatch + the crypto above, which
+   * have now run in the reader's {nr}{ar} RX gap, OFF the FDT-critical path. Just wait our TXE + receive
+   * {nr}{ar}. Otherwise (nested auth, self-test, or fast mode not armed) send the nonce the proven way. */
+  const bool preFired = (priorSession == NULL) && reader_->rfalMf1EmuNonceFired();
+  if (preFired) {
+    const int64_t tTx = reader_->rfalMf1EmuNonceTxUs();   /* AUTH RX-end edge -> nonce TRANSMIT (worker) */
+    if ((tAuthUs > 0) && (ctx->respLatencyUs == 0U)) {
+      int64_t lat = tTx - tAuthUs; if (lat < 0) { lat = 0; }
+      ctx->respLatencyUs = (uint16_t)(lat > 65535 ? 65535 : lat);
+      /* Pre-fired: the whole turnaround IS the worker's RX-end -> TRANSMIT; crypto/build now follow it. */
+      ctx->ntDispatchUs = ctx->respLatencyUs;
+      ctx->ntCryptoUs   = 0U;
+      ctx->ntBuildUs    = 0U;
+    }
+    /* Wait our TXE then receive {nr}{ar}; pre-arm the {at} reply (manual parity + NUM_TX) in the RX gap. */
+    err = reader_->rfalMf1EmuRecvAfterNonce(rxPacked, (uint16_t)(sizeof(rxPacked) * 8U), &rxBits,
+                                            kFlagsNonceTx, kTxRxFwt, kPackedShortBits, kFlagsEncTx);
+  } else {
+    /* (2) Send nt and receive the reader's encrypted {nr}{ar} in one transceive. First auth: nt is
+     *     cleartext with standard parity. Nested auth: nt is encrypted under the continuing prior
+     *     keystream with encrypted parity. */
+    uint8_t  txNt[kPackedShortBytes] = {0};
+    uint16_t txNtBits;
+    uint32_t txFlags;
+    if (priorSession == NULL) {
+      /* W5-E2d iter-5: the cleartext nonce stays on its PROVEN auto-parity path. Sending it in the {at}'s
+       * 36-bit manual-parity packed framing (iter-4) was NOT accepted by a live reader — a non-byte-aligned
+       * manual-parity frame through the standard FSM transceiveBits goes out malformed (nt_in_time=0 on the
+       * pm3 rig, even at ntLat 169 us, well inside the baseline that worked at 291 us). Instead the {at}'s
+       * parity + NUM_TX are pre-armed during THIS transceive's {nr}{ar} RX wait (preArmAtReply below), held
+       * across the session by rfalEmuParityHold(), so {at} still skips both bursts — without the nonce
+       * having to carry the framing. The chip appends standard odd parity (PAR_TX_AUTO), 4 data bytes. */
+      memcpy(txNt, ntBytes, 4U);
+      txNtBits = 32U;
+      txFlags  = kFlagsNonceTx;
+    } else {
+      rfalMf1CryptoState old = *priorSession;
+      uint8_t cipherNt[4], parNt[4];
+      buildEncryptedFrame(ntBytes, 4U, &old, cipherNt, parNt);
+      packBytesWithParity(cipherNt, parNt, 4U, txNt, sizeof(txNt));
+      txNtBits = kPackedShortBits;
+      txFlags  = kFlagsEncTx;
+    }
+
+    reader_->rfalSetFDTListen(1172U);               /* chip hardware-times the reply edge to the FDT grid */
+    const int64_t tIssue = esp_timer_get_time();
+    err = transceiveBits(txNt, txNtBits, rxPacked, (uint16_t)(sizeof(rxPacked) * 8U),
+                         &rxBits, txFlags, kTxRxFwt, (priorSession == NULL) /*preArmAtReply*/);
+    if ((tAuthUs > 0) && (ctx->respLatencyUs == 0U)) {
+      int64_t lat = tIssue - tAuthUs; if (lat < 0) { lat = 0; }
+      ctx->respLatencyUs = (uint16_t)(lat > 65535 ? 65535 : lat);
+      /* W5-E3: split the budget — dispatch (edge->entry) / crypto+setup / frame build+setFDT. */
+      int64_t d = tEnter - tAuthUs; if (d < 0) { d = 0; }
+      ctx->ntDispatchUs = (uint16_t)(d > 65535 ? 65535 : d);
+      int64_t c = tCrypto - tEnter; if (c < 0) { c = 0; }
+      ctx->ntCryptoUs = (uint16_t)(c > 65535 ? 65535 : c);
+      int64_t b = tIssue - tCrypto; if (b < 0) { b = 0; }
+      ctx->ntBuildUs = (uint16_t)(b > 65535 ? 65535 : b);
+    }
   }
   if (err != ERR_NONE) { return err; }
   if (rxBits < 72U)    { return ERR_PROTO; }        /* need the full {nr}{ar} = 8 B * 9 bits */
@@ -1020,6 +1160,15 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
    * first wall is cleared. Timestamp here so atLatencyUs measures the {at} software turnaround. */
   if (priorSession == NULL) { ctx->reachedNrAr = 1U; }
   const int64_t tNrAr = esp_timer_get_time();
+
+  /* W5-E5: the TRUE FDT reference for the {at} turnaround is the {nr}{ar} RX-done edge inside the recv spin
+   * — tNrAr lags it by the worker->emuAuth dispatch (the same gap that was mis-attributed on the nonce).
+   * Capture it on the pre-fired path to time the real turnaround + expose the dispatch gap. */
+  const int64_t tRxDone = preFired ? reader_->rfalMf1EmuNrArRxDoneUs() : 0;
+  if (preFired && (tRxDone > 0)) {
+    int64_t dg = tNrAr - tRxDone; if (dg < 0) { dg = 0; }
+    ctx->atDispatchUs = (uint16_t)(dg > 65535 ? 65535 : dg);
+  }
 
   uint8_t nrarCipher[8] = {0}, nrarPar[8] = {0};
   unpackBytesWithParity(rxPacked, 8U, nrarCipher, nrarPar);
@@ -1030,16 +1179,27 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
    *     correct-key reader completes and a wrong-key one fails cleanly on its own {at} check. The {ar}
    *     VERDICT is scored after the reply is on-air, keeping only the nr-dependent cipher work (feed nr,
    *     advance past {ar}, encrypt {at}) on the FDT-critical path. */
-  uint8_t nrPlain[4], arPlain[4];
-  bool parOk = true;
-  decryptFed(session, nrarCipher, nrarPar, 4U, nrPlain, &parOk);
-  decryptAutonomous(session, &nrarCipher[4], &nrarPar[4], 4U, arPlain, &parOk);
+  /* W5-F3: Flipper's exact listener crypto — crypto1_word(nr,1) then crypto1_word(0,0)
+   * (mf_classic_listener.c:161). decryptFed filtered the keystream TWICE per nr bit (its own explicit
+   * ks AND cryptoBit's internal filter); feeding nr as one encrypted cryptoWord pass filters once/bit
+   * (nr 64->32 filters). nrPlain and parOk were both dead here — the {ar} verdict below is
+   * memcmp(arPlain, expectedAr), not parOk, and Flipper never verifies RX parity — so both are dropped.
+   * arPlain is still recovered (decryptAutonomous' plain output) for that memcmp. Bit-identical:
+   * cryptoBigEndianBit over the BE word reproduces decryptFed's byte0-LSB-first order, and
+   * encryptedInput=true makes the fed bit (ks ^ cipher) == decryptFed's recovered plaintext. */
+  uint8_t arPlain[4];
+  const uint32_t nrEncWord = ((uint32_t)nrarCipher[0] << 24) | ((uint32_t)nrarCipher[1] << 16) |
+                             ((uint32_t)nrarCipher[2] << 8)  |  (uint32_t)nrarCipher[3];
+  (void)cryptoWord(session, nrEncWord, /*encryptedInput=*/true);         /* feed nr, 1 filter/bit */
+  decryptAutonomous(session, &nrarCipher[4], NULL, 4U, arPlain, NULL);   /* advance 32, no RX parity */
 
   /* (4) Build our encrypted {at}. */
   uint8_t atCipher[4], atPar[4];
   buildEncryptedFrame(atBytes, 4U, session, atCipher, atPar);
+  /* txAt (the packed bits+parity form) is ONLY consumed by the FIFO fast-reply and the transceiveBits
+   * fallback; the transparent path drives atCipher/atPar straight into the RMT waveform. Pack it lazily
+   * inside those two branches so it stays off the transparent path's FDT-critical turnaround (~3-4 us). */
   uint8_t txAt[kPackedShortBytes] = {0};
-  packBytesWithParity(atCipher, atPar, 4U, txAt, sizeof(txAt));
 
   uint8_t  followPacked[kPackedBlockBytes] = {0};
   uint16_t followBits = 0U;
@@ -1055,7 +1215,37 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
     int64_t cu = esp_timer_get_time() - tNrAr; if (cu < 0) { cu = 0; }
     ctx->atComputeUs = (uint16_t)(cu > 65535 ? 65535 : cu);
   }
-  if (SPIClass::fastActive()) {
+  if (SPIClass::fastActive() && (reader_->rfalMf1EmuGetAtMode() == 1)) {
+    /* W5-I: register the READ-reply pre-build to run during THIS {at} reply's follow-RX idle, so the
+     * READ reply's own FDT path is just the jitter-free fire. First auth only (session is in its post-
+     * {at} state here); nested auths are rare and keep the on-demand build. Cleared after the call. */
+    if (priorSession == NULL) {
+      s_pbSession  = session;
+      s_pbReader   = reader_;
+      s_pbImage    = ctx->image;
+      s_pbImageLen = ctx->imageLen;
+      nocsif_emu_set_idle_hook(nocsif_emu_prebuild_read_hook);
+    }
+    /* W5-F — Flipper method: emit the encrypted {at} as the ISO14443A load-modulation waveform via
+     * TRANSPARENT_MODE + RMT (data + per-byte parity), instead of the FIFO arm. The chip's rigid MRT
+     * no longer gates the edge, so a clean reply goes out regardless of where the crypto landed it
+     * relative to the 86.4 us grid — the point of copying Flipper. */
+    int64_t tTx = 0;
+    err = reader_->rfalMf1EmuTransparentReply(atCipher, atPar, 4U,
+                                              followPacked, (uint16_t)(sizeof(followPacked) * 8U),
+                                              &followBits, kFlagsEncTx, kTxRxFwt, &tTx);
+    if (priorSession == NULL) { nocsif_emu_set_idle_hook(NULL); }   /* clear if the {at} erred pre-idle */
+    if (priorSession == NULL) {
+      ctx->atFastPath = 2U;   /* 2 = transparent-mode + RMT waveform (1 = FIFO arm, 0 = transceiveBits) */
+      int64_t at = tTx - tNrAr; if (at < 0) { at = 0; }
+      ctx->atLatencyUs = (uint16_t)(at > 65535 ? 65535 : at);
+      if (tRxDone > 0) {   /* W5-E5: real turnaround from the {nr}{ar} RX-done edge (incl. dispatch) */
+        int64_t atr = tTx - tRxDone; if (atr < 0) { atr = 0; }
+        ctx->atLatRealUs = (uint16_t)(atr > 65535 ? 65535 : atr);
+      }
+    }
+  } else if (SPIClass::fastActive()) {
+    packBytesWithParity(atCipher, atPar, 4U, txAt, sizeof(txAt));   /* FIFO arm consumes the packed form */
     int64_t tTx = 0;
     err = reader_->rfalMf1EmuFastReply(txAt, kPackedShortBits,
                                        followPacked, (uint16_t)(sizeof(followPacked) * 8U),
@@ -1064,10 +1254,15 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
       ctx->atFastPath = 1U;
       int64_t at = tTx - tNrAr; if (at < 0) { at = 0; }
       ctx->atLatencyUs = (uint16_t)(at > 65535 ? 65535 : at);
+      if (tRxDone > 0) {   /* W5-E5: real turnaround from the {nr}{ar} RX-done edge (incl. dispatch) */
+        int64_t atr = tTx - tRxDone; if (atr < 0) { atr = 0; }
+        ctx->atLatRealUs = (uint16_t)(atr > 65535 ? 65535 : atr);
+      }
       reader_->rfalMf1EmuLastArm(ctx->atArmUs);   /* W5-E2d probe: per-burst arm breakdown */
     }
   } else {
     if (priorSession == NULL) { ctx->atLatencyUs = ctx->atComputeUs; }   /* TX edge is inside the FSM */
+    packBytesWithParity(atCipher, atPar, 4U, txAt, sizeof(txAt));   /* FSM path consumes the packed form */
     err = transceiveBits(txAt, kPackedShortBits, followPacked, (uint16_t)(sizeof(followPacked) * 8U),
                          &followBits, kFlagsEncTx, kTxRxFwt);
   }
@@ -1077,10 +1272,38 @@ ReturnCode RfalMf1Class::emuAuth(EmuCtx *ctx, uint8_t authCmd, uint8_t blockNo,
   if (arOk) { if (ctx->authOk  < 0xFFU) { ctx->authOk++;  } }
   else      { if (ctx->authFail < 0xFFU) { ctx->authFail++; } }
 
-  if (err != ERR_NONE) { return (err == ERR_TIMEOUT && arOk) ? ERR_NONE : err; }
-  /* W5-E2c: the reader sent a frame after our {at} => it accepted {at} (second wall cleared). */
+  /* W5-E2c / W5-G: the reader sent a frame after our {at} => it accepted {at} (second wall cleared).
+   * Set this BEFORE the error return below: a receive error on the follow-up (e.g. a parity-hold lapse)
+   * still proves the reader answered, so follow>0 means "{at} accepted" and follow==0 unambiguously means
+   * the {at} missed the frame-delay grid (timing), not that our follow-up receive errored. */
   if ((priorSession == NULL) && (followBits > 0U)) { ctx->reachedFollow = 1U; }
 
+  /* ADDENDUM 3 + W5-H (copy Flipper's deliver-then-judge, furi_hal_nfc_common_fifo_rx): Flipper's listener
+   * receive reads the FIFO and treats ONLY a buffer overflow as fatal — it never reads the PAR/CRC/ERR IRQs,
+   * so every PAR/CRC/FRAMING/collision flag the chip raises on the reader's non-standard CRYPTO1-parity frame
+   * is ignored and the data bytes are delivered (we judge in software at the next decrypt; a listener never
+   * verifies the reader's RX parity). The earlier form caught only ERR_PAR/ERR_CRC and bailed on whatever
+   * OTHER error this receive returns (W5-H door read: follow:199 but fBits:0 => the early-return fired before
+   * the serve loop => served:0). Copy Flipper fully: proceed on ANY error as long as bytes arrived; only a
+   * genuinely empty receive (no frame) ends the auth. */
+  if (priorSession == NULL) {   /* W5-G4: snapshot the RAW follow bytes before the /9 unpack discards them */
+    s_lastFollowBits = followBits;
+    s_lastFollowErr  = (int16_t)err;
+    uint16_t nby = (uint16_t)((followBits + 7U) / 8U);   /* raw bytes incl a partial last byte */
+    if (nby > (uint16_t)sizeof(s_lastFollowRaw)) { nby = (uint16_t)sizeof(s_lastFollowRaw); }
+    for (uint16_t i = 0U; i < (uint16_t)sizeof(s_lastFollowRaw); i++) {
+      s_lastFollowRaw[i] = (i < nby) ? followPacked[i] : 0U;
+    }
+  }
+
+  if ((err != ERR_NONE) && (followBits == 0U)) {
+    return (err == ERR_TIMEOUT && arOk) ? ERR_NONE : err;
+  }
+
+  if (priorSession == NULL) {   /* W5-H diag: raw follow count + the receive's err code, before the /9 unpack */
+    ctx->followBitsRaw = followBits;
+    ctx->followErr     = (int16_t)err;
+  }
   uint16_t followBytes = (uint16_t)(followBits / 9U);   /* PAR_RX_KEEP => 9 bits/byte */
   if (followBytes > 18U) { followBytes = 18U; }
   if (followBytes > 0U) {
@@ -1205,11 +1428,16 @@ ReturnCode RfalMf1Class::serveClassicEmu(EmuCtx *ctx, const uint8_t *firstCmd, u
   rfalMf1CryptoState session;
   uint8_t  cmdCipher[18] = {0};
   uint16_t clen = 0U;
+  const uint8_t authOkB0 = ctx->authOk;
   ReturnCode err = emuAuth(ctx, authCmd, firstCmd[1], NULL, &session, cmdCipher, &clen, tAuthUs);
+  mf1TraceAdd(ctx, authCmd, firstCmd[1],
+              (err == ERR_PARAM) ? 1U : (err != ERR_NONE) ? 6U : (ctx->authOk > authOkB0) ? 0U : 2U);
   if (err != ERR_NONE) { return err; }
+  ctx->cmdClen = (uint8_t)(clen > 255U ? 255U : clen);   /* W5-H diag: followBytes handed to the loop */
 
   /* Serve the reader's encrypted commands: decrypt (autonomous, advancing the session), answer a READ
    * from the staged dump, follow a nested AUTH into a new session, and stop on HALT / anything else. */
+  bool firstDecoded = false;   /* W5-H diag: capture the first post-auth command byte only */
   for (;;) {
     if ((esp_timer_get_time() - serveStart) >= kServeDeadlineUs) { break; }  /* IDLE1-WDT overall bound */
     if (clen < 2U) { break; }
@@ -1217,36 +1445,76 @@ ReturnCode RfalMf1Class::serveClassicEmu(EmuCtx *ctx, const uint8_t *firstCmd, u
     uint8_t cmdPlain[18] = {0};
     decryptAutonomous(&session, cmdCipher, NULL, clen, cmdPlain, NULL);
     const uint8_t c = cmdPlain[0];
+    if (!firstDecoded) { ctx->cmd0 = cmdPlain[0]; ctx->cmd1 = cmdPlain[1]; firstDecoded = true; }   /* W5-H diag */
 
-    if (c == 0x50U) { break; }                              /* HLTA — reader halts the card */
+    if (c == 0x50U) { mf1TraceAdd(ctx, 0x50U, 0U, 4U); break; }   /* HLTA — reader halts the card */
 
     if (c == 0x30U) {                                       /* READ block cmdPlain[1] */
       const uint8_t blk = cmdPlain[1];
-      uint8_t plainReply[18] = {0};
-      const uint32_t off = (uint32_t)blk * RFAL_MF1_BLOCK_LEN;
-      for (uint8_t i = 0; i < RFAL_MF1_BLOCK_LEN; i++) {
-        plainReply[i] = ((ctx->image != NULL) && ((off + i) < ctx->imageLen)) ? ctx->image[off + i] : 0x00U;
-      }
-      appendCrcA(reader_, plainReply, RFAL_MF1_BLOCK_LEN);
-
-      uint8_t cipherReply[18], parReply[18];
-      buildEncryptedFrame(plainReply, 18U, &session, cipherReply, parReply);
-      uint8_t packed[kPackedBlockBytes] = {0};
-      packBytesWithParity(cipherReply, parReply, 18U, packed, sizeof(packed));
 
       uint8_t  rxP[kPackedBlockBytes] = {0};
       uint16_t rxB = 0U;
-      /* W5-E2d: the encrypted READ reply is FDT-critical too (reader expects it inside the same 86.4 us
-       * grid as {at}), so take the bare-metal arm when the fast path is live, mirroring the {at} reply.
-       * Falls back to transceiveBits otherwise. */
-      ReturnCode rr = SPIClass::fastActive()
-          ? reader_->rfalMf1EmuFastReply(packed, kPackedBlockBits, rxP, (uint16_t)(sizeof(rxP) * 8U),
-                                         &rxB, kFlagsEncTx, kTxRxFwt, false /*preArmed: READ differs in
-                                         length, so NUM_TX must be re-set; parity is a held no-op*/, NULL)
-          : transceiveBits(packed, kPackedBlockBits, rxP, (uint16_t)(sizeof(rxP) * 8U),
-                           &rxB, kFlagsEncTx, kTxRxFwt);
+      ReturnCode rr;
+
+      /* W5-I: a 4-byte READ of the PREDICTED block => fire the reply pre-built during the {at}'s idle
+       * (byte-identical: same block, same deterministic keystream). The FDT path is then just the jitter-
+       * free fire — on-grid, the whole point (the door ran auth+read at 255 us but denied on lateness). */
+      const bool usePrebuilt = (SPIClass::fastActive() && (reader_->rfalMf1EmuGetAtMode() == 1)
+                                && s_pbReady && (s_pbBlk == blk) && (clen == 4U));
+
+      if (usePrebuilt) {
+        int64_t tTx = 0;
+        uint8_t stub[18] = {0};   /* preArmed ignores data/parity (fires the armed waveform) */
+        rr = reader_->rfalMf1EmuTransparentReply(stub, stub, 18U, rxP, (uint16_t)(sizeof(rxP) * 8U),
+                                                 &rxB, kFlagsEncTx, kTxRxFwt, &tTx,
+                                                 true /*readGate*/, true /*preArmed*/);
+        s_pbReady = false;   /* consumed */
+        /* Advance the live session OFF the FDT path (after the reply is on-air and the follow is in), so a
+         * subsequent command still decrypts right. Recomputes the identical reply only to clock the LFSR. */
+        uint8_t plainReply[18] = {0};
+        const uint32_t off = (uint32_t)blk * RFAL_MF1_BLOCK_LEN;
+        for (uint8_t i = 0; i < RFAL_MF1_BLOCK_LEN; i++) {
+          plainReply[i] = ((ctx->image != NULL) && ((off + i) < ctx->imageLen)) ? ctx->image[off + i] : 0x00U;
+        }
+        appendCrcA(reader_, plainReply, RFAL_MF1_BLOCK_LEN);
+        uint8_t cipherReply[18], parReply[18];
+        buildEncryptedFrame(plainReply, 18U, &session, cipherReply, parReply);
+      } else {
+        /* On-demand build. The encrypted READ reply is FDT-critical; the FIFO/FSM manual-parity path
+         * mangles frames this long (PM3: 18 B -> ~11 garbled bytes), so when the transparent path is live
+         * send it as a clean load-modulation waveform (streams via the bare-metal refill, readGate anchors
+         * on the READ cmd's RX-done). FIFO fast arm / transceiveBits stay the non-transparent fallbacks. */
+        uint8_t plainReply[18] = {0};
+        const uint32_t off = (uint32_t)blk * RFAL_MF1_BLOCK_LEN;
+        for (uint8_t i = 0; i < RFAL_MF1_BLOCK_LEN; i++) {
+          plainReply[i] = ((ctx->image != NULL) && ((off + i) < ctx->imageLen)) ? ctx->image[off + i] : 0x00U;
+        }
+        appendCrcA(reader_, plainReply, RFAL_MF1_BLOCK_LEN);
+        uint8_t cipherReply[18], parReply[18];
+        buildEncryptedFrame(plainReply, 18U, &session, cipherReply, parReply);
+        uint8_t packed[kPackedBlockBytes] = {0};
+        packBytesWithParity(cipherReply, parReply, 18U, packed, sizeof(packed));
+        if (SPIClass::fastActive() && (reader_->rfalMf1EmuGetAtMode() == 1)) {
+          int64_t tTx = 0;
+          rr = reader_->rfalMf1EmuTransparentReply(cipherReply, parReply, 18U,
+                                                   rxP, (uint16_t)(sizeof(rxP) * 8U),
+                                                   &rxB, kFlagsEncTx, kTxRxFwt, &tTx, true /*readGate*/, false);
+        } else if (SPIClass::fastActive()) {
+          rr = reader_->rfalMf1EmuFastReply(packed, kPackedBlockBits, rxP, (uint16_t)(sizeof(rxP) * 8U),
+                                            &rxB, kFlagsEncTx, kTxRxFwt, false, NULL);
+        } else {
+          rr = transceiveBits(packed, kPackedBlockBits, rxP, (uint16_t)(sizeof(rxP) * 8U),
+                              &rxB, kFlagsEncTx, kTxRxFwt);
+        }
+      }
+
+      s_expectedReadBlk = blk;   /* predictor: the next session pre-builds this block */
       if (ctx->blocksServed < 0xFFU) { ctx->blocksServed++; }
-      if (rr != ERR_NONE) { break; }                        /* reader done / FDT window missed */
+      mf1TraceAdd(ctx, 0x30U, blk, ((rr != ERR_NONE) && (rxB == 0U)) ? 3U : 0U);
+      /* ADDENDUM 3 + W5-H: copy Flipper's common_fifo_rx fully — any PAR/CRC/FRAMING/collision IRQ on the
+       * reader's next encrypted command is ignored (we never verify RX parity); keep the bytes if any
+       * arrived. Only a genuinely empty receive (reader done / FDT window missed, no bytes) ends the exchange. */
+      if ((rr != ERR_NONE) && (rxB == 0U)) { break; }
 
       uint16_t nb = (uint16_t)(rxB / 9U);
       if (nb > 18U) { nb = 18U; }
@@ -1261,7 +1529,10 @@ ReturnCode RfalMf1Class::serveClassicEmu(EmuCtx *ctx, const uint8_t *firstCmd, u
       rfalMf1CryptoState nsession;
       uint8_t  nfollow[18] = {0};
       uint16_t nflen = 0U;
+      const uint8_t authOkBn = ctx->authOk;
       ReturnCode nr = emuAuth(ctx, c, cmdPlain[1], &session, &nsession, nfollow, &nflen, 0);
+      mf1TraceAdd(ctx, c, cmdPlain[1],
+                  (nr == ERR_PARAM) ? 1U : (nr != ERR_NONE) ? 6U : (ctx->authOk > authOkBn) ? 0U : 2U);
       if (nr != ERR_NONE) { break; }
       session = nsession;
       if (nflen > sizeof(cmdCipher)) { nflen = sizeof(cmdCipher); }
@@ -1271,6 +1542,7 @@ ReturnCode RfalMf1Class::serveClassicEmu(EmuCtx *ctx, const uint8_t *firstCmd, u
       continue;
     }
 
+    mf1TraceAdd(ctx, c, cmdPlain[1], 5U);
     break;   /* unsupported encrypted command (WRITE / INC / DEC / ...) — not needed to open a door */
   }
 

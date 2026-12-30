@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <string.h>
 
+#include "driver/gpio.h"
 #include "driver/spi_master.h"
 #include "esp_lcd_panel_io.h"
 #include "esp_lcd_panel_ops.h"
@@ -100,7 +101,6 @@ esp_err_t nocsif_display_init(void)
     if (s_panel != NULL) {
         return ESP_OK;
     }
-
     ESP_LOGI(TAG, "QSPI bus init (SCK=%d D0=%d D1=%d D2=%d D3=%d)",
              DISP_PIN_SCK, DISP_PIN_D0, DISP_PIN_D1, DISP_PIN_D2, DISP_PIN_D3);
     /* max_transfer_sz caps ONE SPI transaction; a draw_bitmap is streamed as chunks of this size with

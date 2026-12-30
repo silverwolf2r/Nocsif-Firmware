@@ -41,10 +41,11 @@
  * records the target mode and notifies the worker.
  */
 #include "usb_gadget.h"
-#include "freertos/idf_additions.h" /* for xTaskCreateWithCaps, used to put the worker's stack in PSRAM (RAM Phase A2) */
-#include "esp_heap_caps.h"          /* for MALLOC_CAP_SPIRAM */
-#include "esp_memory_utils.h"       /* for esp_ptr_external_ram, used to confirm the stack actually landed in PSRAM */
-#include "coex.h"                   /* for NOCSIF_DMA_CAPS and NOCSIF_RADIO_MIN_DMA_USB, the entry-point memory reserve/gate (Phase A3) */
+#include "freertos/idf_additions.h" /* xTaskCreateWithCaps — PSRAM worker stack (RAM Phase A2) */
+#include "esp_heap_caps.h"          /* MALLOC_CAP_SPIRAM */
+#include "esp_memory_utils.h"       /* esp_ptr_external_ram — PSRAM-stack placement probe */
+#include "ltemode.h"
+#include "coex.h"                   /* NOCSIF_DMA_CAPS + NOCSIF_RADIO_MIN_DMA_USB — the entry reserve/gate (A3) */
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -281,7 +282,7 @@ static bool enter_gadget(nocsif_usb_mode_t mode, const tusb_desc_device_t *dev, 
             nocsif_log_dma_free("usb: boot reserve released for the install");
         }
         if (nocsif_int_dma_largest() < NOCSIF_RADIO_MIN_DMA_USB) {
-            s_fail_reason = "needs memory";
+            s_fail_reason = nocsif_ltemode_searching() ? "a tower search has the memory" : "needs memory";
             ESP_LOGE(TAG, "USB install refused: only %u B contiguous internal DMA (need %u) — restart the watch",
                      (unsigned)nocsif_int_dma_largest(), (unsigned)NOCSIF_RADIO_MIN_DMA_USB);
             return false;
@@ -558,11 +559,9 @@ esp_err_t nocsif_usb_gadget_init(void)
     if (s_task != NULL) {
         return ESP_OK;
     }
-    /* (Phase A3) The entry-point reserve is normally claimed by
-     * nocsif_usb_gadget_boot_reserve() from app_main, right after the BLE and I2S
-     * reserves, while memory is still pristine. Only claim it here if that earlier
-     * call was skipped, e.g. in safe mode. */
-    if (s_boot_reserve == NULL) {
+    /* A3: the entry reserve is claimed by nocsif_usb_gadget_boot_reserve() from app_main, right after the
+     * BLE + I2S reserves (pristine region). Claim it here only if that call was skipped (safe mode). */
+    if (s_boot_reserve == NULL && !nocsif_ltemode_active()) {   /* LTE Mode: not before it is needed (main.c) */
         nocsif_usb_gadget_boot_reserve();
     }
     /* Create the MSC storage now that the card is up (from nocsif_sdcard_init), so

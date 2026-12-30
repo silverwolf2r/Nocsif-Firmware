@@ -1,20 +1,16 @@
 /*
  * WiFi (on-SoC 2.4 GHz, station mode) worker implementation (M5-P1). See wifi.h.
  *
- * Architecture, mirroring nfc.cpp / ducky.c:
- *   - A dedicated worker task owns every blocking radio action. LVGL callbacks
- *     only ever post a command to the worker's queue and never touch the radio
- *     directly, so LVGL itself stays single-threaded and can't stall waiting on
- *     association.
- *   - esp_wifi's own event callbacks (STA_START, DISCONNECTED, SCAN_DONE,
- *     GOT_IP) run on the system event task; they publish state and drive a
- *     small connection state machine (connect-on-start, bounded reconnect,
- *     fail-fast on an auth failure).
- *   - Bring-up (esp_netif, the default event loop, esp_wifi_init/start) is lazy,
- *     happening on the first enable/scan request, and gated on
- *     nocsif_reliability_safe_mode(), so boot stays fast and any coexistence
- *     risk (WiFi buffers versus the display-flush DMA path) is confined to
- *     first use.
+ * Architecture (mirrors nfc.cpp / ducky.c):
+ *   - A dedicated worker task owns every blocking radio action. The LVGL callbacks only
+ *     post a command to the worker's queue (never touch the radio) so LVGL stays single-
+ *     threaded and can't stall on association.
+ *   - esp_wifi's own event callbacks (STA_START / DISCONNECTED / SCAN_DONE / GOT_IP) run on
+ *     the system event task; they publish state and drive the small connection state machine
+ *     (connect-on-start, bounded reconnect, fail-fast on an auth failure).
+ *   - Bring-up (esp_netif + default event loop + esp_wifi_init/start) is LAZY on the first
+ *     enable/scan request and gated on nocsif_radios_off(), so boot stays fast and
+ *     the coexistence risk (WiFi buffers vs the display-flush DMA path) is isolated to first use.
  *
  * Coexistence: WiFi/LWIP's dynamic buffers are routed into PSRAM
  * (CONFIG_SPIRAM_TRY_ALLOCATE_WIFI_LWIP=y in sdkconfig.defaults) so the radio
@@ -27,10 +23,11 @@
  * on the next enable and survives a reboot.
  */
 #include "wifi.h"
-#include "ble.h"            /* for nocsif_ble_request_release, to reclaim the radio from a persistent phone link */
-#include "coex.h"           /* for NOCSIF_DMA_CAPS and nocsif_int_dma_largest/_free, the shared internal-DMA gauge */
-#include <math.h>           /* for cos/sqrt, used by the section 4.6 P3 geo-stamp distance calculation */
-#include "freertos/idf_additions.h" /* for xTaskCreateWithCaps / vTaskDeleteWithCaps, the PSRAM lazy-worker stacks (Phase A3) */
+#include "hot.h"            /* NOCSIF_HOT: this file is -Os; the capture + mirror pixel loops stay -O2 */
+#include "ble.h"            /* nocsif_ble_request_release — reclaim the radio from a persistent phone link */
+#include "coex.h"           /* NOCSIF_DMA_CAPS + nocsif_int_dma_largest/_free — shared int-DMA gauge     */
+#include <math.h>           /* cos/sqrt — the §4.6 P3 geo-stamp distance                                  */
+#include "freertos/idf_additions.h" /* xTaskCreateWithCaps / vTaskDeleteWithCaps — PSRAM lazy-worker stacks (A3) */
 
 #include <stdio.h>
 #include <stdlib.h>   /* for atoi (companion /api/brightness|/api/volume), malloc/free, qsort/strtol (P4 file browser) */
@@ -61,6 +58,7 @@
 #include "esp_jpeg_enc.h"   /* §4.8a Companion mirror — software JPEG encoder (esp_new_jpeg) */
 
 #include "settings.h"       /* nocsif_settings_* (NVS creds) */
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"    /* nocsif_reliability_safe_mode */
 #include "sdcard.h"         /* nocsif_sdcard_lock/unlock (PCAP -> /sd) */
 #include "sdfs.h"           /* §4.8a P4 / §4.15: shared /sd jail + claim + listing rules */
@@ -1823,16 +1821,13 @@ static bool bring_up(void)
         return true;
     }
 
-    /* Coexistence init-order guard (RAM-BUDGET.md remake #3, C1). The BLE
-     * controller must claim its roughly 31.7 KB contiguous internal-DMA block
-     * from the pristine boot pool before esp_wifi_init fragments it — once
-     * released, a block this size can never be re-claimed after WiFi comes up
-     * (measured). So if Bluetooth is enabled and we're not in safe mode,
-     * nocsif_ble_boot_reserve must have already run. If it hasn't, the boot
-     * init order regressed (WiFi came up first), and Bluetooth will stay
-     * unavailable until reboot — a violation of constraint #1. Log this
-     * loudly rather than silently continuing. */
-    if (nocsif_ble_bt_enabled() && !nocsif_reliability_safe_mode() && !nocsif_ble_boot_reserve_ran()) {
+    /* COEXISTENCE INIT-ORDER GUARD (RAM-BUDGET.md remake #3, C1). The BLE controller must claim its
+     * ~31.7 KB contiguous int-DMA block from the pristine boot pool BEFORE esp_wifi_init fragments it —
+     * a released block can never be re-claimed once WiFi is up (measured). If Bluetooth is enabled and
+     * we are NOT in safe mode, nocsif_ble_boot_reserve MUST already have run. If it hasn't, the boot
+     * init order regressed (WiFi came up first) and Bluetooth will be unavailable until reboot — a
+     * constraint #1 violation. Log it LOUD; do not silently proceed. */
+    if (nocsif_ble_bt_enabled() && !nocsif_radios_off() && !nocsif_ble_boot_reserve_ran()) {
         ESP_LOGE(TAG, "COEX INIT-ORDER BUG: esp_wifi_init is about to run but nocsif_ble_boot_reserve "
                       "has NOT run — the BLE controller block will be unreclaimable and Bluetooth will "
                       "need a reboot. Call nocsif_ble_boot_reserve() BEFORE any WiFi bring-up (main.c).");
@@ -2524,7 +2519,7 @@ static bool pcap_frame_wanted(const uint8_t *d, int len, wifi_promiscuous_pkt_ty
     return false;
 }
 
-static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type)
+NOCSIF_HOT static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t type)
 {
     s_mon_total++;
     nocsif_wifi_pkt_kind_t k;
@@ -3363,7 +3358,7 @@ static void do_parse_on(void)
     if (s_parse_active) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!s_mon_active && !s_pending_monitor) {         /* capture is the source of frames: start it */
@@ -3771,7 +3766,7 @@ static void do_pcap_on(void)
     if (s_pcap_want) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!s_mon_active && !s_pending_monitor) {          /* capture is the frame source: start it */
@@ -3800,7 +3795,7 @@ static void do_pcap_stream_on(void)
         ESP_LOGW(TAG, "pcap: a capture session is already active; ignoring stream request");
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!s_mon_active && !s_pending_monitor) {          /* capture is the frame source: start it */
@@ -3984,7 +3979,7 @@ static void do_export_hc(void)
     if (s_hc_running) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     s_hc_running = true;
@@ -4086,7 +4081,7 @@ static void do_mgmt_tx_on(void)
     if (s_tx_active) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!s_tx_have_target) {
@@ -4287,7 +4282,7 @@ static void do_wep_on(const uint8_t bssid[6], int channel, int key_len, const ch
 {
     if (s_wep_active) return;
     if (s_wep_task != NULL) { ESP_LOGW(TAG, "wep: previous worker still exiting — retry"); return; }
-    if (nocsif_reliability_safe_mode()) { s_wep_state = NOCSIF_WEP_FAILED; return; }
+    if (nocsif_radios_off()) { s_wep_state = NOCSIF_WEP_FAILED; return; }
 
     memcpy(s_wep_bssid, bssid, 6);
     snprintf(s_wep_ssid, sizeof s_wep_ssid, "%s", ssid ? ssid : "");
@@ -4594,7 +4589,7 @@ static void do_beacon_on(void)
     if (s_bcn_active) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (beacon_enabled_count() <= 0) {                  /* nothing to advertise */
@@ -4774,7 +4769,7 @@ static esp_netif_t *ap_netif_acquire(void)
 
 static void do_ap_on(void)
 {
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!bring_up()) {
@@ -6040,9 +6035,9 @@ static bool mir_buf_alloc(mir_buf_t *m)
 
 typedef struct { uint16_t idx[64]; uint32_t prev, run; } nq_enc_t;
 
-static inline uint32_t nq_hash(uint32_t px) { return ((px >> 11) * 3u + ((px >> 5) & 63u) * 5u + (px & 31u) * 7u) & 63u; }
+NOCSIF_HOT static inline uint32_t nq_hash(uint32_t px) { return ((px >> 11) * 3u + ((px >> 5) & 63u) * 5u + (px & 31u) * 7u) & 63u; }
 
-static inline uint8_t *nq_put_run(uint8_t *o, uint32_t run)
+NOCSIF_HOT static inline uint8_t *nq_put_run(uint8_t *o, uint32_t run)
 {
     while (run >= 62) {
         const uint32_t n = run > 317 ? 317 : run;
@@ -6054,7 +6049,7 @@ static inline uint8_t *nq_put_run(uint8_t *o, uint32_t run)
 }
 
 /* Encode n pixels; at most 3 bytes per pixel are written. */
-static uint8_t *nq_row(nq_enc_t *st, const uint16_t *src, int n, uint8_t *o)
+NOCSIF_HOT static uint8_t *nq_row(nq_enc_t *st, const uint16_t *src, int n, uint8_t *o)
 {
     uint32_t prev = st->prev, run = st->run;
     for (int x = 0; x < n; x++) {
@@ -6089,7 +6084,7 @@ static uint8_t *nq_row(nq_enc_t *st, const uint16_t *src, int n, uint8_t *o)
  * only. Tiles that do not fit the buffer (only a noise-like whole screen can exceed it: 3 B/px worst case)
  * go to s_mir_carry and ride in the next frame — every frame is still a set of whole-pixel tiles, so a
  * partial one is valid to apply. On failure the buffer is left EMPTY and the caller forces a keyframe. */
-static bool mir_encode_nq(int bi, const uint8_t *fb, int fw, int fh, const uint32_t *tiles, bool key, uint32_t seq, uint32_t from)
+NOCSIF_HOT static bool mir_encode_nq(int bi, const uint8_t *fb, int fw, int fh, const uint32_t *tiles, bool key, uint32_t seq, uint32_t from)
 {
     mir_buf_t *m = &s_mb[bi];
     taskENTER_CRITICAL(&s_ws_mux);
@@ -6168,7 +6163,7 @@ static bool mir_encode_nq(int bi, const uint8_t *fb, int fw, int fh, const uint3
  * from the live buffer — a rare tear from an overlapping capture re-marks its tiles anyway. */
 /* Copy rows [r0, r0 + n) of the padded rect (x0, y0, w x h, padded width wp) from the live frame into dst
  * (row-major, wp pixels a row), replicating the last row / column into the MCU padding. */
-static void mir_fill_rows(uint8_t *dst, const uint8_t *fb, int fw, int x0, int w, int wp, int y0, int h, int r0, int n)
+NOCSIF_HOT static void mir_fill_rows(uint8_t *dst, const uint8_t *fb, int fw, int x0, int w, int wp, int y0, int h, int r0, int n)
 {
     for (int r = 0; r < n; r++) {
         const int y  = r0 + r;
@@ -6903,7 +6898,7 @@ static void companion_stop(void)
  * s_comp_active + a /ws client. */
 static void do_comp_remote_on(void)
 {
-    if (nocsif_reliability_safe_mode()) return;
+    if (nocsif_radios_off()) return;
     if (s_comp_remote || s_comp_active) { s_comp_remote = true; return; }   /* already serving */
     if (s_portal_active) return;                      /* the captive portal owns :80 for now */
     /* The surface costs ~4.7 KB of internal RAM (httpd ~2.9 KB, its URI table, the mirror task's TCB).
@@ -7189,7 +7184,7 @@ static void do_portal_on(void)
     if (s_portal_active) {
         return;
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         return;
     }
     if (!s_ap_active) {
@@ -8041,7 +8036,7 @@ esp_err_t nocsif_wifi_init(void)
     if (s_task != NULL) {
         return ESP_OK;          /* safe to call more than once */
     }
-    if (nocsif_reliability_safe_mode()) {
+    if (nocsif_radios_off()) {
         publish_status("off");
         publish_detail("WiFi disabled (safe mode).");
         ESP_LOGW(TAG, "safe mode — WiFi bring-up skipped");

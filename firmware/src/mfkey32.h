@@ -105,6 +105,12 @@ nocsif_mfkey_result_t nocsif_nested_solve(uint32_t uid,
  * watchdog-watched task (the solve is multi-second), or NULL off-device. */
 bool nocsif_nested_selftest(nocsif_mfkey_progress_cb progress, void *ctx);
 
+/* True when the PSRAM meet-in-the-middle recovery scratch (~5.8 MB, two half-tables) can be allocated
+ * right now; false when free PSRAM is below the floor. Both the self-test and every real recovery need
+ * it, so a false here means "free up memory and retry", not a broken solver. Always true on the host
+ * test build. */
+bool nocsif_mfkey_scratch_ready(void);
+
 #ifdef __cplusplus
 }
 #endif

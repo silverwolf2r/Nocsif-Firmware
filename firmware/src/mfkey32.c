@@ -159,6 +159,15 @@ static uint32_t mfkey_alloc_halves(uint32_t **odd, uint32_t **even) {
     }
     return 0;
 }
+
+/* Public: true when the recovery half-tables can be allocated in PSRAM right now. Lets the UI report an
+ * honest "free up memory" instead of surfacing NO_MEMORY as a bare solver FAIL (the self-test and every
+ * real recovery need this same ~5.8 MB scratch). */
+bool nocsif_mfkey_scratch_ready(void) { return mfkey_pick_half_cap() != 0; }
+#endif
+
+#ifdef MFKEY_HOST_TEST
+bool nocsif_mfkey_scratch_ready(void) { return true; }
 #endif
 
 static inline uint32_t *table_lim(uint32_t *base) {

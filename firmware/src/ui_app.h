@@ -81,6 +81,9 @@ lv_obj_t *nocsif_app_open(const nocsif_app_desc_t *desc, void *arg);
 /* Set a label's text only if it changed (any label write repaints under full_refresh). NULL-safe. */
 void      nocsif_app_label_set(lv_obj_t *label, const char *text);
 
+/* A short message over the screen for about two seconds. ui.c's nocsif_toast. */
+void      nocsif_app_toast(const char *msg);
+
 /* One full-width tappable action row: [name .......... accessory]. *out_acc (if non-NULL) receives the
  * accessory label. cb/ud = LV_EVENT_CLICKED handler (NULL = not clickable). ui.c's wifi_menu_row. */
 lv_obj_t *nocsif_app_action_row(lv_obj_t *parent, const char *name, lv_color_t name_col,

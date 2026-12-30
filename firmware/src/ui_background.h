@@ -64,8 +64,11 @@ typedef enum {
     NOCSIF_WP_COUNT,
 } nocsif_wallpaper_t;
 
-int         nocsif_ui_background_style(void);          /* the currently active wallpaper style */
-void        nocsif_ui_background_set_style(int style); /* changes the active style, persists it, and repaints */
+/* The painted wallpaper: B, G, R pixels of the whole panel, *stride bytes a row; NULL if there is none. */
+const uint8_t *nocsif_ui_background_pixels(uint32_t *stride);
+
+int         nocsif_ui_background_style(void);          /* the active wallpaper */
+void        nocsif_ui_background_set_style(int style); /* select + persist + repaint */
 const char *nocsif_ui_background_style_name(int style);
 
 /* Per-wallpaper settings — EACH style keeps its own "star" (accent-tinted marks) colour, its own layer

@@ -464,6 +464,37 @@ class RfalRfST25R3916Class : public RfalRfClass {
      * txBits/flags are the {at} reply's. Call once per nonce exchange, after our nonce TX has clocked out
      * (rfalIsTransceiveInRx() true) and before the reader's {nr}{ar} lands. Bare-metal; fast mode only. */
     void rfalEmuPreArmAtReply(uint16_t txBits, uint32_t flags);
+    /* W5-E4 — fixed-nonce fast reply. rfalMf1EmuArmNonce() (call once at selection, off the FDT path)
+     * stashes the pre-derived cleartext nonce, re-asserts the FDT-listen grid and pre-sets the nonce's TX
+     * parity + NUM_TX_BYTES. The listen worker's ACTIVE_A RXE handler then fires it (CLEAR_FIFO+WriteFifo+
+     * TRANSMIT) the instant it reads the AUTH frame, so the reply beats the ~86.4us grid. rfalMf1EmuNonceFired
+     * tells the responder the nonce already went out (and rfalMf1EmuNonceTxUs when), so it skips the nonce
+     * transceive and calls rfalMf1EmuRecvAfterNonce() to wait TXE + receive {nr}{ar} (with the {at} pre-arm
+     * hook). rfalMf1EmuDisarmNonce() at session end. Bare-metal fire; the caller holds fast mode. */
+    void rfalMf1EmuArmNonce(const uint8_t *nt, uint8_t nbytes, uint32_t flags, uint32_t fdtListen);
+    void rfalMf1EmuDisarmNonce(void);
+    bool rfalMf1EmuNonceFired(void);
+    int64_t rfalMf1EmuNonceTxUs(void);
+    ReturnCode rfalMf1EmuRecvAfterNonce(uint8_t *rxBuf, uint16_t rxBufBits, uint16_t *rxRcvdBits,
+                                        uint32_t flags, uint32_t fwt, uint16_t preArmTxBits, uint32_t preArmFlags);
+    /* W5-E5 — esp_timer us at which the {nr}{ar} RX completed in the recv spin (true FDT reference for the
+     * {at} turnaround; see the static's note). Diagnostic; valid right after rfalMf1EmuRecvAfterNonce(). */
+    int64_t rfalMf1EmuNrArRxDoneUs(void);
+    /* W5-F — Flipper-method {at} reply. Instead of loading the FIFO and letting the chip's MRT place the
+     * edge (which the crypto+arm push past the 86.4us grid), put the chip in TRANSPARENT_MODE and drive the
+     * load modulation directly: play the encrypted {at} data+parity as the ISO14443A subcarrier waveform on
+     * MOSI via the RMT peripheral (nocsif_iso14443a_rmt), then UNMASK_RECEIVE_DATA and receive the follow-up
+     * frame via the proven RX FSM (entered at RX_IDLE — no chip TX happened). Faithful port of Flipper's
+     * furi_hal_nfc_iso14443a_listener_tx_custom_parity. tTxIssuedUs = esp_timer at the waveform start. */
+    ReturnCode rfalMf1EmuTransparentReply(const uint8_t *data, const uint8_t *parity, uint8_t nbytes,
+                                          uint8_t *rxBuf, uint16_t rxBufBits, uint16_t *rxRcvdBits,
+                                          uint32_t flags, uint32_t fwt, int64_t *tTxIssuedUs,
+                                          bool readGate = false, bool preArmed = false);
+    /* W5-F — select the Classic-emu {at} reply path: mode 0 = FIFO fast reply (rfalMf1EmuFastReply, proven),
+     * mode 1 = Flipper transparent-mode + RMT waveform. On mode 1 the RMT channel is created (idempotent) on
+     * mosiGpio; it falls back to the FIFO path if that fails. Call at emu session start (off the FDT path). */
+    void rfalMf1EmuSetAtMode(int mode, int mosiGpio, int sckGpio);
+    int  rfalMf1EmuGetAtMode(void);
     bool rfalIsExtFieldOn(void);
     ReturnCode rfalListenStart(uint32_t lmMask, const rfalLmConfPA *confA, const rfalLmConfPB *confB, const rfalLmConfPF *confF, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *rxLen);
     ReturnCode rfalListenSleepStart(rfalLmState sleepSt, uint8_t *rxBuf, uint16_t rxBufLen, uint16_t *rxLen);

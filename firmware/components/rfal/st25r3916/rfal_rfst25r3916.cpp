@@ -39,6 +39,9 @@
 
 #include "esp_timer.h"   /* W5-E2d: on-air turnaround timestamp for the bare-metal {at} reply */
 #include "esp_cpu.h"     /* W5-E2d: esp_cpu_get_cycle_count — FDT-window tight-spin budget      */
+#include "esp_attr.h"    /* IRAM_ATTR: keep the transparent {at} reply's TX-command prefix warm in IRAM */
+#include "esp_log.h"
+#include "nocsif_iso14443a_rmt.h"  /* W5-F: Flipper transparent-mode {at} load-modulation waveform on RMT */
 
 /*******************************************************************************/
 RfalRfST25R3916Class::RfalRfST25R3916Class(SPIClass *spi, int cs_pin, int int_pin, uint32_t spi_speed)
@@ -1125,6 +1128,102 @@ void RfalRfST25R3916Class::rfalErrorHandling(void)
  * replies can skip the parity-RMW burst. Bracketed tightly around a Classic emu session. */
 static bool s_emuParityHold = false;
 
+/* W5-E4 — fixed-nonce fast reply. Armed once per Classic emu session at selection (ACTIVE_A), fired
+ * inside the listen worker's ACTIVE_A RXE handler the instant the AUTH frame is read off the FIFO —
+ * i.e. BEFORE the ~87us worker-dispatch and ~44us crypto that otherwise push the nonce past the
+ * ~86.4us ISO14443-3A FDT grid (measured at a real door: resp_min 138us, served=0). The nonce is
+ * cleartext + block-independent (kEmuFixedNt), so it needs nothing from the AUTH frame; the chip's
+ * FDT-listen timer (rfalSetFDTListen) hardware-places the reply edge once TRANSMIT is issued in time.
+ * Only the responder arms this; every other listen/reader/self-test path leaves it false => no-op. */
+static bool     s_emuNonceArmed = false;
+static bool     s_emuNonceFired = false;
+static uint8_t  s_emuNonceBuf[16];
+static uint8_t  s_emuNonceLen  = 0U;
+static int64_t  s_emuNonceTxUs = 0;
+/* W5-E5 — the instant the responder's {nr}{ar} RX completes inside the recv spin (one worker pass from the
+ * hardware RXE edge). This is the TRUE FDT reference for the {at} turnaround (the reader times the 86.4 us
+ * from the end of {nr}{ar} on-air); emuAuth's tNrAr is set only after the recv call returns, so it omits the
+ * worker->emuAuth dispatch. atLatReal = {at}-on-air - this; dispatch gap = tNrAr - this. Diagnostic only. */
+static int64_t  s_emuNrArRxDoneUs = 0;
+/* One-shot idle hook: when set, the transparent reply calls it ONCE right after it re-arms RX for the
+ * follow-up frame and BEFORE it starts polling for that frame. rfal_mf1 registers it on the {at} reply
+ * so the READ reply is pre-built during the long idle before the reader's READ command arrives — moving
+ * the whole cipher+waveform build off the READ reply's FDT path. The hook runs with the pad on SPI (RX
+ * armed in hardware), so it must only build+arm (prebuild), never route the pad or fire. Auto-cleared. */
+typedef void (*nocsif_emu_idle_hook_t)(void);
+static nocsif_emu_idle_hook_t s_emuIdleHook = NULL;
+extern "C" void nocsif_emu_set_idle_hook(nocsif_emu_idle_hook_t cb) { s_emuIdleHook = cb; }
+/* W5-G: FDT gate for the transparent {at} — spin-exit target in us since the {nr}{ar} RX-done edge.
+ * Our fast compute reaches the fire point ~70 us after RX-done (~14 us before the 1172/fc = 86.4 us
+ * PICC frame-delay grid the reader anchors its bit clock to), so an ungated {at} lands off-grid-early
+ * and is dropped (follow:0). Hold until this target, then fire; the on-air SOF lands ~3 us later
+ * (transparent-enter + RMT start), i.e. near 86.4 us at the default. Runtime-tunable via the bridge
+ * `atgate` command so the grid point can be swept (1172/fc vs 1236/fc) across taps without reflashing. */
+static int64_t  s_atFdtGateUs = 84;
+/* W5-G3 grid-phase sweep: at ~93 us the {at} is at the transport floor (compute 50 + prep 26 + cmd 3 +
+ * disp 3; see atseg), so it can't be shaved under 86.4. But the reader samples on a 128/fc = 9.44 us grid
+ * aligned to its last TX bit — at 93 us we may land BETWEEN slots and get dropped on PHASE, not lateness.
+ * The fire is jitter-free, so we can PLACE the SOF on a slot. One door tap = ~200 auth attempts, so sweep
+ * the gate across a full grid period WITHIN one tap: each reply uses gateUs = lo + (idx % span), and when
+ * a reply gets a CLEAN follow (reader accepted {at}), latch the winning gate. Read back via `atsweep`.  */
+static bool     s_atGateSweepOn  = false;
+static int      s_atGateSweepLo  = 90;    /* us: low end (<= the ~93 us work floor collapses to the floor) */
+static int      s_atGateSweepHi  = 104;   /* us: high end (lo..hi should span >= one 9.44 us grid period) */
+static uint32_t s_atGateSweepIdx = 0;     /* advances per transparent reply                                */
+static int      s_atGateThisUs   = 0;     /* gate used by the last reply                                   */
+static int      s_atGateWonUs    = -1;    /* gate of the most recent clean follow (-1 = none yet)          */
+static int      s_atGateWonLoUs  = -1;    /* min/max gate that produced a clean follow = the accept window */
+static int      s_atGateWonHiUs  = -1;
+static uint32_t s_atGateWonCount = 0;     /* how many reachedFollow (fBits>0) events across the sweep      */
+/* W5-G4 diagnostic (decode NAK-restart vs truncated-accept): the sweep now latches on reachedFollow
+ * (*rxRcvdBits>0 == the firmware's own accept rule), NOT the stricter err==ERR_NONE, so wonLo/wonHi =
+ * the placement range where the reader ANSWERED at all. Plus fBits/fErr of the latch and the follow
+ * timing relative to our fire, to tell "caught only a tail" (cold RX re-arm, scenario C) from a
+ * genuinely short frame. All read-only; no change to the {at} waveform. */
+static int      s_atGateWonFBits = -1;    /* *rxRcvdBits at the most-recent reachedFollow latch           */
+static int      s_atGateWonFErr  = 0;     /* err code at that latch                                       */
+static int      s_atLastFBits    = -1;    /* *rxRcvdBits of the LAST reply (any, not just a won)          */
+static int      s_atLastFErr     = 0;     /* err of the last reply                                        */
+static int64_t  s_atFireUs       = 0;     /* esp_timer at fire (== tTx)                                   */
+static int64_t  s_atRearmUs      = 0;     /* esp_timer when the follow RX is armed (after UNMASK+clear)   */
+static int64_t  s_atRxDoneUs     = 0;     /* esp_timer when the follow RX completed                       */
+/* W5-G4 multi-frame capture (bridge `atcap`): the reject vs accept+missed-READ split is TIMING, not the
+ * frame value — a 4-byte READ is 36 bits (4 bits in the last byte) so it ALSO returns ERR_INCOMPLETE_BYTE,
+ * exactly like a 7-bit re-poll. So capture the SEQUENCE of follow frames after one fire: a ~36-bit frame
+ * BEFORE a 7-bit short-frame re-poll => the reader sent a READ ({at} accepted) and our cold RX re-arm (not
+ * the timing) is the wall; only-ever a late 7-bit short frame => true reject. Each slot records the bit
+ * count, err, and RX-done us RELATIVE TO FIRE (derive RXS = doneUs - bits*128/13.56). Gated so the normal/
+ * sweep path is byte-for-byte unchanged; the capture loop uses its own scratch buffer so the first follow
+ * handed back to emuAuth (and its raw bytes for `atfollow`) is preserved. We do NOT serve, so even a
+ * genuine accept re-polls after the reader's read-response timeout. */
+#define NOCSIF_ATCAP_MAX 6
+static bool     s_atCapOn        = false;
+static int      s_atCapN         = 0;     /* frames captured in the last reply                            */
+static int      s_atCapBits  [NOCSIF_ATCAP_MAX] = {0};
+static int      s_atCapErr   [NOCSIF_ATCAP_MAX] = {0};
+static int      s_atCapDoneUs[NOCSIF_ATCAP_MAX] = {0};  /* RX-done - fire, us, per frame                   */
+/* W5-G phase 2: the encrypted READ reply (and the non-transparent {at} FIFO path) also fire their TRANSMIT
+ * with no FDT delay, so they land off-grid-early even once {at} is accepted (served:0 while follow>0).
+ * s_emuLastRxDoneUs tracks the latest emu RX-done edge (stamped at every emu RX completion) so each FIFO
+ * reply gates off the frame it answers; s_readFdtGateUs is that path's grid target (us since that edge),
+ * runtime-tunable via the bridge `rgate` command. Default 88: aims the FIFO on-air near the ~91 us grid
+ * the reader accepted our {at} on, allowing for the FIFO path's lower arm latency vs the transparent RMT.
+ * Sweep toward served>0 across taps without reflashing. */
+static int64_t  s_emuLastRxDoneUs = 0;
+static int64_t  s_readFdtGateUs   = 88;
+
+/* W5-F — Classic-emu {at} reply path selector: 0 = FIFO fast reply (software FDT gate), 1 = Flipper
+ * transparent-mode + RMT, 2 = FIFO + chip-FDT hardware edge placement (nonce mechanism).
+ * Set off the FDT path by rfalMf1EmuSetAtMode(); the {at} fast path in rfal_mf1.cpp reads it. */
+static int      s_emuAtMode = 1;   /* default: Flipper transparent-mode waveform (copy-Flipper) */
+
+/* W5-H — chip-FDT {at} (s_emuAtMode==2): MASK_RX_TIMER value in 64/fc steps, re-armed at the {nr}{ar}
+ * RX-done edge so the chip HARDWARE-holds the {at} TRANSMIT to the PICC FDT grid, as it does the nonce,
+ * instead of a software spin. 0x0E = conv1fcTo64fc(1172 - (MRT_ADJ 64 + A_ADJ 212)) = 896/64, aiming the
+ * on-air SOF near 1172/fc = 86.4us. Runtime-tunable via the bridge `atmrt` command so the hardware grid
+ * point can be swept across door taps without reflashing (lower = earlier edge). */
+static uint8_t  s_emuAtMrtReg = 0x0EU;
+
 void RfalRfST25R3916Class::rfalCleanupTransceive(void)
 {
   /*******************************************************************************/
@@ -1286,6 +1385,20 @@ inline void nocsifBmFramedXfer(SPIClass *spi, int cs, uint8_t *buf, size_t n)
  * by rfalMf1EmuLastArm(). Diagnostic only — no functional effect on the reply. */
 static uint32_t s_emuArmTs[7];
 
+/* W5-F3 segment probe: raw CPU-cycle stamps bracketing the transparent {at} reply's post-cipher window,
+ * so the stable ~19 us that the per-op inspection can't account for (transparent cmd vs prepare tail vs
+ * the FDT gate/stamp) can be split under a real reader. Four stamps: [0] entry, [1] after the transparent
+ * command burst, [2] after prepare() (build+load+int-ops+pad route), [3] after the gate (== TX fire).
+ * Read back off the hot path by nocsif_emu_at_seg_us(). Diagnostic only — no effect on the reply. */
+static uint32_t s_atSeg[4];
+
+extern "C" void nocsif_emu_at_seg_us(unsigned *cmd_us, unsigned *prep_us, unsigned *gate_us)
+{
+    if (cmd_us)  { *cmd_us  = (s_atSeg[1] - s_atSeg[0]) / 240u; }   /* transparent-mode command burst */
+    if (prep_us) { *prep_us = (s_atSeg[2] - s_atSeg[1]) / 240u; }   /* prepare(): build+load+int+pad    */
+    if (gate_us) { *gate_us = (s_atSeg[3] - s_atSeg[2]) / 240u; }   /* FDT gate spin + tTx stamp        */
+}
+
 /*******************************************************************************/
 /* W5-E2d — see rfal_rfst25r3916.h. Bare-metal minimal arm for the second FDT-critical card reply. */
 ReturnCode RfalRfST25R3916Class::rfalMf1EmuFastReply(const uint8_t *txBuf, uint16_t txBits,
@@ -1397,6 +1510,22 @@ ReturnCode RfalRfST25R3916Class::rfalMf1EmuFastReply(const uint8_t *txBuf, uint1
   }
   s_emuArmTs[5] = esp_cpu_get_cycle_count();
 
+  /* W5-G phase 2 FDT gate (READ reply / non-transparent {at} FIFO path): like the transparent {at}, this
+   * FIFO path issues TRANSMIT with no delay, so the reply lands off-grid-early like the ungated {at} did
+   * (served:0 while follow>0). Hold (pure busy-wait, no SPI/logging) until the turnaround from the frame
+   * being answered (latest RX-done edge) reaches the grid, then fire. Each reply in a multi-READ exchange
+   * gates off its own command. FIFO is pre-loaded above, so only the 1-byte TRANSMIT follows. Only ever
+   * delays; if compute already overran, fires at once. */
+  /* W5-H chip-FDT {at} (at-mode 2, preArmed only): the MRT re-armed at the {nr}{ar} RX-done edge now
+   * HARDWARE-holds this TRANSMIT to the grid, so DON'T software-spin — fire as soon as the FIFO is loaded
+   * and let the chip place the edge (a spin here would push the fire past the MRT window and defeat the
+   * hold). The READ reply (not preArmed) has no re-armed MRT, so it keeps its software gate. */
+  const bool chipFdtAt = (s_emuAtMode == 2 && preArmed);
+  if (!chipFdtAt && (s_emuLastRxDoneUs > 0)) {
+    const int64_t fireAt = s_emuLastRxDoneUs + s_readFdtGateUs;
+    while (esp_timer_get_time() < fireAt) { /* spin to grid */ }
+  }
+
   /* --- fire (manual CRC: the frame carries no CRC, matching CRC_TX_MANUAL). Raw, then timestamp the
    * instant the TRANSMIT command byte has clocked out — the true {at} on-air turnaround point. --- */
   {
@@ -1422,6 +1551,7 @@ ReturnCode RfalRfST25R3916Class::rfalMf1EmuFastReply(const uint8_t *txBuf, uint1
     rfalWorker();
     err = rfalGetTransceiveStatus();
     if (err != ERR_BUSY) {
+      s_emuLastRxDoneUs = esp_timer_get_time();   /* W5-G: RX-done edge for the next READ reply's gate */
       return err;
     }
   } while ((esp_cpu_get_cycle_count() - t0) < budget);
@@ -1495,6 +1625,448 @@ void RfalRfST25R3916Class::rfalEmuPreArmAtReply(uint16_t txBits, uint32_t flags)
                     (uint8_t)((txBits >> 8) & 0xFFU),
                     (uint8_t)(txBits & 0xFFU) };
   nocsifBmFramedXfer(dev_spi, cs_pin, nb, 3U);
+}
+
+/*******************************************************************************/
+/* W5-E4 — arm the fixed-nonce fast reply for a Classic emu session. Called once at selection (ACTIVE_A),
+ * in the reader's select->AUTH gap (off the FDT-critical path): stashes the pre-derived cleartext nonce,
+ * re-asserts the FDT-listen grid, and pre-sets the nonce's TX parity (auto) + NUM_TX_BYTES so the worker
+ * fire is only CLEAR_FIFO + WriteFifo + TRANSMIT. Uses the standard driver register ops (not bare-metal):
+ * off the hot path, and keeping the IRQ cache consistent matters more than the few us here. */
+void RfalRfST25R3916Class::rfalMf1EmuArmNonce(const uint8_t *nt, uint8_t nbytes, uint32_t flags, uint32_t fdtListen)
+{
+  if ((nt == NULL) || (nbytes == 0U) || (nbytes > (uint8_t)sizeof(s_emuNonceBuf))) {
+    return;
+  }
+  (void)memcpy(s_emuNonceBuf, nt, nbytes);
+  s_emuNonceLen   = nbytes;
+  s_emuNonceFired = false;
+  s_emuNonceTxUs  = 0;
+
+  /* FDT-listen grid (the chip hardware-times the reply edge to ~86.4us). */
+  rfalSetFDTListen(fdtListen);
+
+  /* Force AUTO parity BOTH ways here — NOT kFlagsNonceTx's PAR_RX_KEEP. This runs BEFORE the reader's
+   * AUTH frame is received, and the listen worker reads that frame with auto RX parity + CRC strip; a
+   * kept-parity RX (no_rx_par=1) would mis-frame the AUTH (9 bits/byte, no CRC removal) and the worker's
+   * CRC check would reject it — no dataFlag, nonce never fires. The cleartext nonce TX is auto parity
+   * too (no_tx_par=0). The {nr}{ar} RX-keep + {at} manual-TX parity are set LATER by rfalEmuPreArmAtReply
+   * (kFlagsEncTx), in the RX gap after our nonce has clocked out. flags is accepted for symmetry but only
+   * its nfc_f0 (NFCIP1) bit is honored — always off for MIFARE. */
+  (void)flags;
+  uint8_t nfcReg = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par_off |
+                             ST25R3916_REG_ISO14443A_NFC_no_rx_par_off |
+                             ST25R3916_REG_ISO14443A_NFC_nfc_f0_off);
+  if ((flags & (uint32_t)RFAL_TXRX_FLAGS_NFCIP1_ON) != 0U) { nfcReg |= ST25R3916_REG_ISO14443A_NFC_nfc_f0; }
+  const uint8_t mask = (uint8_t)(ST25R3916_REG_ISO14443A_NFC_no_tx_par |
+                                 ST25R3916_REG_ISO14443A_NFC_no_rx_par |
+                                 ST25R3916_REG_ISO14443A_NFC_nfc_f0);
+  st25r3916ChangeRegisterBits(ST25R3916_REG_ISO14443A_NFC, mask, nfcReg);
+
+  /* NUM_TX_BYTES = nbytes*8 bits (the cleartext nonce is byte-aligned, chip appends parity). */
+  st25r3916SetNumTxBits((uint16_t)rfalConvBytesToBits(nbytes));
+
+  s_emuNonceArmed = true;
+}
+
+/*******************************************************************************/
+void RfalRfST25R3916Class::rfalMf1EmuDisarmNonce(void)
+{
+  s_emuNonceArmed = false;
+  s_emuNonceFired = false;
+}
+
+/*******************************************************************************/
+bool RfalRfST25R3916Class::rfalMf1EmuNonceFired(void) { return s_emuNonceFired; }
+
+/*******************************************************************************/
+int64_t RfalRfST25R3916Class::rfalMf1EmuNonceTxUs(void) { return s_emuNonceTxUs; }
+
+/*******************************************************************************/
+/* W5-E4 — after the listen worker has fired the pre-armed fixed nonce (TRANSMIT already issued, so it is
+ * NOT re-issued here), wait our TXE and receive the reader's {nr}{ar} via the proven RX FSM. Mirrors the
+ * tail of rfalMf1EmuFastReply() plus the {at} pre-arm hook that the nonce transceiveBits() path runs:
+ * once our nonce TX has clocked out and the FSM is in RX (rfalIsTransceiveInRx), stage the {at} reply's
+ * parity + NUM_TX in the idle gap so the subsequent {at} fast reply (preArmed) skips both FDT bursts. */
+ReturnCode RfalRfST25R3916Class::rfalMf1EmuRecvAfterNonce(uint8_t *rxBuf, uint16_t rxBufBits,
+                                                          uint16_t *rxRcvdBits, uint32_t flags, uint32_t fwt,
+                                                          uint16_t preArmTxBits, uint32_t preArmFlags)
+{
+  gRFAL.TxRx.ctx.txBuf     = s_emuNonceBuf;
+  gRFAL.TxRx.ctx.txBufLen  = (uint16_t)rfalConvBytesToBits(s_emuNonceLen);
+  gRFAL.TxRx.ctx.rxBuf     = rxBuf;
+  gRFAL.TxRx.ctx.rxBufLen  = rxBufBits;
+  gRFAL.TxRx.ctx.rxRcvdLen = rxRcvdBits;
+  gRFAL.TxRx.ctx.flags     = flags;
+  gRFAL.TxRx.ctx.fwt       = fwt;
+  if (rxRcvdBits != NULL) { *rxRcvdBits = 0U; }
+
+  rfalFIFOStatusClear();
+  gRFAL.fifo.expWL        = RFAL_FIFO_OUT_WL;
+  gRFAL.fifo.bytesTotal   = s_emuNonceLen;
+  gRFAL.fifo.bytesWritten = s_emuNonceLen;   /* nonce already fully in the FIFO + transmitted by the worker */
+
+  gRFAL.state       = RFAL_STATE_TXRX;
+  gRFAL.TxRx.state  = RFAL_TXRX_STATE_TX_WAIT_TXE;
+  gRFAL.TxRx.status = ERR_BUSY;
+
+  const uint32_t t0     = esp_cpu_get_cycle_count();
+  const uint32_t budget = 240U * 12000U;   /* ~12 ms @ 240 MHz — same bound as the responder's fast spin */
+  bool           preArmed = (preArmTxBits == 0U);   /* skip the hook if the caller does not want it */
+  ReturnCode     err      = ERR_BUSY;
+  do {
+    rfalWorker();
+    if (!preArmed && rfalIsTransceiveInRx()) {
+      rfalEmuPreArmAtReply(preArmTxBits, preArmFlags);
+      preArmed = true;
+    }
+    err = rfalGetTransceiveStatus();
+    if (err != ERR_BUSY) {
+      /* W5-E5: stamp the {nr}{ar} RX-done instant (true FDT reference for the {at} turnaround) before the
+       * return unwinds back to emuAuth, which only times from after this call. */
+      s_emuNrArRxDoneUs = esp_timer_get_time();
+      /* W5-H chip-FDT {at} (at-mode 2): re-arm the listen FDT timer anchored at THIS {nr}{ar} RX-end — before
+       * the ~54us {at} crypto that emuAuth runs after we return — so the chip HARDWARE-holds the {at}
+       * TRANSMIT to the PICC FDT grid, exactly as it does the nonce. The nonce's own TX consumed the gate
+       * the listen setup armed, and the minimal fast-reply path never re-establishes it, so an un-re-armed
+       * {at} fires at SW latency (off-grid). CLEAR_FIFO in the reply never halts the MRT (see :1370), so the
+       * arm survives to the fire. Two standard register writes (~6us) fit the FDT window with the crypto. */
+      if (s_emuAtMode == 2) {
+        st25r3916ClrRegisterBits(ST25R3916_REG_TIMER_EMV_CONTROL, ST25R3916_REG_TIMER_EMV_CONTROL_mrt_step);
+        st25r3916WriteRegister(ST25R3916_REG_MASK_RX_TIMER, s_emuAtMrtReg);
+      }
+      return err;
+    }
+  } while ((esp_cpu_get_cycle_count() - t0) < budget);
+  return ERR_TIMEOUT;
+}
+
+/*******************************************************************************/
+int64_t RfalRfST25R3916Class::rfalMf1EmuNrArRxDoneUs(void) { return s_emuNrArRxDoneUs; }
+
+/* W5-G: runtime-tunable FDT gate for the transparent {at} (bridge `atgate`). C-callable so bridge.c
+ * can sweep the grid point without reflashing. Clamped to a sane PICC-FDT window. */
+extern "C" void nocsif_emu_at_gate_set(int us) {
+  if (us < 0)   { us = 0; }
+  if (us > 200) { us = 200; }
+  s_atFdtGateUs = (int64_t)us;
+}
+extern "C" int nocsif_emu_at_gate_get(void) { return (int)s_atFdtGateUs; }
+
+/* W5-G3: the grid-phase sweep (bridge `atsweep`). on!=0 enables; lo/hi (<0 = keep) set the us window
+ * swept per reply. Enabling/re-ranging resets the won-latch so each door tap starts a fresh search. */
+extern "C" void nocsif_emu_at_gate_sweep_set(int on, int lo, int hi) {
+  if (lo >= 0) { s_atGateSweepLo = (lo > 200) ? 200 : lo; }   /* <0 = keep current */
+  if (hi >= 0) { s_atGateSweepHi = (hi > 200) ? 200 : hi; }
+  s_atGateSweepOn  = (on != 0);
+  s_atGateSweepIdx = 0;
+  s_atGateWonUs = s_atGateWonLoUs = s_atGateWonHiUs = -1;
+  s_atGateWonCount = 0;
+  s_atGateWonFBits = s_atLastFBits = -1;
+  s_atGateWonFErr  = s_atLastFErr  = 0;
+}
+extern "C" void nocsif_emu_at_gate_sweep_get(int *on, int *lo, int *hi, int *won,
+                                             int *wonLo, int *wonHi, unsigned *wonCount, int *thisUs) {
+  if (on)       { *on       = s_atGateSweepOn ? 1 : 0; }
+  if (lo)       { *lo       = s_atGateSweepLo; }
+  if (hi)       { *hi       = s_atGateSweepHi; }
+  if (won)      { *won      = s_atGateWonUs; }
+  if (wonLo)    { *wonLo    = s_atGateWonLoUs; }
+  if (wonHi)    { *wonHi    = s_atGateWonHiUs; }
+  if (wonCount) { *wonCount = s_atGateWonCount; }
+  if (thisUs)   { *thisUs   = s_atGateThisUs; }
+}
+/* W5-G4 follow diagnostic: per-placement follow bits/err (reachedFollow latch) + the follow timing
+ * relative to our fire. rearmUs = (RX-armed - fire): must be < the reader's follow FDT or a very-early
+ * follow is truncated. rxDoneUs = (RX-done - fire) = the full follow turnaround. All us. */
+extern "C" void nocsif_emu_at_diag_get(int *lastFBits, int *lastFErr, int *wonFBits, int *wonFErr,
+                                       int *rearmUs, int *rxDoneUs) {
+  if (lastFBits) { *lastFBits = s_atLastFBits; }
+  if (lastFErr)  { *lastFErr  = s_atLastFErr; }
+  if (wonFBits)  { *wonFBits  = s_atGateWonFBits; }
+  if (wonFErr)   { *wonFErr   = s_atGateWonFErr; }
+  if (rearmUs)   { *rearmUs   = (s_atFireUs > 0) ? (int)(s_atRearmUs  - s_atFireUs) : -1; }
+  if (rxDoneUs)  { *rxDoneUs  = (s_atFireUs > 0) ? (int)(s_atRxDoneUs - s_atFireUs) : -1; }
+}
+/* W5-G4 multi-frame capture (bridge `atcap`). on!=0 arms the per-reply sequence capture; off reverts to a
+ * single follow receive (normal/sweep). get copies up to maxN frames: bits[i]/errs[i]/doneUs[i] (RX-done
+ * - fire, us). Derive each frame's RXS = doneUs[i] - bits[i]*128/13.56; a ~36-bit frame before a 7-bit one
+ * => READ-then-repoll (accepted); only a lone late 7-bit frame => reject. */
+extern "C" void nocsif_emu_at_cap_set(int on) {
+  s_atCapOn = (on != 0);
+  s_atCapN  = 0;
+}
+extern "C" int nocsif_emu_at_cap_get(int *on, int *bits, int *errs, int *doneUs, int maxN) {
+  if (on) { *on = s_atCapOn ? 1 : 0; }
+  int n = s_atCapN;
+  if (n > NOCSIF_ATCAP_MAX) { n = NOCSIF_ATCAP_MAX; }
+  if (n > maxN) { n = maxN; }
+  for (int i = 0; i < n; i++) {
+    if (bits)   { bits[i]   = s_atCapBits[i]; }
+    if (errs)   { errs[i]   = s_atCapErr[i]; }
+    if (doneUs) { doneUs[i] = s_atCapDoneUs[i]; }
+  }
+  return n;
+}
+
+/* W5-G phase 2: runtime-tunable FDT gate for the FIFO READ reply (bridge `rgate`). */
+extern "C" void nocsif_emu_read_gate_set(int us) {
+  if (us < 0)   { us = 0; }
+  if (us > 200) { us = 200; }
+  s_readFdtGateUs = (int64_t)us;
+}
+extern "C" int nocsif_emu_read_gate_get(void) { return (int)s_readFdtGateUs; }
+
+/* W5-H: get/set the chip-FDT {at} MASK_RX_TIMER (64/fc steps, at-mode 2) so the HARDWARE-placed {at} edge
+ * can be swept onto the grid across door taps without reflashing (bridge `atmrt`). Clamped 1..255. */
+extern "C" void nocsif_emu_at_mrt_set(int reg) {
+  if (reg < 1)      { reg = 1; }
+  if (reg > 0xFF)   { reg = 0xFF; }
+  s_emuAtMrtReg = (uint8_t)reg;
+}
+extern "C" int nocsif_emu_at_mrt_get(void) { return (int)s_emuAtMrtReg; }
+
+/* W5-F3: get/set the bare-metal deterministic {at} fire (bench `atfire`). 1 = bare-metal register
+ * tx_start (jitter-free, loads the waveform before the grid, fires in sub-us at the edge); 0 = the IDF
+ * rmt_transmit dispatch fallback. No effect when the bare-metal path isn't available (reports via
+ * nocsif_emu_at_fire_available). Applies to the next {at} (at-mode 1 / RMT transport). */
+extern "C" void nocsif_emu_at_fire_set(int bare) { nocsif_iso14443a_rmt_set_baremetal(bare != 0); }
+extern "C" int  nocsif_emu_at_fire_get(void) { return nocsif_iso14443a_rmt_get_baremetal() ? 1 : 0; }
+extern "C" int  nocsif_emu_at_fire_available(void) { return nocsif_iso14443a_rmt_baremetal_available() ? 1 : 0; }
+
+/* W5-F3 bench diagnostic (`attime`): split the reader-independent {at} transport cost — the waveform
+ * build vs the RMTMEM symbol load (us) — with a representative synthetic 4-byte {at} frame, so the FDT
+ * turnaround can be profiled at the bench with no reader. Delegates to the RMT module (which measures
+ * the MIN over a few iterations and touches no chip register / shared pad). */
+extern "C" void nocsif_emu_at_profile(unsigned *build_us, unsigned *load_us, unsigned *nsym) {
+  static const uint8_t dAt[4]  = { 0x5Au, 0xA5u, 0x0Fu, 0xF0u };   /* representative {at} payload */
+  static const uint8_t dPar[4] = { 1u, 0u, 1u, 0u };               /* one parity bit per byte */
+  uint32_t b = 0u, l = 0u, n = 0u;
+  nocsif_iso14443a_rmt_profile(dAt, dPar, 4U, &b, &l, &n);
+  if (build_us) { *build_us = (unsigned)b; }
+  if (load_us)  { *load_us  = (unsigned)l; }
+  if (nsym)     { *nsym     = (unsigned)n; }
+}
+
+/*******************************************************************************/
+/* W5-F — select / set up the Classic-emu {at} reply path. Off the FDT-critical path (emu session start). */
+void RfalRfST25R3916Class::rfalMf1EmuSetAtMode(int mode, int mosiGpio, int sckGpio)
+{
+  if (mode == 1) {
+    /* Create the RMT load-mod channel (idempotent). If it can't be brought up, silently stay on the
+     * proven FIFO path so emulation still works. */
+    if (nocsif_iso14443a_rmt_init(mosiGpio, sckGpio)) {
+      s_emuAtMode = 1;
+    } else {
+      s_emuAtMode = 0;
+    }
+  } else if (mode == 2) {
+    s_emuAtMode = 2;   /* W5-H: FIFO transport + chip-FDT hardware edge placement (nonce mechanism) */
+  } else {
+    s_emuAtMode = 0;
+  }
+}
+
+/*******************************************************************************/
+int RfalRfST25R3916Class::rfalMf1EmuGetAtMode(void)
+{
+  return (s_emuAtMode == 1 && nocsif_iso14443a_rmt_ready()) ? 1 : 0;
+}
+
+/*******************************************************************************/
+/* W5-F — Flipper-method {at}: TRANSPARENT_MODE, drive the encrypted data+parity as the ISO14443A load-mod
+ * subcarrier on MOSI (RMT), UNMASK_RECEIVE_DATA, then receive the reader's follow-up via the proven RX FSM.
+ * Faithful port of furi_hal_nfc_iso14443a_listener_tx_custom_parity (same ST25R3916 frontend). Bare-metal
+ * command bursts (fast mode held by the caller). On return *tTxIssuedUs = esp_timer at the waveform start. */
+ReturnCode IRAM_ATTR RfalRfST25R3916Class::rfalMf1EmuTransparentReply(const uint8_t *data, const uint8_t *parity,
+                                                            uint8_t nbytes, uint8_t *rxBuf,
+                                                            uint16_t rxBufBits, uint16_t *rxRcvdBits,
+                                                            uint32_t flags, uint32_t fwt, int64_t *tTxIssuedUs,
+                                                            bool readGate, bool preArmed)
+{
+  if ((data == NULL) || (parity == NULL) || (nbytes == 0U)) {
+    return ERR_PARAM;
+  }
+  s_atSeg[0] = esp_cpu_get_cycle_count();   /* W5-F3 probe: post-cipher window entry */
+
+  const uint32_t maskInterrupts = (ST25R3916_IRQ_MASK_FWL  | ST25R3916_IRQ_MASK_TXE  |
+                                   ST25R3916_IRQ_MASK_RXS  | ST25R3916_IRQ_MASK_RXE  |
+                                   ST25R3916_IRQ_MASK_PAR  | ST25R3916_IRQ_MASK_CRC  |
+                                   ST25R3916_IRQ_MASK_ERR1 | ST25R3916_IRQ_MASK_ERR2 |
+                                   ST25R3916_IRQ_MASK_NRE);
+
+  /* W5-F3 Flipper-faithful FDT pipeline: do all the slow/jittery work (enter transparent mode, build the
+   * waveform, load it into the RMT channel, hand MOSI to the RMT output) DURING the ~86.4 us frame-delay
+   * window, so the only thing left at the grid edge is a deterministic, sub-microsecond fire. Previously
+   * the transparent command + rmt_transmit() dispatch (~10-15 us, with run-to-run jitter) sat AFTER the
+   * gate, between the gate and the on-air SOF — no single gate value could land the SOF on the grid because
+   * that tail varied reply-to-reply. Mirrors Flipper: pre-fill the TX engine, then let the edge fire it.
+   *
+   * (1) Transparent mode: the chip stops driving its own modulator and mirrors the MOSI line onto the load.
+   *     We then hold MOSI quiet (idle low) until the fire, so nothing reaches the reader before the grid.
+   *     One raw CS-framed command byte (fast-path bare-metal), exactly like the FIFO arm. */
+  {
+    uint8_t c = (uint8_t)(ST25R3916_CMD_TRANSPARENT_MODE | kStCmdMode);
+    nocsifBmFramedXfer(dev_spi, cs_pin, &c, 1U);
+  }
+  s_atSeg[1] = esp_cpu_get_cycle_count();   /* W5-F3 probe: transparent command issued */
+
+  /* (2) Build the SOF + data + parity waveform and arm the RMT channel (loads channel memory, routes MOSI
+   *     to the RMT output, releases SCK). All before the gate; after this only fire() remains. When
+   *     preArmed, the waveform was already built+armed (prebuild during the previous reply's follow-RX
+   *     idle) so only the pad hand-off remains — the whole build/cipher cost is off this FDT path. */
+  const bool emuArmed = preArmed ? nocsif_iso14443a_rmt_arm_pad()
+                                 : nocsif_iso14443a_rmt_prepare(data, parity, nbytes);
+  s_atSeg[2] = esp_cpu_get_cycle_count();   /* W5-F3 probe: waveform built + channel armed */
+
+  /* (3) FDT gate: our fast compute reaches here BEFORE the ISO-14443-3A PICC frame-delay grid (1172/fc =
+   * 86.4 us) the reader anchors its bit clock to, so an ungated {at} lands off-grid-early and is dropped
+   * (follow:0). Hold (pure busy-wait, no SPI/logging) until the turnaround reaches s_atFdtGateUs. Only ever
+   * delays; if we already overran it, falls straight through and fires at once. NOTE: with the slow work
+   * now moved ahead of the gate, the post-gate latency is ~0, so s_atFdtGateUs (bench `atgate`) should be
+   * re-swept around the ~86 us grid value — a single value should now lock, since the fire is jitter-free. */
+  /* {at} anchors on the {nr}{ar} RX-done edge + s_atFdtGateUs; the READ reply (readGate) anchors on the
+   * latest emu RX-done (the READ command just received) + s_readFdtGateUs. The {at} gate sweep is bench-
+   * only and never applies to the READ reply. */
+  int64_t gateUs = readGate ? s_readFdtGateUs : s_atFdtGateUs;
+  if (!readGate && s_atGateSweepOn && (s_atGateSweepHi >= s_atGateSweepLo)) {
+    const int span = (s_atGateSweepHi - s_atGateSweepLo) + 1;   /* inclusive us steps across the period */
+    gateUs = (int64_t)(s_atGateSweepLo + (int)(s_atGateSweepIdx % (uint32_t)span));
+    s_atGateSweepIdx++;
+  }
+  s_atGateThisUs = (int)gateUs;
+  const int64_t anchorUs = readGate ? s_emuLastRxDoneUs : s_emuNrArRxDoneUs;
+  if (anchorUs > 0) {
+    const int64_t fireAt = anchorUs + gateUs;
+    while (esp_timer_get_time() < fireAt) { /* spin */ }
+  }
+
+  /* (4) Fire on the grid edge, stamp the issue time, block for the frame airtime, and restore the pads.
+   *     The fire is one register write (bare-metal) or the rmt_transmit fallback — see nocsif_iso14443a_rmt. */
+  s_atFireUs = esp_timer_get_time();           /* W5-G4: fire instant (== tTx) for the follow-timing deltas */
+  if (tTxIssuedUs != NULL) {
+    *tTxIssuedUs = s_atFireUs;
+  }
+  s_atSeg[3] = esp_cpu_get_cycle_count();   /* W5-F3 probe: gate cleared, about to fire (== tTx) */
+  if (emuArmed) {
+    (void)nocsif_iso14443a_rmt_fire();
+    nocsif_iso14443a_rmt_finish();
+  }
+
+  /* (5) Leave transparent mode and re-arm the receiver for the reader's follow-up frame. */
+  {
+    uint8_t c = (uint8_t)(ST25R3916_CMD_UNMASK_RECEIVE_DATA | kStCmdMode);
+    nocsifBmFramedXfer(dev_spi, cs_pin, &c, 1U);
+  }
+
+  /* (6) Receive the follow-up via the proven RX FSM. No chip TX happened (the modulation was ours), so
+   *     enter at RX_IDLE rather than TX_WAIT_TXE. Clear stale IRQs first so RX_WAIT_RXS waits on the NEW
+   *     frame's RXS. */
+  (void)st25r3916GetInterrupt(maskInterrupts);
+
+  gRFAL.TxRx.ctx.txBuf     = (uint8_t *)data;   /* unused in RX, but keep the ctx well-formed */
+  gRFAL.TxRx.ctx.txBufLen  = 0U;
+  gRFAL.TxRx.ctx.rxBuf     = rxBuf;
+  gRFAL.TxRx.ctx.rxBufLen  = rxBufBits;
+  gRFAL.TxRx.ctx.rxRcvdLen = rxRcvdBits;
+  gRFAL.TxRx.ctx.flags     = flags;
+  gRFAL.TxRx.ctx.fwt       = fwt;
+  if (rxRcvdBits != NULL) {
+    *rxRcvdBits = 0U;
+  }
+
+  rfalFIFOStatusClear();
+
+  gRFAL.state       = RFAL_STATE_TXRX;
+  gRFAL.TxRx.state  = RFAL_TXRX_STATE_RX_IDLE;
+  gRFAL.TxRx.status = ERR_BUSY;
+
+  s_atRearmUs = esp_timer_get_time();          /* W5-G4: follow RX armed; (rearm - fire) must be < the
+                                                * reader's follow FDT or a very-early follow is truncated */
+
+  /* One-shot idle hook: RX is armed in hardware (a follow arriving now is latched in the chip FIFO and
+   * processed when the poll loop resumes), so spend the long idle before the reader's next command
+   * pre-building the READ reply off its FDT path. Runs with the pad on SPI; the hook only builds+arms.
+   * Cleared immediately so it fires once per {at} reply (never on the pre-built READ reply itself). */
+  if (s_emuIdleHook != NULL) {
+    nocsif_emu_idle_hook_t cb = s_emuIdleHook;
+    s_emuIdleHook = NULL;
+    cb();
+  }
+
+  const uint32_t t0     = esp_cpu_get_cycle_count();
+  const uint32_t budget = 240U * 12000U;   /* ~12 ms @ 240 MHz — same bound as the FIFO reply spin */
+  ReturnCode     err    = ERR_BUSY;
+  bool           completed = false;
+  do {
+    rfalWorker();
+    err = rfalGetTransceiveStatus();
+    if (err != ERR_BUSY) { completed = true; break; }
+  } while ((esp_cpu_get_cycle_count() - t0) < budget);
+  if (!completed) { return ERR_TIMEOUT; }   /* our 12 ms bound expired, no FSM completion (original path) */
+
+  /* First follow completed (any FSM status, incl. ERR_INCOMPLETE_BYTE). Stamps + reachedFollow latch —
+   * same behavior as before, just moved out of the loop so the W5-G4 capture can run afterward. */
+  s_emuLastRxDoneUs = esp_timer_get_time();   /* W5-G: this RX-done edge gates the next FIFO reply */
+  s_atRxDoneUs      = s_emuLastRxDoneUs;       /* W5-G4: for the (rxDone - fire) follow turnaround    */
+  const int fb = (rxRcvdBits != NULL) ? (int)(*rxRcvdBits) : 0;
+  s_atLastFBits = fb;                          /* W5-G4: last reply's follow bit count + err (any)    */
+  s_atLastFErr  = (int)err;
+  /* W5-G4: latch on reachedFollow (fb>0 == the firmware's own accept rule in emuAuth), NOT the stricter
+   * err==ERR_NONE (which a 36-bit READ never hits — it ends on 4 bits => ERR_INCOMPLETE_BYTE too). wonLo/
+   * wonHi then = the placement range where the reader ANSWERED: spans the sweep => placement-INDEPENDENT
+   * (timing is not the gate); narrow => timing-gated. */
+  if ((fb > 0) && s_atGateSweepOn) {
+    s_atGateWonUs = s_atGateThisUs;
+    if ((s_atGateWonLoUs < 0) || (s_atGateThisUs < s_atGateWonLoUs)) { s_atGateWonLoUs = s_atGateThisUs; }
+    if ((s_atGateWonHiUs < 0) || (s_atGateThisUs > s_atGateWonHiUs)) { s_atGateWonHiUs = s_atGateThisUs; }
+    s_atGateWonCount++;
+    s_atGateWonFBits = fb;
+    s_atGateWonFErr  = (int)err;
+  }
+
+  /* W5-G4 capture ring: frame 0 is the first follow (in the caller's rxBuf; preserved for emuAuth). */
+  s_atCapN = 0;
+  if (s_atCapOn) {
+    s_atCapBits[0]   = fb;
+    s_atCapErr[0]    = (int)err;
+    s_atCapDoneUs[0] = (s_atFireUs > 0) ? (int)(s_atRxDoneUs - s_atFireUs) : -1;
+    s_atCapN = 1;
+
+    /* Keep receiving into a SCRATCH buffer (so the first follow + its raw bytes are untouched) to catch a
+     * READ-then-repoll sequence. We do not serve, so the reader re-polls after its read-response timeout. */
+    static uint8_t capScratch[48];
+    uint16_t       capBits = 0U;
+    const int64_t  capDeadline = s_atFireUs + 20000;   /* us: span the reader's ms-scale read-timeout + repoll */
+    while ((s_atCapN < NOCSIF_ATCAP_MAX) && (esp_timer_get_time() < capDeadline)) {
+      { uint8_t c = (uint8_t)(ST25R3916_CMD_UNMASK_RECEIVE_DATA | kStCmdMode);
+        nocsifBmFramedXfer(dev_spi, cs_pin, &c, 1U); }
+      (void)st25r3916GetInterrupt(maskInterrupts);
+      gRFAL.TxRx.ctx.rxBuf     = capScratch;
+      gRFAL.TxRx.ctx.rxBufLen  = (uint16_t)(sizeof(capScratch) * 8U);
+      gRFAL.TxRx.ctx.rxRcvdLen = &capBits;
+      gRFAL.TxRx.ctx.flags     = flags;
+      gRFAL.TxRx.ctx.fwt       = fwt;
+      capBits = 0U;
+      rfalFIFOStatusClear();
+      gRFAL.state       = RFAL_STATE_TXRX;
+      gRFAL.TxRx.state  = RFAL_TXRX_STATE_RX_IDLE;
+      gRFAL.TxRx.status = ERR_BUSY;
+      ReturnCode e2 = ERR_BUSY;
+      do {
+        rfalWorker();
+        e2 = rfalGetTransceiveStatus();
+        if (e2 != ERR_BUSY) { break; }
+      } while (esp_timer_get_time() < capDeadline);
+      const int64_t d2 = esp_timer_get_time();
+      if ((e2 == ERR_BUSY) || ((e2 == ERR_TIMEOUT) && (capBits == 0U))) { break; }   /* window quiet */
+      s_atCapBits[s_atCapN]   = (int)capBits;
+      s_atCapErr[s_atCapN]    = (int)e2;
+      s_atCapDoneUs[s_atCapN] = (s_atFireUs > 0) ? (int)(d2 - s_atFireUs) : -1;
+      s_atCapN++;
+    }
+  }
+  return err;
 }
 
 
@@ -2740,8 +3312,14 @@ ReturnCode RfalRfST25R3916Class::rfalListenStart(uint32_t lmMask, const rfalLmCo
   st25r3916ChangeRegisterBits(ST25R3916_REG_TIMER_EMV_CONTROL,
                               ST25R3916_REG_TIMER_EMV_CONTROL_gptc_mask,
                               ST25R3916_REG_TIMER_EMV_CONTROL_gptc_no_trigger);
-  st25r3916SetRegisterBits(ST25R3916_REG_TIMER_EMV_CONTROL, ST25R3916_REG_TIMER_EMV_CONTROL_mrt_step_512);
-  st25r3916WriteRegister(ST25R3916_REG_MASK_RX_TIMER, (uint8_t)rfalConv1fcTo512fc(RFAL_LM_GT));
+  /* Flipper parity (copy, do not deviate): the listener keeps a fixed SHORT MASK_RX_TIMER so the
+   * receiver re-opens ~9us after the chip's hardware auto-SAK, not ~75-113us. The stock 512/fc-step
+   * MRT (= rfalConv1fcTo512fc(RFAL_LM_GT), ~2-3 steps) blanked the ST25R3916 receiver straight through
+   * the reader's post-SELECT CRYPTO1 AUTH (reader->card FDT ~86us), so the AUTH arrived clipped and the
+   * responder never saw a 0x60/0x61 (selections/frames climbed, auth_seen stayed 0). Flipper writes 0x02
+   * with the default 64/fc step once and never reloads it (furi_hal_nfc_iso14443a.c:87) => ~9.4us. */
+  st25r3916ClrRegisterBits(ST25R3916_REG_TIMER_EMV_CONTROL, ST25R3916_REG_TIMER_EMV_CONTROL_mrt_step);
+  st25r3916WriteRegister(ST25R3916_REG_MASK_RX_TIMER, 0x02U);
 
   st25r3916ClrRegisterBits(ST25R3916_REG_ISO14443A_NFC,
                            (ST25R3916_REG_ISO14443A_NFC_no_tx_par |
@@ -3136,6 +3714,28 @@ ReturnCode RfalRfST25R3916Class::rfalRunListenModeWorker(void)
         *gRFAL.Lm.rxLen -= RFAL_CRC_LEN;
         st25r3916ReadFifo(gRFAL.Lm.rxBuf, MIN(*gRFAL.Lm.rxLen, rfalConvBitsToBytes(gRFAL.Lm.rxBufLen)));
         *gRFAL.Lm.rxLen  = (uint16_t)rfalConvBytesToBits(*gRFAL.Lm.rxLen);
+
+        /* W5-E4 — fixed-nonce fast reply. The AUTH frame (cmd+block) is now in rxBuf, so the responder
+         * still gets the block for its {at} crypto; but the cleartext nonce is block-independent, so fire
+         * it RIGHT HERE — before this worker pass returns and the ~87us dispatch + ~44us crypto run — so
+         * its TRANSMIT lands inside the ~86.4us FDT grid (hardware-placed by the FDT-listen timer). Only
+         * CLEAR_FIFO + WriteFifo + TRANSMIT: parity(auto) + NUM_TX were pre-set at selection by
+         * rfalMf1EmuArmNonce(). Gated on armed + not-yet-fired + fast mode, so every non-responder path is
+         * byte-for-byte unchanged. The {nr}{ar} RX + crypto + {at} continue on the normal dispatch via
+         * rfalMf1EmuRecvAfterNonce(), which the responder enters once it sees the nonce was pre-fired. */
+        if (s_emuNonceArmed && !s_emuNonceFired && SPIClass::fastActive()) {
+          uint8_t cfifo = (uint8_t)(ST25R3916_CMD_CLEAR_FIFO | kStCmdMode);
+          nocsifBmFramedXfer(dev_spi, cs_pin, &cfifo, 1U);
+          uint8_t ff[1U + sizeof(s_emuNonceBuf)];
+          ff[0] = kStFifoLoad;
+          (void)memcpy(&ff[1], s_emuNonceBuf, s_emuNonceLen);
+          nocsifBmFramedXfer(dev_spi, cs_pin, ff, (size_t)s_emuNonceLen + 1U);
+          uint8_t txc = (uint8_t)(ST25R3916_CMD_TRANSMIT_WITHOUT_CRC | kStCmdMode);
+          nocsifBmFramedXfer(dev_spi, cs_pin, &txc, 1U);
+          s_emuNonceTxUs  = esp_timer_get_time();
+          s_emuNonceFired = true;
+        }
+
         gRFAL.Lm.dataFlag = true;
       } else {
         /* MISRA 15.7 */

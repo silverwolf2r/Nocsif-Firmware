@@ -28,6 +28,7 @@
 
 #include "wifi.h"
 #include "settings.h"
+#include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "flash_safe.h"               /* NOCSIF_WX_STACK_PSRAM (RAM-BUDGET 4a) */
 #include "coex.h"                     /* nocsif_viewer_dma_room — fetch beside a web-remote viewer */
@@ -479,7 +480,7 @@ static bool ipgeo_lookup(void)
 static void do_fetch(bool force)
 {
     if (!s_has_loc)                     { set_state(NOCSIF_WX_NOLOC);  return; }
-    if (nocsif_reliability_safe_mode()) { fail_fetch(NOCSIF_WX_NOWIFI); return; }
+    if (nocsif_radios_off()) { fail_fetch(NOCSIF_WX_NOWIFI); return; }
 
     if (!nocsif_wifi_connected()) {
         if (!force) { fail_fetch(NOCSIF_WX_NOWIFI); return; }
@@ -660,8 +661,8 @@ static void wx_task(void *arg)
 /* ---- public API ---- */
 esp_err_t nocsif_weather_init(void)
 {
-    if (s_task) return ESP_OK;                    /* safe to call more than once */
-    if (nocsif_reliability_safe_mode()) {
+    if (s_task) return ESP_OK;                    /* idempotent */
+    if (nocsif_radios_off()) {
         ESP_LOGW(TAG, "safe mode — weather worker disabled");
         return ESP_OK;
     }

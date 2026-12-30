@@ -2625,12 +2625,30 @@ static void lora_task(void *arg)
     vTaskDeleteWithCaps(nullptr);
 }
 
+/* LTE Mode's receiver has the chip (nocsif_lora_lend()). What is asked for meanwhile waits for its return: a message must not get lost. */
+enum { LORA_LATER = 4 };
+static volatile bool  s_lent, s_lent_back;   /* back: somebody wants the worker afterwards */
+static lora_cmd_t    *s_later;               /* [LORA_LATER], PSRAM, from the first time on */
+static int            s_later_n;
+static portMUX_TYPE   s_later_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static bool post_later(const lora_cmd_t *c)  /* false: the chip is here */
+{
+    portENTER_CRITICAL(&s_later_mux);
+    const bool lent = s_lent;
+    if (lent && s_later && s_later_n < LORA_LATER) s_later[s_later_n++] = *c, s_lent_back = true;
+    portEXIT_CRITICAL(&s_later_mux);
+    if (lent) publish_readout("The tower search has the LoRa chip: this comes after it.");
+    return lent;
+}
+
 static void post_cmd(lora_cmd_type_t type, const char *text)
 {
-    if (s_cmd_q == nullptr) return;
     lora_cmd_t c = {};
     c.type = type;
     if (text) snprintf(c.text, sizeof c.text, "%s", text);
+    if ((type == CMD_SEND || type == CMD_LISTEN_ON || type == CMD_LISTEN_OFF) && post_later(&c)) return;
+    if (s_cmd_q == nullptr) return;
     xQueueSend(s_cmd_q, &c, 0);   /* non-blocking; drops if the (depth-4) queue is full */
 }
 
@@ -2811,6 +2829,34 @@ extern "C" void nocsif_lora_request_survey_selftest(void)    { post_cmd(CMD_SURV
 extern "C" void nocsif_lora_request_hunt_selftest(void)      { post_cmd(CMD_HUNT_SELFTEST, nullptr); }
 extern "C" void nocsif_lora_request_recover_selftest(void)   { post_cmd(CMD_RECOVER_SELFTEST, nullptr); }
 
+/* LTE Mode's receiver borrows the chip (nomodem/sub, its own receive-only driver): while it does, there is no worker and none starts. Not while
+ * the worker is at something. If there was one, it comes back, with what was asked for meanwhile. */
+extern "C" bool nocsif_lora_lent(void) { return s_lent; }
+extern "C" bool nocsif_lora_lend(bool lend)
+{
+    if (!lend) {
+        if (!s_lent) return true;
+        portENTER_CRITICAL(&s_later_mux);
+        s_lent = false;
+        const bool back = s_lent_back;
+        const int n = s_later_n;
+        s_lent_back = false, s_later_n = 0;
+        portEXIT_CRITICAL(&s_later_mux);
+        if (!back || nocsif_lora_init() != ESP_OK) return true;
+        for (int i = 0; i < n && s_cmd_q; i++) xQueueSend(s_cmd_q, &s_later[i], 0);
+        return true;
+    }
+    if (s_task != nullptr && (s_listening || s_scanning || s_surveying || s_hunting || s_carrier || s_cellprobe || s_capturing || s_ook_active ||
+                              (s_cmd_q != nullptr && uxQueueMessagesWaiting(s_cmd_q) > 0))) return false;
+    if (s_later == nullptr) s_later = (lora_cmd_t *)heap_caps_calloc(LORA_LATER, sizeof *s_later, MALLOC_CAP_SPIRAM);
+    s_lent_back = s_task != nullptr;
+    s_lent = true;
+    nocsif_lora_deinit();
+    if (s_task == nullptr) return true;
+    (void)nocsif_lora_lend(false);               /* it did not end: all as before */
+    return false;
+}
+
 extern "C" esp_err_t nocsif_lora_init(void)
 {
     if (s_task != nullptr) {
@@ -2822,6 +2868,8 @@ extern "C" esp_err_t nocsif_lora_init(void)
         s_node_id = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
                     ((uint32_t)mac[4] << 8) | mac[5];
     }
+
+    if (s_lent) { s_lent_back = true; return ESP_ERR_INVALID_STATE; }   /* the receiver has the chip: it comes up afterwards */
 
     lora_omit_load();   /* the persisted survey omit list, before any sweep can consult it */
 

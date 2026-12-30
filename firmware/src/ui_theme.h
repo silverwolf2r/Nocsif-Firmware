@@ -126,16 +126,14 @@ extern const lv_font_t nocsif_num_48;        /* the peek screen's hero time (P8 
  * the boot wordmark (P5), and System > About. */
 extern const lv_image_dsc_t nocsif_img_star;
 
-/* (P8 v2.6) engraved celestial planet icons — A8 alpha, tinted via image_recolor, used as
- * the Home screen's ring hero icons. Traced-plate art rasterized with resvg so the
- * even-odd engraving effect survives, which a plain font glyph can't reproduce. */
-extern const lv_image_dsc_t nocsif_cel_sun;    /* Life */
-extern const lv_image_dsc_t nocsif_cel_star;   /* System */
-extern const lv_image_dsc_t nocsif_cel_moon;   /* Cyber */
-/* (P8 v2.8) the full celestial engraving set (docs/design/icons/celestial), used by the
- * planet-icon picker. */
-extern const lv_image_dsc_t nocsif_cel_sun_flame;     /* Sun A */
-extern const lv_image_dsc_t nocsif_cel_sun_ray;       /* Sun B */
+/* P8 v2.6 — engraved celestial planet icons (A8 alpha, tinted via image_recolor; Home ring heroes).
+ * Traced-plate art rasterized with resvg so the evenodd engraving survives (a font glyph can't). */
+#define nocsif_cel_sun   nocsif_cel_sun_flame      /* Life   — same art as Sun A,  */
+#define nocsif_cel_star  nocsif_cel_star_burst     /* System — Star B              */
+#define nocsif_cel_moon  nocsif_cel_moon_crescent  /* Cyber  — and Moon B, stored once */
+/* P8 v2.8 — the full celestial engraving set (docs/design/icons/celestial), for the planet-icon picker. */
+extern const lv_image_dsc_t nocsif_cel_sun_flame;     /* Sun A  */
+extern const lv_image_dsc_t nocsif_cel_sun_ray;       /* Sun B  */
 extern const lv_image_dsc_t nocsif_cel_moon_full;     /* Moon A */
 extern const lv_image_dsc_t nocsif_cel_moon_crescent; /* Moon B */
 extern const lv_image_dsc_t nocsif_cel_moon_stars;    /* Moon C */
