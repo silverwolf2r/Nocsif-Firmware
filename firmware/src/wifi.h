@@ -670,23 +670,22 @@ void nocsif_wifi_request_mgmt_tx(bool on);
 bool     nocsif_wifi_mgmt_tx_active(void);
 bool     nocsif_wifi_mgmt_has_target(void);
 uint32_t nocsif_wifi_mgmt_tx_count(void);      /* frames transmitted this session */
-uint32_t nocsif_wifi_mgmt_tx_rate(void);       /* frames per second, over a roughly 1s window */
-const char *nocsif_wifi_mgmt_target_str(void); /* formatted as "SSID · bssid · ch N", or "none" */
-const char *nocsif_wifi_mgmt_tx_tag_str(void); /* "off", "armed", or "N/s" for the menu row */
+uint32_t nocsif_wifi_mgmt_tx_rate(void);       /* frames per second (~1 s window) */
+const char *nocsif_wifi_mgmt_target_str(void); /* "SSID · bssid · ch N" or "none" */
+const char *nocsif_wifi_mgmt_tx_tag_str(void); /* "off" / "armed" / "N/s" for the menu row */
 
-/* ---- beacon TX (M5-P5.2, active — authorized testing) ---- *
- * Advertises a user-managed list of SSIDs by transmitting beacon frames,
- * each with its own locally-administered BSSID, on the currently held
- * channel. The list itself is edited on-watch — add via keyboard, rename,
- * enable/disable, delete — and persisted to NVS. Only entries marked enabled
- * actually transmit. Reuses the P5.1 raw-TX path underneath. Non-blocking and
- * gated on safe mode. The list API is safe to call on the LVGL task, since
- * it's internally locked. */
-void nocsif_wifi_request_beacon(bool on);      /* starts or stops transmitting the currently enabled SSIDs */
-bool nocsif_wifi_beacon_active(void);
-uint32_t nocsif_wifi_beacon_frames(void);      /* beacon frames transmitted this session */
-uint32_t nocsif_wifi_beacon_rate(void);        /* frames per second, over a roughly 1s window */
-const char *nocsif_wifi_beacon_tag_str(void);  /* "off", "ready", or "N/s" for the menu row */
+/* ---- transmitted-SSID list + decoys (M5-P5·2 → folded into the Software AP, authorized testing) --- *
+ * The Software AP transmits a USER-MANAGED list of SSIDs. ONE enabled entry is the PRIMARY — the real
+ * joinable SoftAP (its SSID is the AP SSID; it can serve the captive portal + be shared). Every OTHER
+ * enabled entry is a DECOY, advertised by injecting a beacon frame (its own locally-administered BSSID)
+ * on WIFI_IF_AP while the AP is up — advertisement only (a single radio cannot make decoys joinable).
+ * The list is edited on-watch (add · rename · enable/disable · delete · make-primary) and persisted to
+ * NVS. Decoys run while the AP is up (nocsif_wifi_request_ap). The list API is LVGL-task-safe (locked). */
+bool nocsif_wifi_beacon_active(void);          /* decoy injection timer running (AP up with decoys) */
+uint32_t nocsif_wifi_beacon_frames(void);      /* decoy beacon frames transmitted this session */
+uint32_t nocsif_wifi_beacon_rate(void);        /* decoy frames per second (~1 s window)        */
+uint32_t nocsif_wifi_beacon_drops(void);       /* decoy TX failures (queue full) this session   */
+const char *nocsif_wifi_beacon_tag_str(void);  /* "off" / "ready" / "N/s" for the menu row */
 
 /* The managed SSID list, persisted to NVS. Mutations dedup entries, clamp to the maximum, and re-save automatically. */
 int  nocsif_wifi_beacon_count(void);           /* the number of entries currently in the list */
@@ -695,26 +694,28 @@ bool nocsif_wifi_beacon_get(int idx, char *out, size_t len, bool *enabled);
 bool nocsif_wifi_beacon_add(const char *ssid); /* appends an entry; returns false if it's empty, a duplicate, or the list is already full */
 void nocsif_wifi_beacon_remove(int idx);
 void nocsif_wifi_beacon_rename(int idx, const char *ssid);
-void nocsif_wifi_beacon_toggle(int idx);       /* flips one entry's enabled flag */
-void nocsif_wifi_beacon_add_decoys(int n);     /* bulk-appends up to n generated "NocSif-NN" names */
+void nocsif_wifi_beacon_toggle(int idx);       /* flip an entry's enabled flag */
+void nocsif_wifi_beacon_add_decoys(int n);     /* bulk-append up to n generated "NocSif-NN" names */
+int  nocsif_wifi_beacon_enabled_count(void);   /* enabled entries (primary + decoys); share gate uses <=1 */
 
-/* ---- software access point (M5-P5.3, active — authorized testing) ---- *
- * Brings the on-SoC radio up as an open software access point and reports
- * the client devices that join it. Since there's only one radio, this is
- * mutually exclusive with monitor mode and STA mode: entering AP mode
- * suspends any capture and the station link (remembering it, and restoring
- * it on exit); conversely, starting monitor mode, a scan, or a join tears the
- * AP back down. The connected-client list is refreshed off the LVGL task from
- * the driver's association table plus the built-in DHCP server's leases, and
- * published lock-free. Config (SSID, channel, hidden) is cached, persisted to
- * NVS, and applied on Start; a live change while it's already running
- * re-applies immediately. Gated on reliability safe mode. Scope every use to
- * networks you're actually authorized to operate. */
+/* Primary = the real joinable AP. set_primary points the AP SSID at list entry `idx`; primary_index
+ * returns the entry whose SSID == the AP SSID, or -1 if none (then the AP uses its configured SSID). */
+void nocsif_wifi_beacon_set_primary(int idx);
+int  nocsif_wifi_beacon_primary_index(void);
 
-/* Starts or stops the software AP. Non-blocking, posted to the worker.
- * Starting applies the cached config and suspends monitor/STA mode; stopping
- * returns the radio to idle STA mode (and rejoins the pre-AP link if one was
- * up and auto-join is enabled). Refused in reliability safe mode. */
+/* ---- software access point (M5-P5·3, active — authorized testing) -------------------- *
+ * Brings the on-SoC radio up as an OPEN software access point and reports the client devices that
+ * join. A single radio makes the AP + raw monitor mutually exclusive: entering AP tears down any
+ * capture, but keeps the station link live (APSTA) and shares its uplink over NAPT; starting monitor
+ * or a scan conversely tears the AP down. The connected-client list is refreshed off the LVGL task from the
+ * driver's association table + the built-in DHCP-server leases, and published lock-free. Config
+ * (SSID · channel · hidden) is cached, persisted to NVS, and applied on Start (a live change while
+ * running re-applies immediately). Gated on reliability safe mode. Scope every use to networks you
+ * are authorized to operate. */
+
+/* Start / stop the software AP. Non-blocking (posted to the worker). Start applies the cached config
+ * and suspends monitor/STA; stop returns the radio to idle STA (and rejoins the pre-AP link if one
+ * was up and auto-join is on). Refused in reliability safe mode. */
 void nocsif_wifi_request_ap(bool on);
 
 /* Config setters, safe on the LVGL task: cache the value and persist it to

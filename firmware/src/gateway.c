@@ -54,6 +54,7 @@
 #include "trmode.h"                   /* Travel Router mode: sharing on exactly in the mode */
 #include "qos.h"                      /* per-device usage + calls-first priority on the shared path */
 #include "signin.h"                   /* uplink sign-in page state (engine moved to signin.c)       */
+#include "i18n.h"                  /* translated Travel Router status text */
 #include "relay.h"                    /* Tier 2: the venue's sign-in page relayed to a phone (HTTPS too) */
 
 #include "coex.h"            /* int-DMA telemetry (shared gauge)                 */
@@ -560,12 +561,12 @@ static void bl_load(void)
     s_bl_hash  = heap_caps_calloc(BL_HASH_SLOTS, sizeof(uint32_t), MALLOC_CAP_SPIRAM);
     s_bl_allow = heap_caps_calloc(BL_ALLOW_MAX, BL_DOM_MAX, MALLOC_CAP_SPIRAM);
     if (!s_bl_hash || !s_bl_allow) {
-        bl_unload(); snprintf(s_filter_status, GW_STR, "no memory");
+        bl_unload(); snprintf(s_filter_status, GW_STR, TRN("no memory"));
         if (s_bl_mutex) xSemaphoreGive(s_bl_mutex);
         return;
     }
     if (!nocsif_sdcard_lock(1500)) {
-        bl_unload(); snprintf(s_filter_status, GW_STR, "card busy");
+        bl_unload(); snprintf(s_filter_status, GW_STR, TRN("card busy"));
         if (s_bl_mutex) xSemaphoreGive(s_bl_mutex);
         return;
     }
@@ -606,7 +607,7 @@ static void bl_load(void)
     nocsif_sdcard_unlock();
 
     s_bl_size = s_bl_count;
-    if (s_bl_count == 0) snprintf(s_filter_status, GW_STR, files ? "empty list" : "no list");
+    if (s_bl_count == 0) snprintf(s_filter_status, GW_STR, files ? TRN("empty list") : TRN("no list"));
     else                 snprintf(s_filter_status, GW_STR, s_bl_trunc ? "%d domains (max)" : "%d domains", s_bl_count);
     ESP_LOGI(TAG, "blocklist: %d domains from %d file(s), %d allow%s",
              s_bl_count, files, s_bl_allow_n, s_bl_trunc ? " (truncated)" : "");
@@ -1291,7 +1292,7 @@ static bool wg_start(void)
     s_wg_inited = true;
     if (esp_wireguard_connect(&s_wg_ctx) != ESP_OK) { snprintf(s_tunnel_status, GW_STR, "connect failed"); return false; }
     esp_wireguard_set_default(&s_wg_ctx);
-    snprintf(s_tunnel_status, GW_STR, "connecting");
+    snprintf(s_tunnel_status, GW_STR, TRN("connecting"));
     ESP_LOGI(TAG, "wireguard connecting to %s:%d", s_wg_ep, s_wg_port);
     return true;
 }
@@ -1347,10 +1348,10 @@ static bool dnst_start(void)
     if (!s_dnst.server[0] || !s_dnst.key[0]) { snprintf(s_dnst_status, GW_STR, "no config"); return false; }
 #if defined(CONFIG_NOCSIF_GW_DNST_EXPERIMENTAL)
     /* Operator-specific codec + custom netif bring-up would go here (see the design note). */
-    snprintf(s_dnst_status, GW_STR, "experimental");
+    snprintf(s_dnst_status, GW_STR, TRN("experimental"));
     return false;   /* not wired for general use */
 #else
-    snprintf(s_dnst_status, GW_STR, "experimental");
+    snprintf(s_dnst_status, GW_STR, TRN("experimental"));
     ESP_LOGW(TAG, "DNS transport: config OK (server=%s mtu=%d) but no codec build; see note",
              s_dnst.server, s_dnst.mtu);
     return false;
@@ -1386,7 +1387,7 @@ static esp_netif_t *ap_netif_acquire(void)
 static bool ap_up(void)
 {
     if (s_ap_up) return true;
-    if (safe_mode()) { snprintf(s_detail, GW_STR, "safe mode"); return false; }
+    if (safe_mode()) { snprintf(s_detail, GW_STR, TRN("safe mode")); return false; }
 
     /* Single radio: we ride wifi.c's STA driver, so the radio must already be RUNNING. The configured mode alone
      * is not enough: the Governor parks an idle radio with esp_wifi_stop(), which leaves the mode as it was — so
@@ -1395,10 +1396,10 @@ static bool ap_up(void)
      * on the phone (owner report 2026-10-13; the log shows the radio PARKED for the whole window). */
     wifi_mode_t m = WIFI_MODE_NULL;
     if (esp_wifi_get_mode(&m) != ESP_OK || (m != WIFI_MODE_STA && m != WIFI_MODE_APSTA)) {
-        snprintf(s_detail, GW_STR, "wifi off"); return false;
+        snprintf(s_detail, GW_STR, TRN("wifi off")); return false;
     }
     if (!nocsif_wifi_enabled()) {
-        snprintf(s_detail, GW_STR, "waiting for the WiFi radio");
+        snprintf(s_detail, GW_STR, TRN("waiting for the WiFi radio"));
         return false;                                    /* the Governor wakes a parked radio while remote is wanted */
     }
     /* The driver's SoftAP attach (ieee80211_hostap_attach, run by its own task inside esp_wifi_set_mode)
@@ -1418,7 +1419,7 @@ static bool ap_up(void)
                 ESP_LOGW(TAG, "gateway SoftAP deferred: internal RAM %u B free / %u B largest (needs %u / %u)",
                          (unsigned)int_free, (unsigned)int_largest, (unsigned)GW_AP_MIN_INT_FREE, (unsigned)GW_AP_MIN_INT_LARGEST);
             }
-            snprintf(s_detail, GW_STR, "waiting for memory");
+            snprintf(s_detail, GW_STR, TRN("waiting for memory"));
             return false;
         }
     }
@@ -1557,7 +1558,7 @@ static void gw_reconcile(void)
     if (s_ap_dirty && s_ap_up) ap_down();
     s_ap_dirty = false;
     if (need_ap) ap_up(); else ap_down();
-    if (hold_ap) snprintf(s_detail, GW_STR, "waiting for WiFi uplink");
+    if (hold_ap) snprintf(s_detail, GW_STR, TRN("waiting for WiFi uplink"));
     /* NAPT forwarding (the "share" layer) rides on the AP; needs an uplink IP. */
     napt_apply(s_want_share);
 
@@ -1583,7 +1584,7 @@ static void gw_reconcile(void)
     bool need_dns = s_want_share || s_want_filter || s_want_portal || up_passthru_active();
     bool need_sd  = s_want_filter || s_want_portal;
     if (need_sd && !sd_claim() && s_want_filter) {
-        snprintf(s_filter_status, GW_STR, "no card");
+        snprintf(s_filter_status, GW_STR, TRN("no card"));
     }
     if (s_want_filter && !s_filter_active) { bl_load(); s_filter_active = (s_bl_size >= 0); }
     if (!s_want_filter && s_filter_active) {
@@ -1619,33 +1620,37 @@ static void publish_strings(void)
 {
     if (!s_want_filter) snprintf(s_filter_status, GW_STR, "off");
     if (!s_want_tunnel) snprintf(s_tunnel_status, GW_STR, "off");
-    else if (s_tunnel_active) snprintf(s_tunnel_status, GW_STR, "%s", wg_up() ? "up" : "connecting");
+    else if (s_tunnel_active) snprintf(s_tunnel_status, GW_STR, "%s", wg_up() ? TRN("up") : TRN("connecting"));
     if (!s_want_portal) snprintf(s_portal_status, GW_STR, "off");
     else if (s_portal_active) snprintf(s_portal_status, GW_STR, s_signed_n ? "%d signed" : "waiting", s_signed_n);
     if (!s_want_dnst) snprintf(s_dnst_status, GW_STR, "off");
 
     if (s_share_active) {
-        snprintf(s_status, GW_STR, s_client_cnt ? "%d cli" : "share", s_client_cnt);
+        snprintf(s_status, GW_STR, s_client_cnt ? "%d cli" : TRN("share"), s_client_cnt);
         snprintf(s_uplink_ip, sizeof s_uplink_ip, "%s", nocsif_wifi_ip_str());
         snprintf(s_detail, GW_STR, "%s -> %s%s", s_ap_ip[0] ? s_ap_ip : "AP",
                  s_uplink_ip[0] ? s_uplink_ip : "?", (s_want_tunnel && wg_up()) ? " (wg)" : "");
     } else if (s_want_share) {
-        snprintf(s_status, GW_STR, "no uplink");
+        snprintf(s_status, GW_STR, TRN("no uplink"));
     } else if (s_filter_active || s_portal_active) {
         snprintf(s_status, GW_STR, "dns");
     } else if (s_remote_active) {
-        snprintf(s_status, GW_STR, "web control");
+        snprintf(s_status, GW_STR, TRN("web control"));
         snprintf(s_detail, GW_STR, "nocsif.local on %s", s_ap_ip[0] ? s_ap_ip : "the hotspot");
     } else {
         snprintf(s_status, GW_STR, "off");
         if (!s_detail[0] || !s_want_share) snprintf(s_detail, GW_STR, "off");
     }
 
-    /* Compact menu tag. */
-    if (s_share_active)       snprintf(s_tag, GW_STR, s_client_cnt ? "on · %d" : "on", s_client_cnt);
-    else if (s_want_share)    snprintf(s_tag, GW_STR, "no uplink");
+    /* Compact menu tag. The share form is built from the translated "on" plus the client count;
+     * the UI's TR() on the result is then a no-op (a formatted string is not a lookup key). */
+    if (s_share_active) {
+        if (s_client_cnt) nocsif_snprintf(s_tag, GW_STR, "%s · %d", TR("on"), s_client_cnt);
+        else              snprintf(s_tag, GW_STR, "%s", TRN("on"));
+    }
+    else if (s_want_share)    snprintf(s_tag, GW_STR, TRN("no uplink"));
     else if (s_filter_active) snprintf(s_tag, GW_STR, "dns");
-    else if (s_remote_active) snprintf(s_tag, GW_STR, "control");
+    else if (s_remote_active) snprintf(s_tag, GW_STR, TRN("control"));
     else                      snprintf(s_tag, GW_STR, "off");
 }
 

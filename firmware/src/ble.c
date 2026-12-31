@@ -22,6 +22,8 @@
  * to test.
  */
 #include "ble.h"
+#include "ring_guard.h"      /* free the advert-capture ring safely after a stop */
+#include "ble_labels.h"    /* the owner's own device names, filled into every UI snapshot          */
 
 #include <stdio.h>
 #include <string.h>
@@ -281,6 +283,9 @@ static int                s_rt_variant;                  /* rolling variant inde
 static const char *volatile s_rt_variant_lbl = "";       /* current variant label (UI)            */
 static bool               s_rt_loaded;                   /* NVS config pulled in once             */
 static bool               s_rt_resume_phone;             /* re-arm the phone advert on stop        */
+static bool               s_rt_target_armed;             /* connect-mode: slot was free + we advertised
+                                                          * connectably, so a NEW link = a dialed-in target
+                                                          * (not the owner's pre-existing companion)      */
 
 /* ---- Signal Hunt target (M7-P4·2; guarded by s_dev_mux) ---------------------------- *
  * One pinned device whose RSSI is tracked live (EMA-smoothed) for the proximity gradient.
@@ -330,7 +335,8 @@ typedef struct {
     uint8_t  data[BLE_PCAP_SNAP];
 } ble_pcap_slot_t;
 
-static ble_pcap_slot_t   *s_pcap_ring;             /* PSRAM, BLE_PCAP_SLOTS entries (allocated lazily) */
+static ble_pcap_slot_t   *s_pcap_ring;             /* PSRAM, BLE_PCAP_SLOTS entries (only while recording) */
+static nocsif_ring_mark_t s_pcap_host_in;          /* host cb is inside s_pcap_ring (ring_guard.h) */
 static volatile uint32_t  s_pcap_head;             /* consumer index (worker task)            */
 static volatile uint32_t  s_pcap_tail;             /* producer index (host task)              */
 static volatile uint32_t  s_pcap_drop;             /* adverts dropped (ring full)             */
@@ -857,13 +863,14 @@ static const char *glass_reason(const ble_dev_t *d, const ble_dev_raw_t *raw)
  * bytes are synthesised later on the worker so nothing heavy runs on the host task. */
 static inline void pcap_push(const struct ble_gap_disc_desc *d)
 {
-    if (!s_pcap_active || !s_pcap_ring) {
+    if (!nocsif_ring_enter(&s_pcap_host_in, &s_pcap_active)) {
         return;
     }
     uint32_t tail = s_pcap_tail;                                   /* sole producer */
     uint32_t head = __atomic_load_n(&s_pcap_head, __ATOMIC_ACQUIRE);
     if ((tail - head) >= BLE_PCAP_SLOTS) {
         s_pcap_drop++;                                             /* ring full — drop this advert */
+        nocsif_ring_leave(&s_pcap_host_in);
         return;
     }
     ble_pcap_slot_t *s = &s_pcap_ring[tail & (BLE_PCAP_SLOTS - 1)];
@@ -878,6 +885,7 @@ static inline void pcap_push(const struct ble_gap_disc_desc *d)
         memcpy(s->data, d->data, n);
     }
     __atomic_store_n(&s_pcap_tail, tail + 1, __ATOMIC_RELEASE);
+    nocsif_ring_leave(&s_pcap_host_in);
 }
 
 /* Reads a little-endian int32 (ODID latitude/longitude are stored as deg * 1e7). */
@@ -1329,13 +1337,27 @@ static const struct { uint16_t model; const char *lbl; } k_apple_models[] = {
 };
 #define RT_APPLE_MODEL_N ((int)(sizeof k_apple_models / sizeof k_apple_models[0]))
 
-/* Google Fast Pair models (24-bit) — Android pairing pop-up. */
+/* Google Fast Pair models (24-bit) — Android "device connecting" half-sheet. A Pixel de-duplicates by
+ * advertiser MAC and rate-limits repeats, and it only surfaces registered model IDs, so the lever for
+ * reliable coverage is VARIETY (many real IDs cycled on a fresh random MAC per tick — see rt_tick). These
+ * are the registered IDs the public Flipper/Momentum ble reference ships (proven to surface on Android);
+ * the last is the generic "setup" ID that pops without a model match. */
 static const struct { uint32_t model; const char *lbl; } k_fastpair[] = {
-    { 0xCD8256, "popup: Bose NC 700 (FP)" },
-    { 0x92BBBD, "popup: Pixel Buds (FP)"  },
-    { 0x0E30C3, "popup: Galaxy Buds (FP)" },
+    { 0xCD8256, "popup: Bose NC 700 (FP)"  },
+    { 0xF52494, "popup: JBL Buds Pro (FP)" },
+    { 0x718FA4, "popup: JBL Live 300 (FP)" },
+    { 0x821F66, "popup: JBL Flip 6 (FP)"   },
+    { 0x92BBBD, "popup: Pixel Buds (FP)"   },
+    { 0x0E30C3, "popup: Galaxy Buds (FP)"  },
+    { 0x92ADC9, "popup: generic setup (FP)"},
 };
 #define RT_FASTPAIR_N ((int)(sizeof k_fastpair / sizeof k_fastpair[0]))
+
+/* Google Fast Pair — NON-discoverable "nearby device" frame (subsequent-pairing / account-key path). A
+ * real device advertises an account-key Bloom filter + salt here; with no stored key this is a synthetic
+ * (per-tick random) filter, which drives Android's quieter "devices nearby" notification path rather than
+ * the big half-sheet. One synthetic variant (the random bytes keep each tick fresh). */
+#define RT_FP_NEARBY_N 1
 
 /* Samsung EasySetup Buds models (24-bit) — Galaxy "connect Buds" pop-up (Samsung phones). */
 static const struct { uint32_t model; const char *lbl; } k_sam_buds[] = {
@@ -1356,7 +1378,8 @@ static const struct { uint8_t model; const char *lbl; } k_sam_watch[] = {
 /* Device pop-up advert payloads (Apple/Google/Samsung/MS) with hardware-random auth tag, battery and MAC fields. */
 static int rt_build_popup(uint8_t *o, int v)
 {
-    const int total = RT_APPLE_ACT_N + RT_APPLE_MODEL_N + RT_FASTPAIR_N + RT_SAM_BUDS_N + RT_SAM_WATCH_N + 1;
+    const int total = RT_APPLE_ACT_N + RT_APPLE_MODEL_N + RT_FASTPAIR_N + RT_FP_NEARBY_N +
+                      RT_SAM_BUDS_N + RT_SAM_WATCH_N + 1;
     int idx = (((v % total) + total) % total);
     int i = 0;
     int base = 0;
@@ -1400,6 +1423,15 @@ static int rt_build_popup(uint8_t *o, int v)
         o[i++] = 0x02; o[i++] = 0x0A;                                 /* Tx power level AD     */
         o[i++] = (uint8_t)((esp_random() % 120) - 100);              /* -100..+19 dBm         */
         s_rt_variant_lbl = k_fastpair[k].lbl;
+    } else if (idx < (base += RT_FP_NEARBY_N)) {      /* Google Fast Pair — non-discoverable "nearby" (16 bytes) */
+        o[i++] = 0x02; o[i++] = 0x01; o[i++] = 0x06;                  /* Flags AD (real nearby frames carry it) */
+        o[i++] = 0x03; o[i++] = 0x03; o[i++] = 0x2C; o[i++] = 0xFE;   /* svc UUID list: 0xFE2C */
+        o[i++] = 0x08; o[i++] = 0x16; o[i++] = 0x2C; o[i++] = 0xFE;   /* svc data (8), 0xFE2C  */
+        o[i++] = 0x20;                                /* account-key filter: 2 bytes, type 0 (show UI) */
+        esp_fill_random(&o[i], 2); i += 2;            /* Bloom filter (synthetic — no stored key)       */
+        o[i++] = 0x11;                                /* salt field: 1 byte, type 1                      */
+        esp_fill_random(&o[i], 1); i += 1;
+        s_rt_variant_lbl = "popup: FP nearby (acct-key)";
     } else if (idx < (base += RT_SAM_BUDS_N)) {       /* Samsung EasySetup — Buds (28 bytes) */
         int k = idx - (base - RT_SAM_BUDS_N);
         uint32_t model = k_sam_buds[k].model;
@@ -1443,6 +1475,18 @@ static void rt_apply(const uint8_t *data, int len, bool random_addr, bool connec
     if (ble_gap_adv_set_data(data, len) != 0) {
         return;                                          /* a rejected payload just skips this tick */
     }
+    if (connectable) {
+        /* The pop-up is the ADV_IND data (the card a target acts on); put the name in the SCAN_RSP so a
+         * central that dials in — or a scanner the owner points at it — sees a real "NocSif" device rather
+         * than a nameless advertiser. Scan-response is a separate 31-byte buffer, so it never crowds the
+         * pop-up payload. */
+        static const char nm[] = "NocSif";
+        struct ble_hs_adv_fields rsp = {0};
+        rsp.name = (const uint8_t *)nm;
+        rsp.name_len = (uint8_t)(sizeof nm - 1);
+        rsp.name_is_complete = 1;
+        ble_gap_adv_rsp_set_fields(&rsp);                /* best-effort; a failure just leaves it nameless */
+    }
     struct ble_gap_adv_params p = {0};
     p.conn_mode = connectable ? BLE_GAP_CONN_MODE_UND : BLE_GAP_CONN_MODE_NON;
     p.disc_mode = BLE_GAP_DISC_MODE_GEN;
@@ -1461,14 +1505,29 @@ static void rt_tick(void *arg)
     if (!s_rt_active) {
         return;
     }
-    /* Connect-to-watch: a device tapped Connect and linked to the watch (ancs_gap_event set s_anc_conn) */
-    if (s_rt_connect && s_anc_conn != BLE_HS_CONN_HANDLE_NONE) {
-        rt_stop_engine();
-        return;
-    }
     if (esp_timer_get_time() >= s_rt_deadline_us) {
         rt_stop_engine();
         return;
+    }
+    /* Connect-to-watch gating. The controller allows ONE link at a time (BT_NIMBLE_MAX_CONNECTIONS=1), so a
+     * target can only dial in when the slot is free. Two cases: */
+    if (s_rt_connect) {
+        if (s_anc_conn != BLE_HS_CONN_HANDLE_NONE) {
+            if (s_rt_target_armed) {
+                /* We had advertised connectably with the slot FREE and now something is linked → a target
+                 * dialed the watch. ancs_gap_event already adopted it as the tracked companion/controllers
+                 * bond; stop re-arming the pop-up advert on the now-taken slot. */
+                rt_stop_engine();
+                return;
+            }
+            /* The owner's phone was already the companion when the run started — it holds the only slot, so
+             * nothing can dial in until it is freed. Keep the run alive (the deadline above still fires) and
+             * say why nothing is advertising instead of silently self-aborting (the old bug: starting the
+             * test while the phone was connected killed it on the first tick). */
+            s_rt_variant_lbl = "connect: free the phone link first";
+            return;
+        }
+        s_rt_target_armed = true;   /* slot is free → this tick advertises a connectable, dial-able advert */
     }
     uint8_t payload[31];
     int len = rt_build_popup(payload, s_rt_variant);
@@ -1493,6 +1552,7 @@ static void rt_start_engine(void)
     }
     s_rt_emitted     = 0;
     s_rt_variant     = 0;
+    s_rt_target_armed = false;                           /* a connection seen before we arm = the companion */
     s_rt_variant_lbl = "starting";
     s_rt_deadline_us = esp_timer_get_time() + (int64_t)s_rt_dur_s * 1000000;
     s_rt_active      = true;
@@ -3083,9 +3143,18 @@ static void pcap_write_one(FILE *f, const ble_pcap_slot_t *s)
     s_pcap_frames++;
 }
 
-/* Opens the file lazily, then drains a bounded chunk of the ring under one /sd lock. Worker task;
- * called once per loop pass while recording is armed. Skips the lock entirely when nothing is
- * pending, so an idle capture costs nothing. */
+/* Give the ring back (~16 KB PSRAM) once nothing records. Worker task (the ring's only consumer), with
+ * s_pcap_active already cleared. */
+static void pcap_ring_free(void)
+{
+    if (s_pcap_ring && nocsif_ring_wait_out(&s_pcap_host_in, 200)) {
+        heap_caps_free(s_pcap_ring);
+        s_pcap_ring = NULL;
+    }
+}
+
+/* Open the file lazily, then drain a bounded chunk of the ring under one /sd lock. Worker task; called
+ * once per loop pass while recording is armed. Skips the lock entirely when nothing is pending. */
 static void pcap_service(void)
 {
     if (!s_pcap_want) {
@@ -3096,6 +3165,7 @@ static void pcap_service(void)
         if (s_pcap_f == NULL) {                         /* open failed — disarm and surface the state */
             s_pcap_want = false;
             s_pcap_active = false;
+            pcap_ring_free();
             return;
         }
         s_pcap_head = s_pcap_tail = s_pcap_drop = 0;     /* fresh ring for this session */
@@ -3142,6 +3212,7 @@ static void pcap_close(void)
         ESP_LOGI(TAG, "pcap: closed (%u adverts, %u bytes, %u dropped)",
                  (unsigned)s_pcap_frames, (unsigned)s_pcap_bytes, (unsigned)s_pcap_drop);
     }
+    pcap_ring_free();
     if (s_pcap_state == BPCAP_REC) {
         s_pcap_state = BPCAP_OFF;
     }
@@ -3364,7 +3435,8 @@ static void do_pcap_on(void)
             return;
         }
     }
-    if (!s_host_up && !bring_up()) {            /* the radio has to be up to hear any adverts */
+    if (!s_host_up && !bring_up()) {            /* need the radio up to hear adverts */
+        pcap_ring_free();
         s_pcap_state = BPCAP_ERR;
         return;
     }
@@ -5204,6 +5276,7 @@ static void fill_dev_out(const ble_dev_t *tmp, nocsif_ble_dev_t *out)
     memcpy(out->addr, tmp->addr, 6);
     out->addr_type     = tmp->addr_type;
     memcpy(out->name, tmp->name, sizeof out->name);
+    snprintf(out->label, sizeof out->label, "%s", nocsif_ble_label_lookup(tmp->addr, tmp->addr_type));   /* RAM cache */
     out->rssi          = tmp->rssi;
     out->tx_pwr        = tmp->tx_pwr;
     out->tx_pwr_ok     = tmp->tx_pwr_ok;

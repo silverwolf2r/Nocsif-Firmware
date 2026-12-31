@@ -53,6 +53,7 @@
 #include "xl9555.h"           /* nocsif_xl9555_set_output (antenna selector IO11) */
 #include "settings.h"         /* nocsif_settings_get/set_str (persisted survey omit list) */
 #include "usb_gadget.h"       /* nocsif_usb_gadget_claim_sd/release_sd (own /sd for the .sub writer) */
+#include "meshtastic.h"       /* the Meshtastic protocol: this file only does its radio */
 
 static const char *TAG = "lora";
 
@@ -155,6 +156,7 @@ typedef enum { CMD_SELFTEST, CMD_SEND, CMD_LISTEN_ON, CMD_LISTEN_OFF,
                CMD_CAP_ON, CMD_CAP_OFF, CMD_CAP_RESUME, CMD_CAP_END,
                CMD_CAP_SAVE, CMD_CAP_LOAD, CMD_CAP_REPLAY,
                CMD_TX_FILE, CMD_DEBRUIJN, CMD_TX_STOP, CMD_OOK_TX,
+               CMD_WATCH_ON, CMD_WATCH_OFF, CMD_WATCH_SELFTEST, CMD_MESH_ON, CMD_MESH_OFF,
                CMD_DEINIT } lora_cmd_type_t;
 typedef struct {
     lora_cmd_type_t type;
@@ -333,13 +335,25 @@ static volatile bool    s_scanning;        /* radio is in the channel-activity b
 static volatile bool    s_surveying;       /* radio is in the fine band survey (BW500) */
 static volatile bool    s_hunting;         /* radio is parked on one freq streaming RSSI (hunt) */
 static volatile bool    s_want_deinit;     /* worker asked to tear itself down (free the 8 KB stack) */
+/* The two background modes. They leave the modem in a setup of their own (s_foreign); bg_release() ends them and
+ * restores the default one before any other mode uses the radio. */
+static volatile uint32_t s_watching;       /* frequency watches: the plan's number, 0 = off */
+static volatile bool     s_meshing;        /* Meshtastic receive + send */
+static bool              s_foreign;
 static uint32_t         s_node_id;
 static uint16_t         s_seq;
 static volatile uint32_t s_tx_count;
 
 extern "C" bool nocsif_lora_available(void) { return s_available; }
 extern "C" bool nocsif_lora_listening(void) { return s_listening; }
-extern "C" uint32_t nocsif_lora_node_id(void) { return s_node_id; }
+/* The low 4 bytes of the factory MAC: known before the worker runs. */
+extern "C" uint32_t nocsif_lora_node_id(void)
+{
+    uint8_t mac[6];
+    if (s_node_id == 0 && esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK)
+        s_node_id = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) | ((uint32_t)mac[4] << 8) | mac[5];
+    return s_node_id;
+}
 extern "C" const char *nocsif_lora_status_str(void)  { return s_status[s_status_i]; }
 extern "C" const char *nocsif_lora_readout_str(void) { return s_readout[s_readout_i]; }
 extern "C" bool nocsif_lora_activity_scanning(void)  { return s_scanning; }
@@ -681,6 +695,8 @@ static void bring_up_locked(void)
         s_mod->spiConfig.timeout = LORA_BUSY_TIMEOUT_MS;
         s_radio = new SX1262(s_mod);
     }
+    s_radio->standbyXOSC = false;
+    s_foreign = false;
 
     int st = s_radio->begin(LORA_FREQ_MHZ, LORA_BW_KHZ, LORA_SF, LORA_CR,
                             LORA_SYNC_WORD, LORA_POWER_DBM, LORA_PREAMBLE, LORA_TCXO_V, LORA_USE_LDO);
@@ -841,6 +857,15 @@ static void activity_sweep(void)
     portEXIT_CRITICAL(&s_act_mux);
 }
 
+/* Back to the messaging channel after a mode that tuned elsewhere (they restore the bandwidth, not the
+ * frequency). Lock held, radio up. */
+static void home_tune_locked(void)
+{
+    s_radio->standby();
+    s_radio->setFrequency(LORA_FREQ_MHZ);
+    s_radio->setBandwidth(LORA_BW_KHZ);
+}
+
 static void do_send(const char *text)
 {
     if (!nocsif_sdcard_lock(3000)) {
@@ -852,8 +877,10 @@ static void do_send(const char *text)
     if (s_brought_up) {
         uint8_t frame[sizeof(lora_hdr_t) + LORA_TEXT_MAX];
         size_t flen = build_text_frame(frame, text);
+        if (!s_listening) home_tune_locked();
         int st = s_radio->transmit(frame, flen);
         if (s_listening) s_radio->startReceive();   /* return to RX after the TX */
+        else if (s_surveying) s_radio->setBandwidth(s_survey_bw_khz);   /* the Cell-Band watch's survey goes on */
         if (st == RADIOLIB_ERR_NONE) {
             s_tx_count++;
             ESP_LOGI(TAG, "tx msg #%lu seq %u (%u B): \"%s\"",
@@ -874,8 +901,14 @@ static void do_send(const char *text)
     nocsif_sdcard_unlock();
 }
 
+static void do_carrier_stop(void);
+
 static void do_listen(bool on)
 {
+    if (on) {                      /* a background survey must not keep hopping under the message receiver */
+        s_scanning = s_surveying = s_hunting = s_capturing = s_cellprobe = false;
+        if (s_carrier) do_carrier_stop();
+    }
     if (!nocsif_sdcard_lock(3000)) {
         publish_status("busy");
         return;
@@ -883,6 +916,7 @@ static void do_listen(bool on)
     if (!s_brought_up) bring_up_locked();
     if (s_brought_up) {
         if (on) {
+            home_tune_locked();
             int st = s_radio->startReceive();
             s_listening = (st == RADIOLIB_ERR_NONE);
             ESP_LOGI(TAG, "listen ON -> startReceive %d", st);
@@ -2391,16 +2425,498 @@ static void do_selftest(void)
     ESP_LOGW(TAG, "======================================================================");
 }
 
-/* Full teardown (Signal-Hunt radio hand-off): stops all activity, sleeps
- * the SX1262, drops the ALDO3 rail, and flags the worker loop to exit so
- * its ~8 KB stack + the command queue are freed — WiFi needs that RAM to
- * re-init after LoRa borrowed it. Runs on the worker (it owns the radio +
- * the shared SPI3 bus). s_radio/s_hal/s_mod are kept (small heap objects);
- * the next bring-up powers the rail back + re-begins. */
+/* ==== Background modes: frequency watches (Signal Alerts) and Meshtastic ======================================
+ * Both run for hours behind the other screens, so they are guests: they start only while nothing else uses the
+ * radio, and bg_release() puts the default setup back before another mode's command runs (lora_task). */
+#define WATCH_TURN_BINS    8       /* frequencies of one window before the next window's turn */
+#define WATCH_ONE_MHZ      0.25f   /* up to this wide a window is one look at 250 kHz ... */
+#define WATCH_STEP_MHZ     0.5f    /* ... wider ones are gone through in 500 kHz steps */
+#define WATCH_PARK_MS      5       /* one frequency only: a reading every 5 ms */
+#define WATCH_RETUNE_US    (10 * 1000 * 1000)   /* ... and tuned afresh every 10 s */
+#define WATCH_CAL_MHZ      20.0f   /* image calibration again after a move this far (RadioLib's own limit) */
+#define WATCH_LOW_X2       (-250)  /* below -125 dBm: under the thermal noise of 250 kHz, so not a reading */
+#define WATCH_SETTLE_MS    3       /* measured on the watch (`test t=lora-watch`): level from 2 ms after a hop, 433-915 MHz */
+static volatile uint8_t s_watch_settle = WATCH_SETTLE_MS;
+
+typedef struct {
+    /* the request (LVGL task -> worker) and the results (worker -> LVGL task), under s_bg_mux */
+    nocsif_lora_win_t        req[NOCSIF_LORA_WATCHES];
+    int                      req_n;
+    uint32_t                 req_plan;
+    nocsif_lora_watch_read_t out[NOCSIF_LORA_WATCHES];
+    /* worker only */
+    int      n, total, turn;
+    int      cur[NOCSIF_LORA_WATCHES];
+    int64_t  pass_us[NOCSIF_LORA_WATCHES];
+    float    cal_mhz, bw;          /* what the radio was calibrated for / set to; 0 = unknown */
+    int64_t  parked_us;            /* the only frequency: tuned to it at this time, 0 = not yet */
+    /* Meshtastic, worker only (the counters are read by others: a torn read is harmless) */
+    nocsif_mt_cfg_t mcfg;
+    int64_t  tx_at;                /* the next text may go out from this time on, 0 = draw a delay first */
+    int64_t  busy_us, noise_us;
+    int64_t  start_us;             /* a packet seemed to start at this time, 0 = no */
+    int64_t  doubt_us;             /* the channel counts as busy since then and no packet was heard, 0 = no */
+    int      tries;                /* times the channel was busy for this one */
+    bool     rearm;                /* the receiver must be started again */
+    float    noise;
+    nocsif_lora_mesh_radio_t mr;
+} bg_t;
+static bg_t         *s_bg;         /* PSRAM, from the first start on */
+static portMUX_TYPE  s_bg_mux = portMUX_INITIALIZER_UNLOCKED;
+
+static int  radio_begin_default(void);
+static bool radio_in_use(void)     /* by a mode other than the two background ones */
+{
+    return s_listening || s_scanning || s_surveying || s_hunting || s_carrier || s_cellprobe || s_capturing || s_ook_active;
+}
+
+/* End both and give the radio back in the default setup. */
+static void bg_release(void)
+{
+    const bool was = s_watching || s_meshing;
+    s_watching = 0;
+    s_meshing  = false;
+    if (s_foreign && s_brought_up && nocsif_sdcard_lock(3000)) {
+        s_radio->standbyXOSC = false;
+        const int st = radio_begin_default();
+        s_radio->standby();
+        nocsif_sdcard_unlock();
+        s_foreign = false;
+        if (st != RADIOLIB_ERR_NONE) ESP_LOGW(TAG, "default radio setup: %d", st);
+    }
+    if (was) { publish_status("idle"); publish_readout("Idle."); }
+}
+
+/* ---- frequency watches ---- */
+static void watch_radio_locked(void)   /* after begin(): the next look sets frequency, bandwidth and calibration */
+{
+    s_radio->standbyXOSC = true;       /* keep the crystal running between looks: a hop then needs no 5 ms start */
+    s_foreign      = true;
+    s_bg->cal_mhz  = 0;
+    s_bg->bw       = 0;
+    s_bg->parked_us = 0;
+}
+
+static void do_watch_on(void)
+{
+    if (!s_bg || radio_in_use()) return;
+    if (s_meshing) bg_release();
+    if (!nocsif_sdcard_lock(3000)) { publish_status("busy"); return; }
+    if (!s_brought_up) bring_up_locked();
+    if (s_brought_up) watch_radio_locked();
+    nocsif_sdcard_unlock();
+    if (!s_brought_up) return;
+
+    bg_t *b = s_bg;
+    b->turn = b->total = 0;
+    const int64_t now = esp_timer_get_time();
+    portENTER_CRITICAL(&s_bg_mux);
+    b->n = b->req_n;
+    for (int w = 0; w < b->n; w++) {
+        const float lo = b->req[w].lo, width = b->req[w].hi - lo;
+        nocsif_lora_watch_read_t *o = &b->out[w];
+        memset(o, 0, sizeof *o);
+        o->bins = width <= WATCH_ONE_MHZ + 0.001f ? 1 : (int)ceilf(width / WATCH_STEP_MHZ - 0.001f);
+        if (o->bins < 1) o->bins = 1;
+        if (o->bins > NOCSIF_LORA_WATCH_BINS) o->bins = NOCSIF_LORA_WATCH_BINS;
+        o->step_mhz = width / (float)o->bins;
+        o->mhz0     = lo + o->step_mhz / 2;
+        o->bw_khz   = o->step_mhz <= WATCH_ONE_MHZ + 0.001f ? 250 : 500;
+        for (int i = 0; i < NOCSIF_LORA_WATCH_BINS; i++) o->cur_x2[i] = o->max_x2[i] = NOCSIF_LORA_WATCH_NONE;
+        b->cur[w]     = 0;
+        b->pass_us[w] = now;
+        b->total     += o->bins;
+    }
+    const uint32_t plan = b->req_plan;
+    portEXIT_CRITICAL(&s_bg_mux);
+    s_watching = plan;
+    publish_status("watch");
+    char line[64];
+    snprintf(line, sizeof line, "Watching %d window%s", b->n, b->n == 1 ? "" : "s");
+    publish_readout(line);
+    ESP_LOGI(TAG, "frequency watch ON: plan %lu, %d windows, %d frequencies, settle %u ms", (unsigned long)plan, b->n, b->total,
+             (unsigned)s_watch_settle);
+}
+
+/* Tune and start receiving. Lock held. false: the chip does not answer. *slow = it needs the long settling time. */
+static bool watch_hop_locked(float f, float bw, bool *slow)
+{
+    bg_t *b = s_bg;
+    const bool cal = b->cal_mhz <= 0 || fabsf(f - b->cal_mhz) >= WATCH_CAL_MHZ;
+    const int st = cal ? s_radio->standby(RADIOLIB_SX126X_STANDBY_RC) : s_radio->standby();
+    if (st == RADIOLIB_ERR_SPI_CMD_TIMEOUT) return false;
+    if (cal) { s_radio->calibrateImage(f); b->cal_mhz = f; }
+    s_radio->setFrequency(f, true);
+    if (b->bw != bw) { s_radio->setBandwidth(bw); b->bw = bw; }
+    s_radio->startReceive();
+    *slow = cal;
+    return true;
+}
+
+/* One turn: up to WATCH_TURN_BINS frequencies of one window. The bus is free while the receiver settles.
+ * Returns how long to pause before the next turn. */
+static uint32_t watch_turn(void)
+{
+    bg_t *b = s_bg;
+    if (!s_brought_up || b->n <= 0) return 100;
+    const int w = b->turn;
+    nocsif_lora_watch_read_t *o = &b->out[w];          /* its plan fields change only on this task */
+    for (int k = 0; k < WATCH_TURN_BINS; k++) {
+        const int i = b->cur[w];
+        int16_t   r = NOCSIF_LORA_WATCH_NONE;
+        const int64_t t0 = esp_timer_get_time();
+        const bool parked = b->total == 1 && b->parked_us && t0 - b->parked_us < WATCH_RETUNE_US;
+        bool tuned = parked, slow = false;
+        if (!parked && nocsif_sdcard_lock(1000)) {
+            tuned = watch_hop_locked(o->mhz0 + (float)i * o->step_mhz, (float)o->bw_khz, &slow);
+            nocsif_sdcard_unlock();
+            if (!tuned) { radio_recover("frequency watch"); return 100; }
+            b->parked_us = t0;
+            vTaskDelay(pdMS_TO_TICKS(slow && s_watch_settle < LORA_ACT_SETTLE_MS ? LORA_ACT_SETTLE_MS : s_watch_settle));
+        }
+        if (tuned && nocsif_sdcard_lock(1000)) {
+            r = (int16_t)lroundf(s_radio->getRSSI(false) * 2.0f);
+            nocsif_sdcard_unlock();
+            if (r < WATCH_LOW_X2) r = NOCSIF_LORA_WATCH_NONE;
+        }
+        const int64_t now = esp_timer_get_time();
+        const bool last = i + 1 >= o->bins;
+        portENTER_CRITICAL(&s_bg_mux);
+        if (r == NOCSIF_LORA_WATCH_NONE) o->unread++;
+        else {
+            o->cur_x2[i] = r;
+            if (r > o->max_x2[i]) o->max_x2[i] = r;
+        }
+        if (last) { o->passes++; o->pass_ms = (uint32_t)((now - b->pass_us[w]) / 1000); b->pass_us[w] = now; }
+        portEXIT_CRITICAL(&s_bg_mux);
+        b->cur[w] = last ? 0 : i + 1;
+        if (last) break;                               /* a short window is not read twice in one turn */
+    }
+    b->turn = (w + 1) % b->n;
+    if (b->total == 1) return WATCH_PARK_MS;
+    return b->turn == 0 ? esp_random() % 11 : 0;       /* a varying round: a steady one could always miss a periodic sender */
+}
+
+/* Bench: how long after a hop is the reading valid? Hops between two frequencies and reads the signal strength
+ * every ~0.5 ms after the receiver was started, once with the crystal kept running and once without. Passive. */
+static void do_watch_selftest(void)
+{
+    enum { SLOTS = 24, ROUNDS = 40 };
+    static const float k_f[] = { 433.92f, 868.30f, 906.875f, 915.0f };
+    ESP_LOGW(TAG, "==== frequency-watch settling self-test ====");
+    if (!s_bg) return;
+    for (int x = 1; x >= 0; x--) {
+        for (unsigned fi = 0; fi < sizeof k_f / sizeof k_f[0]; fi++) {
+            int32_t sum[SLOTS] = {0}; int cnt[SLOTS] = {0}, none[SLOTS] = {0};
+            int64_t hop_us = 0;
+            for (int r = 0; r < ROUNDS; r++) {
+                if (!nocsif_sdcard_lock(1000)) continue;
+                if (!s_brought_up) bring_up_locked();
+                if (!s_brought_up) { nocsif_sdcard_unlock(); return; }
+                if (r == 0) { watch_radio_locked(); s_radio->standbyXOSC = x != 0; }
+                bool slow;
+                (void)watch_hop_locked(k_f[fi] + 3.0f, 250.0f, &slow);      /* somewhere else first */
+                s_hal->delay(8);
+                const int64_t h0 = esp_timer_get_time();
+                (void)watch_hop_locked(k_f[fi], 250.0f, &slow);
+                const int64_t t0 = esp_timer_get_time();
+                hop_us += t0 - h0;
+                for (;;) {
+                    const float v = s_radio->getRSSI(false);
+                    const int s = (int)((esp_timer_get_time() - t0) / 500);
+                    if (s >= SLOTS) break;
+                    if (v * 2 < WATCH_LOW_X2) none[s]++;
+                    else { sum[s] += (int32_t)lroundf(v * 10); cnt[s]++; }
+                    esp_rom_delay_us(150);
+                }
+                nocsif_sdcard_unlock();
+                vTaskDelay(1);
+            }
+            char line[SLOTS * 9 + 8]; int o = 0;
+            for (int s = 0; s < SLOTS && o < (int)sizeof line - 12; s++)
+                o += snprintf(line + o, sizeof line - o, cnt[s] ? "%d/%d " : "-/%d ",
+                              cnt[s] ? (int)(sum[s] / cnt[s] / 10) : none[s], none[s]);
+            ESP_LOGW(TAG, "  %7.3f MHz crystal %s hop %d us; every 0.5 ms dBm/invalid: %s", (double)k_f[fi],
+                     x ? "kept " : "rests", (int)(hop_us / ROUNDS), line);
+        }
+    }
+    bg_release();
+    ESP_LOGW(TAG, "---- done: a reading is valid from the slot on where the numbers stay level ----");
+}
+
+/* ---- Meshtastic ---- */
+/* Receive, and note the start of a packet too: mesh_send_due() must not interrupt one that has no header yet. */
+static int mesh_rx_locked(void)
+{
+    return s_radio->startReceive(RADIOLIB_SX126X_RX_TIMEOUT_INF, RADIOLIB_IRQ_RX_DEFAULT_FLAGS | (1UL << RADIOLIB_IRQ_PREAMBLE_DETECTED),
+                                 RADIOLIB_IRQ_RX_DEFAULT_MASK, 0);
+}
+
+static int mesh_radio_locked(void)     /* the modem as the network wants it, receiving. Lock held */
+{
+    bg_t *b = s_bg;
+    nocsif_mt_cfg_get(&b->mcfg);
+    const nocsif_mt_preset_t *p = nocsif_mt_preset(b->mcfg.preset);
+    s_radio->standbyXOSC = false;
+    s_foreign = true;
+    int st = s_radio->begin(nocsif_mt_freq(), p->bw_khz, p->sf, p->cr, NOCSIF_MT_SYNC_WORD, (int8_t)b->mcfg.dbm,
+                            NOCSIF_MT_PREAMBLE, LORA_TCXO_V, LORA_USE_LDO);
+    if (st != RADIOLIB_ERR_NONE) return st;
+    s_radio->setCurrentLimit(140.0f);  /* the 60 mA that begin() sets starve the amplifier above ~14 dBm */
+    s_radio->setRxBoostedGainMode(true);
+    return mesh_rx_locked();
+}
+
+static void do_mesh_on(void)
+{
+    if (!s_bg || radio_in_use() || nocsif_mt_freq() <= 0) return;
+    s_watching = 0;
+    if (!nocsif_sdcard_lock(3000)) { publish_status("busy"); return; }
+    if (!s_brought_up) bring_up_locked();
+    int st = RADIOLIB_ERR_UNKNOWN;
+    if (s_brought_up) st = mesh_radio_locked();
+    nocsif_sdcard_unlock();
+    if (!s_brought_up) return;
+    s_meshing = st == RADIOLIB_ERR_NONE;
+    s_bg->tx_at = s_bg->busy_us = s_bg->start_us = s_bg->doubt_us = 0;
+    s_bg->tries = 0;
+    s_bg->rearm = false;
+    s_bg->noise = 0;
+    s_bg->mr.noise_dbm = 0;
+    publish_status(s_meshing ? "mesh" : "err");
+    char line[80];
+    if (s_meshing) snprintf(line, sizeof line, "Meshtastic %s, %.3f MHz", nocsif_mt_preset(s_bg->mcfg.preset)->name, (double)nocsif_mt_freq());
+    else           snprintf(line, sizeof line, "Meshtastic radio setup failed (%d)", st);
+    publish_readout(line);
+    ESP_LOGI(TAG, "%s", line);
+}
+
+static void mesh_receive_again(void)
+{
+    s_bg->rearm = true;
+    if (!nocsif_sdcard_lock(1000)) return;             /* the next poll tries again */
+    if (mesh_rx_locked() == RADIOLIB_ERR_NONE) s_bg->rearm = false;
+    nocsif_sdcard_unlock();
+}
+
+/* Wait for the chip to raise DIO1; the bus stays free. */
+static bool dio1_within(uint32_t ms)
+{
+    for (const int64_t end = esp_timer_get_time() + (int64_t)ms * 1000; !gpio_get_level((gpio_num_t)LORA_PIN_DIO1); vTaskDelay(1))
+        if (esp_timer_get_time() > end) return false;
+    return true;
+}
+
+/* A text is due: listen for others first, then send. The delays are Meshtastic's own scheme: slots long enough to
+ * notice another sender, a random number of them, the range doubling each time the channel was busy.
+ * Near strong interference the check (CAD) says "busy" with nobody sending. No packet lasts longer than longest_us, so
+ * busy for that long with none heard is noise, and the text goes out. */
+static void mesh_send_due(int64_t now)
+{
+    bg_t *b = s_bg;
+    const nocsif_mt_preset_t *p = nocsif_mt_preset(b->mcfg.preset);
+    const uint32_t sym_us  = (uint32_t)((float)(1u << p->sf) * 1000.0f / p->bw_khz);
+    const uint32_t slot_us = sym_us * 5 / 2 + 7600;
+    const int64_t  longest_us = (int64_t)nocsif_mt_airtime_ms(b->mcfg.preset, NOCSIF_MT_FRAME_MAX) * 1000;
+#define MESH_BACKOFF() (now + (int64_t)slot_us * (1 + esp_random() % (8u << (b->tries < 5 ? b->tries : 5))))
+    if (b->tx_at == 0) { b->tx_at = MESH_BACKOFF(); return; }
+    if (now < b->tx_at) return;
+
+    if (!nocsif_sdcard_lock(500)) return;
+    const uint32_t irq = s_radio->getIrqFlags();
+    if (irq & RADIOLIB_SX126X_IRQ_RX_DONE) { nocsif_sdcard_unlock(); return; }          /* read that one first */
+    if (irq & RADIOLIB_SX126X_IRQ_HEADER_VALID) {                                       /* a packet is coming in: let it end */
+        b->start_us = b->doubt_us = 0;
+        if (b->busy_us == 0) b->busy_us = now;
+        if (now - b->busy_us < longest_us) {
+            nocsif_sdcard_unlock();
+            b->tx_at = now + 50000;
+            return;
+        }
+    } else if (irq & RADIOLIB_SX126X_IRQ_PREAMBLE_DETECTED) {                           /* one may be starting: its header is */
+        if (b->start_us == 0) b->start_us = now;                                        /* there within 32 symbols, or it was noise */
+        if (now - b->start_us < (int64_t)sym_us * 32) {
+            nocsif_sdcard_unlock();
+            b->tx_at = now + 20000;
+            return;
+        }
+    }
+    b->busy_us = b->start_us = 0;
+    int st = s_radio->startChannelScan();
+    nocsif_sdcard_unlock();
+    const bool answered = st == RADIOLIB_ERR_NONE && dio1_within(sym_us * 10 / 1000 + 30);
+
+    uint8_t frame[NOCSIF_MT_FRAME_MAX];
+    int     len = 0, h = -1;
+    if (!nocsif_sdcard_lock(1000)) { b->rearm = true; return; }
+    const bool free = answered && s_radio->getChannelScanResult() == RADIOLIB_CHANNEL_FREE;
+    if (free) b->mr.cad_free++;
+    else if (answered) {
+        b->mr.cad_busy++;
+        b->tries++;
+        if (b->doubt_us == 0) b->doubt_us = now;
+    }
+    const bool noise = !free && answered && now - b->doubt_us >= longest_us;
+    if (noise) b->mr.cad_noise++;
+    if (free || noise) h = nocsif_mt_tx_next(frame, &len, now);
+    if (h < 0) {                                       /* somebody sends (receive it), or nothing to send after all */
+        b->rearm = mesh_rx_locked() != RADIOLIB_ERR_NONE;
+        nocsif_sdcard_unlock();
+        if (free || noise) { b->tx_at = b->doubt_us = 0; b->tries = 0; return; }
+        b->tx_at = MESH_BACKOFF();
+        const int64_t end = b->doubt_us + longest_us + (int64_t)slot_us * (esp_random() % 8);
+        if (b->doubt_us && b->tx_at > end) b->tx_at = end;
+        return;
+    }
+    st = s_radio->startTransmit(frame, (size_t)len);
+    nocsif_sdcard_unlock();
+    const uint32_t air = nocsif_mt_airtime_ms(b->mcfg.preset, len);
+    const bool sent = st == RADIOLIB_ERR_NONE && dio1_within(air + 500);
+    if (nocsif_sdcard_lock(3000)) {
+        s_radio->finishTransmit();
+        b->rearm = mesh_rx_locked() != RADIOLIB_ERR_NONE;
+        nocsif_sdcard_unlock();
+    } else b->rearm = true;
+    if (sent) b->mr.tx_ms += air;
+    nocsif_mt_tx_result(h, sent, esp_timer_get_time());
+    b->tx_at = b->doubt_us = 0;
+    b->tries = 0;
+    ESP_LOGI(TAG, "meshtastic: %d bytes %s (%d dBm, %u ms on air)", len, sent ? "sent" : "NOT sent", b->mcfg.dbm, (unsigned)air);
+#undef MESH_BACKOFF
+}
+
+static void mesh_poll(void)
+{
+    if (!s_brought_up || !s_meshing) return;
+    bg_t *b = s_bg;
+    if (b->rearm) { mesh_receive_again(); if (b->rearm) return; }
+    int64_t now = esp_timer_get_time();
+    if (gpio_get_level((gpio_num_t)LORA_PIN_DIO1)) {
+        if (!nocsif_sdcard_lock(1000)) return;
+        uint8_t buf[256];
+        size_t  n = s_radio->getPacketLength();
+        if (n > sizeof buf) n = sizeof buf;
+        const int st   = s_radio->readData(buf, n);
+        const int rssi = (int)lroundf(s_radio->getRSSI()), snr_x4 = (int)lroundf(s_radio->getSNR() * 4.0f);
+        b->rearm = mesh_rx_locked() != RADIOLIB_ERR_NONE;
+        nocsif_sdcard_unlock();
+        b->mr.rx_irq++;
+        b->busy_us = b->start_us = b->doubt_us = 0;
+        if (st == RADIOLIB_ERR_NONE && n > 0) {
+            const nocsif_mt_rx_t k = nocsif_mt_rx(buf, (int)n, rssi, snr_x4, now);
+            ESP_LOGD(TAG, "meshtastic: %u bytes, kind %d, %d dBm", (unsigned)n, (int)k, rssi);
+        } else {
+            nocsif_mt_rx_crc_error();
+        }
+        return;
+    }
+    if (nocsif_mt_tx_due(now)) mesh_send_due(now);
+    else if (now - b->noise_us > 1000000) {            /* once a second: the strength between packets */
+        b->noise_us = now;
+        if (nocsif_sdcard_lock(100)) {
+            const float v = s_radio->getRSSI(false);
+            nocsif_sdcard_unlock();
+            if (v * 2 >= WATCH_LOW_X2) {
+                b->noise = b->noise == 0 ? v : b->noise + (v - b->noise) / 8;
+                b->mr.noise_dbm = (int)lroundf(b->noise);
+            }
+        }
+    }
+}
+
+/* ---- requests (any task) ---- */
+static void post_cmd(lora_cmd_type_t type, const char *text);
+static bool bg_block(void)
+{
+    if (s_bg == nullptr) s_bg = (bg_t *)heap_caps_calloc(1, sizeof *s_bg, MALLOC_CAP_SPIRAM);
+    return s_bg != nullptr;
+}
+extern "C" uint32_t nocsif_lora_watch_start(const nocsif_lora_win_t *win, int n)
+{
+    static uint32_t s_plan;
+    if (!win || n <= 0 || s_cmd_q == nullptr || uxQueueSpacesAvailable(s_cmd_q) == 0 || !bg_block()) return 0;
+    if (n > NOCSIF_LORA_WATCHES) n = NOCSIF_LORA_WATCHES;
+    if (++s_plan == 0) s_plan = 1;
+    portENTER_CRITICAL(&s_bg_mux);
+    for (int i = 0; i < n; i++) {
+        float lo = win[i].lo, hi = win[i].hi;
+        if (hi < lo) { const float x = lo; lo = hi; hi = x; }
+        if (lo < NOCSIF_LORA_RANGE_MIN_MHZ) lo = NOCSIF_LORA_RANGE_MIN_MHZ;
+        if (hi > NOCSIF_LORA_RANGE_MAX_MHZ) hi = NOCSIF_LORA_RANGE_MAX_MHZ;
+        if (hi < lo) hi = lo;
+        s_bg->req[i] = { lo, hi };
+    }
+    s_bg->req_n    = n;
+    s_bg->req_plan = s_plan;
+    portEXIT_CRITICAL(&s_bg_mux);
+    post_cmd(CMD_WATCH_ON, nullptr);
+    return s_plan;
+}
+extern "C" void     nocsif_lora_watch_stop(void) { post_cmd(CMD_WATCH_OFF, nullptr); }   /* also when the start is still in the queue */
+extern "C" uint32_t nocsif_lora_watching(void)   { return s_watching; }
+extern "C" bool nocsif_lora_watch_drain(int w, nocsif_lora_watch_read_t *out)
+{
+    if (!s_bg || !s_watching || !out || w < 0 || w >= NOCSIF_LORA_WATCHES) return false;
+    bool any = false;
+    portENTER_CRITICAL(&s_bg_mux);
+    *out = s_bg->out[w];
+    for (int i = 0; i < NOCSIF_LORA_WATCH_BINS; i++) s_bg->out[w].max_x2[i] = NOCSIF_LORA_WATCH_NONE;
+    portEXIT_CRITICAL(&s_bg_mux);
+    for (int i = 0; i < out->bins; i++) any |= out->max_x2[i] != NOCSIF_LORA_WATCH_NONE;
+    return any;
+}
+extern "C" int nocsif_lora_watch_settle_ms(int ms)
+{
+    if (ms > 0) s_watch_settle = (uint8_t)(ms > 20 ? 20 : ms);
+    return s_watch_settle;
+}
+extern "C" bool nocsif_lora_request_watch_selftest(void)
+{
+    if (s_cmd_q == nullptr || uxQueueSpacesAvailable(s_cmd_q) == 0 || !bg_block()) return false;
+    post_cmd(CMD_WATCH_SELFTEST, nullptr);
+    return true;
+}
+
+extern "C" bool nocsif_lora_mesh_start(void)
+{
+    if (s_cmd_q == nullptr || uxQueueSpacesAvailable(s_cmd_q) == 0 || !bg_block()) return false;
+    post_cmd(CMD_MESH_ON, nullptr);
+    return true;
+}
+extern "C" void nocsif_lora_mesh_stop(void) { post_cmd(CMD_MESH_OFF, nullptr); }
+extern "C" bool nocsif_lora_meshing(void)   { return s_meshing; }
+extern "C" void nocsif_lora_mesh_radio(nocsif_lora_mesh_radio_t *out)
+{
+    if (!out) return;
+    if (s_bg) *out = s_bg->mr; else memset(out, 0, sizeof *out);
+}
+
+/* What a command is to the background modes: it needs the radio (they let go of it), it ends a mode that cannot be
+ * running while they have the radio (then it must not touch the radio at all), or it is neither. */
+enum { BG_NEITHER, BG_TAKES, BG_STOPS };
+static int cmd_kind(lora_cmd_type_t t)
+{
+    switch (t) {
+        case CMD_WATCH_ON: case CMD_WATCH_OFF: case CMD_MESH_ON: case CMD_MESH_OFF: case CMD_DEINIT:
+        case CMD_SURVEY_RESET: case CMD_SURVEY_RANGE: case CMD_CAP_SAVE: case CMD_CAP_LOAD: case CMD_TX_STOP:
+            return BG_NEITHER;
+        case CMD_LISTEN_OFF: case CMD_ACTIVITY_OFF: case CMD_SURVEY_OFF: case CMD_HUNT_OFF: case CMD_CELLPROBE_OFF:
+        case CMD_CARRIER_OFF: case CMD_CAP_OFF: case CMD_CAP_END:
+            return BG_STOPS;
+        default:
+            return BG_TAKES;
+    }
+}
+
+/* Full teardown (Signal-Hunt radio hand-off): stop all activity, sleep the SX1262, drop the ALDO3 rail,
+ * and flag the worker loop to exit so its ~8 KB stack + the command queue are freed — WiFi needs that RAM
+ * to re-init after LoRa borrowed it. Runs ON the worker (it owns the radio + the shared SPI3 bus).
+ * s_radio/s_hal/s_mod are kept (small heap objects); the next bring-up powers the rail back + re-begins. */
 static void do_deinit(void)
 {
     s_hunting = false; s_surveying = false; s_scanning = false; s_listening = false; s_carrier = false;
     s_capturing = false;
+    s_watching = 0; s_meshing = false;
     s_ook_stop = true; s_ook_active = false;
     if (s_cap) { heap_caps_free(s_cap); s_cap = nullptr; s_cap_head = 0; s_cap_count = 0; }
     if (s_cap_trace) { heap_caps_free(s_cap_trace); s_cap_trace = nullptr; s_cap_trace_n = 0; }
@@ -2451,6 +2967,7 @@ static void radio_recover(const char *why)
     if (s_recover_last_us != 0 && now - s_recover_last_us < LORA_RECOVER_MIN_GAP_US) return;
     s_recover_last_us = now;
     s_recover_count++;
+    s_radio->standbyXOSC = false;
     ESP_LOGE(TAG, "SX1262 not responding (BUSY stuck high, %s) — resetting the radio (#%lu)",
              why, (unsigned long)s_recover_count);
     if (!nocsif_sdcard_lock(3000)) return;           /* retried on the next health check */
@@ -2479,6 +2996,10 @@ static void radio_recover(const char *why)
             s_radio->startReceive();
         } else if (s_listening) {
             s_radio->startReceive();
+        } else if (s_watching) {
+            watch_radio_locked();
+        } else if (s_meshing) {
+            s_bg->rearm = mesh_radio_locked() != RADIOLIB_ERR_NONE;
         }
     }
     nocsif_sdcard_unlock();
@@ -2486,6 +3007,7 @@ static void radio_recover(const char *why)
         ESP_LOGE(TAG, "radio reset failed (%d) — stopping LoRa activity", st);
         s_hunting = false; s_surveying = false; s_scanning = false; s_listening = false;
         s_carrier = false; s_capturing = false;
+        s_watching = 0; s_meshing = false;
         s_brought_up = false;                        /* the next use re-runs the full bring-up */
         publish_status("err");
         publish_readout("LoRa radio stopped responding - reset failed.");
@@ -2530,29 +3052,6 @@ static void do_recover_selftest(void)
              (stuck && st == RADIOLIB_ERR_NONE && busy_low) ? "PASS (stuck radio detected and recovered)" : "FAIL");
 }
 
-/* Idle pause between survey sweeps. 200 ms by default (the foreground Band Survey's pace). The background
- * Signal-Alerts watch shortens it and adds a random jitter while it owns the survey: a sweeping receiver reads
- * each bin once per sweep, so a shorter sweep catches more short bursts, and the jitter stops a fixed sweep
- * period from phase-locking with a periodic emitter (which then always lands between its bursts). Plain
- * scalars written from the LVGL task, read here; a torn read only changes one pause. */
-static volatile uint16_t s_survey_pause_ms  = 200;
-static volatile uint16_t s_survey_jitter_ms = 0;
-static uint32_t survey_pause_ms(void)
-{
-    uint32_t ms = s_survey_pause_ms, j = s_survey_jitter_ms;
-    if (j) ms += esp_random() % (j + 1);
-    return ms;
-}
-extern "C" void nocsif_lora_survey_set_pause_ms(int base_ms, int jitter_ms)
-{
-    if (base_ms < 0) base_ms = 0;
-    if (base_ms > 1000) base_ms = 1000;
-    if (jitter_ms < 0) jitter_ms = 0;
-    if (jitter_ms > 500) jitter_ms = 500;
-    s_survey_pause_ms  = (uint16_t)base_ms;
-    s_survey_jitter_ms = (uint16_t)jitter_ms;
-}
-
 static void lora_task(void *arg)
 {
     (void)arg;
@@ -2560,7 +3059,7 @@ static void lora_task(void *arg)
     for (;;) {
         /* A radio that stopped answering is reset before any mode touches it again. */
         if (s_brought_up && (s_hunting || s_carrier || s_surveying || s_scanning || s_capturing || s_listening ||
-                              s_cellprobe) && radio_busy_stuck()) {
+                              s_cellprobe || s_watching || s_meshing) && radio_busy_stuck()) {
             radio_recover("between commands");
         }
         /* Hunt: poll RSSI fast; carrier: enforce the dead-man; survey/scan: one sweep then pause;
@@ -2569,12 +3068,19 @@ static void lora_task(void *arg)
         if (s_hunting)        { hunt_poll();      wait = pdMS_TO_TICKS(LORA_HUNT_POLL_MS); }
         else if (s_cellprobe) { cellprobe_poll(); wait = pdMS_TO_TICKS(LORA_CP_POLL_MS); }
         else if (s_carrier)   { carrier_tick();   wait = pdMS_TO_TICKS(s_cw_sweep ? 20 : 100); }
-        else if (s_surveying) { survey_sweep();   wait = pdMS_TO_TICKS(survey_pause_ms()); }
+        else if (s_surveying) { survey_sweep();   wait = pdMS_TO_TICKS(200); }
         else if (s_scanning)  { activity_sweep(); wait = pdMS_TO_TICKS(250); }
         else if (s_capturing) { cap_poll();       wait = pdMS_TO_TICKS(60);  }
         else if (s_listening) { rx_poll();        wait = pdMS_TO_TICKS(25);  }
+        else if (s_watching)  { wait = pdMS_TO_TICKS(watch_turn()); }
+        else if (s_meshing)   { mesh_poll();      wait = pdMS_TO_TICKS(10);  }
         else                    wait = portMAX_DELAY;
         if (xQueueReceive(s_cmd_q, &c, wait) == pdTRUE) {
+            if (s_foreign || s_watching || s_meshing) {   /* a background mode has the radio, in its own setup */
+                const int kind = cmd_kind(c.type);
+                if (kind == BG_STOPS) continue;
+                if (kind == BG_TAKES) bg_release();
+            }
             switch (c.type) {
                 case CMD_SELFTEST:     do_selftest();      break;
                 case CMD_SEND:         do_send(c.text);    break;
@@ -2608,6 +3114,11 @@ static void lora_task(void *arg)
                 case CMD_DEBRUIJN:     do_debruijn(c.ival, (int)c.uval2, c.fval, c.uval); break;
                 case CMD_TX_STOP:      s_ook_stop = true; break;
                 case CMD_OOK_TX:       ook_run(s_ook_dur, s_ook_n, s_ook_freq, s_ook_reps, 20, s_ook_max, "ook"); break;
+                case CMD_WATCH_ON:     do_watch_on();      break;
+                case CMD_WATCH_OFF:    if (s_watching) bg_release(); break;
+                case CMD_WATCH_SELFTEST: do_watch_selftest(); break;
+                case CMD_MESH_ON:      do_mesh_on();       break;
+                case CMD_MESH_OFF:     if (s_meshing) bg_release(); break;
                 case CMD_DEINIT:       do_deinit();        break;
             }
         }
@@ -2847,7 +3358,7 @@ extern "C" bool nocsif_lora_lend(bool lend)
         return true;
     }
     if (s_task != nullptr && (s_listening || s_scanning || s_surveying || s_hunting || s_carrier || s_cellprobe || s_capturing || s_ook_active ||
-                              (s_cmd_q != nullptr && uxQueueMessagesWaiting(s_cmd_q) > 0))) return false;
+                              s_watching || s_meshing || (s_cmd_q != nullptr && uxQueueMessagesWaiting(s_cmd_q) > 0))) return false;
     if (s_later == nullptr) s_later = (lora_cmd_t *)heap_caps_calloc(LORA_LATER, sizeof *s_later, MALLOC_CAP_SPIRAM);
     s_lent_back = s_task != nullptr;
     s_lent = true;
@@ -2862,12 +3373,7 @@ extern "C" esp_err_t nocsif_lora_init(void)
     if (s_task != nullptr) {
         return ESP_OK;   /* idempotent */
     }
-    /* Node id = low 4 bytes of the factory MAC (stable per device). */
-    uint8_t mac[6] = {0};
-    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) == ESP_OK) {
-        s_node_id = ((uint32_t)mac[2] << 24) | ((uint32_t)mac[3] << 16) |
-                    ((uint32_t)mac[4] << 8) | mac[5];
-    }
+    (void)nocsif_lora_node_id();   /* set it before the worker logs and sends it */
 
     if (s_lent) { s_lent_back = true; return ESP_ERR_INVALID_STATE; }   /* the receiver has the chip: it comes up afterwards */
 

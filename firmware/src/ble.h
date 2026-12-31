@@ -42,9 +42,11 @@ extern "C" {
 typedef struct {
     uint8_t  addr[6];      /* device address, as NimBLE delivers it (val[0] = LSB)                */
     uint8_t  addr_type;    /* 0=public 1=random 2=public-id 3=random-id (see nocsif_ble_addr_type_str) */
-    char     name[32];     /* NUL-terminated local name from the adv/scan-response; "" if none    */
-    int8_t   rssi;         /* last seen, dBm (negative; closer to 0 means stronger)               */
-    int8_t   tx_pwr;       /* advertised TX-power level, dBm (only valid when tx_pwr_ok)           */
+    char     name[32];     /* NUL-terminated local name from adv / scan-response; "" if none      */
+    char     label[32];    /* the owner's own name for it (ble_labels.h); "" if none. Kept apart from
+                            * `name`, which the skimmer / body-cam checks match on.                */
+    int8_t   rssi;         /* last seen, dBm (negative; closer to 0 = stronger)                   */
+    int8_t   tx_pwr;       /* advertised TX-power level, dBm (valid only when tx_pwr_ok)          */
     bool     tx_pwr_ok;
     uint16_t appearance;   /* GAP appearance code (0 = not advertised)                             */
     bool     appearance_ok;
@@ -65,10 +67,16 @@ typedef struct {
     uint8_t  rsp_len;
 } nocsif_ble_dev_t;
 
-/* Creates the idle worker task. Idempotent; safe to call from the LVGL task as the lazy trigger on
- * first entering a BLE screen. In reliability safe mode it's a no-op and nocsif_ble_available()
- * stays false. Returns ESP_OK once the task exists (or in safe mode). Does NOT bring up the radio
- * stack itself — that happens on the first scan request. */
+/* What to call a device on screen: the owner's name for it, else the advertised one ("" if neither). */
+static inline const char *nocsif_ble_dev_display(const nocsif_ble_dev_t *d)
+{
+    return d->label[0] ? d->label : d->name;
+}
+
+/* Create the idle worker task. Idempotent; safe to call from the LVGL task as the lazy trigger on
+ * first BLE-screen entry. In reliability safe mode this is a no-op and nocsif_ble_available() stays
+ * false. Returns ESP_OK once the task exists (or in safe mode). Does NOT bring the stack up — that
+ * happens on the first scan request. */
 esp_err_t nocsif_ble_init(void);
 
 /* Starts/stops device discovery (the Scan screen's Start/Stop control). Non-blocking — just

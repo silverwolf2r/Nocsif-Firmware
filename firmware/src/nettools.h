@@ -7,8 +7,8 @@
  * (nocsif_wifi_connected()); with no link the requests are refused and the state reads NT_ERR_NOLINK.
  *
  * Capabilities (all authorized-testing, on the operator's own LAN):
- *   - Host discovery: an ICMP echo sweep of the local /24, then per-up-host enrichment — the ARP-cache
- *     MAC (lwIP etharp), an OUI->vendor guess, and a best-effort NetBIOS (NBNS) name.
+ *   - Host discovery: an ARP sweep of the local /24 (repeated for silent addresses), then per-up-host
+ *     enrichment — an echo RTT, an OUI->vendor guess, and a best-effort NetBIOS (NBNS) name.
  *   - TCP connect-scan + banner on a chosen host: a bounded non-blocking socket pool, short timeouts,
  *     the first banner bytes of each open port.
  *   - Targeted ICMP ping of one host.
@@ -32,7 +32,7 @@ extern "C" {
 #endif
 
 /* Bounds (also the UI's array sizes). */
-#define NOCSIF_NT_HOST_MAX   64    /* up-hosts remembered from a sweep                       */
+#define NOCSIF_NT_HOST_MAX   254   /* up-hosts remembered from a sweep (a whole /24)         */
 #define NOCSIF_NT_PORT_MAX   64    /* open ports remembered from a scan                      */
 #define NOCSIF_NT_PORTS_IN   128   /* max ports a single scan request may probe (preset cap) */
 #define NOCSIF_NT_BANNER     64    /* banner bytes kept per open port (NUL-terminated)       */
@@ -45,6 +45,7 @@ extern "C" {
 #define NOCSIF_NT_DISC_MAX   48    /* service-discovery result lines                         */
 #define NOCSIF_NT_DISC_REC   96    /* one formatted discovery line                           */
 #define NOCSIF_NT_NC_RX      4096  /* netcat transcript ring (bytes)                         */
+#define NOCSIF_NT_NC_SCRIPT_MAX 16384 /* netcat: largest command script (bytes)               */
 #define NOCSIF_NT_REP_MAX    48    /* HTTP-recon / packet-crafter report lines               */
 #define NOCSIF_NT_REP_REC    128   /* one report line (headers can be long)                  */
 
@@ -111,7 +112,8 @@ esp_err_t nocsif_nettools_init(void);
 
 /* ---- job requests (non-blocking; posted to the worker; refused if !connected or already busy) ---- */
 
-/* ICMP-sweep the local /24, then enrich each up host (ARP MAC + OUI vendor + NBNS name). */
+/* ARP-sweep the local /24, then enrich each up host (RTT + OUI vendor + NBNS name). The host list fills
+ * in as hosts answer (the generation bumps) and is sorted by address once the sweep is over. */
 void nocsif_nettools_request_sweep(void);
 
 /* TCP connect-scan `ports` (up to NOCSIF_NT_PORTS_IN) on host `ip` (host-order). `banners` grabs the
@@ -158,6 +160,14 @@ void nocsif_nettools_nc_open(uint32_t ip, uint16_t port, bool udp);
 
 /* Queue `text` to send (a CRLF is appended); it is also echoed into the transcript prefixed "> ". */
 void nocsif_nettools_nc_send(const char *text);
+
+/* Run a command script over the open session: each line of `text` (LF or CRLF; copied) is sent with a CRLF,
+ * the next one once the reply to it has gone quiet. An empty line is sent as one: protocols like HTTP need
+ * it. false = no open session, a script is already running, or the text is empty / over
+ * NOCSIF_NT_NC_SCRIPT_MAX. Progress is in the status line. */
+bool nocsif_nettools_nc_run_script(const char *text, size_t len);
+void nocsif_nettools_nc_stop_script(void);           /* stop after the current line             */
+bool nocsif_nettools_nc_script_running(void);
 
 /* Close the session (the task drains + self-deletes). */
 void nocsif_nettools_nc_close(void);

@@ -12,6 +12,7 @@
 #include <stdint.h>
 #include <stdio.h>
 
+#include "i18n.h"
 #include "apps/apps.h"
 #include "apps/lte_ui.h"
 #include "ui_theme.h"
@@ -35,10 +36,10 @@ static ls_t *s_ls;
 const char *lte_mode_go(const nocsif_ltemode_plan_t *plan)
 {
     const nocsif_ota_state_t st = nocsif_ota_state();
-    if (st == NOCSIF_OTA_RUNNING || st == NOCSIF_OTA_SCANNING || nocsif_ota_web_busy()) return "the updater is busy " NOCSIF_DOT " try later";
-    if (nocsif_reliability_safe_mode()) return "not in safe mode " NOCSIF_DOT " restart first";
+    if (st == NOCSIF_OTA_RUNNING || st == NOCSIF_OTA_SCANNING || nocsif_ota_web_busy()) return TR("the updater is busy " NOCSIF_DOT " try later");
+    if (nocsif_reliability_safe_mode()) return TR("not in safe mode " NOCSIF_DOT " restart first");
     nocsif_ltemode_enter(plan);
-    return "restarting";
+    return TR("restarting");
 }
 
 static void ls_go_cb(lv_event_t *e)      /* a single tap: the status says that the watch restarts */
@@ -64,41 +65,41 @@ static lv_obj_t *ltescan_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("LTE Mode", "cell towers and radio signals", &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("LTE Mode"), TR("cell towers and radio signals"), &content);
     if (!scr) return NULL;
     lv_obj_set_style_pad_hor(content, 26, 0);
     lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
 
     const bool have = cellscan_box_read(&s_ls->box) && s_ls->box.kind != CELLSCAN_KIND_NONE;
-    s_ls->status = lte_caption(content, have && s_ls->box.state == CELLSCAN_ST_RUNNING ? "a restart ended LTE Mode" : "the watch restarts for it", NOCSIF_STEEL, 0, 0);
-    nocsif_app_lora_pill(content, "Enter LTE Mode", ls_go_cb);
-    lte_caption(content, "options", NOCSIF_GOLD, 14, 0);
+    s_ls->status = lte_caption(content, have && s_ls->box.state == CELLSCAN_ST_RUNNING ? TR("a restart ended LTE Mode") : TR("the watch restarts for it"), NOCSIF_STEEL, 0, 0);
+    nocsif_app_lora_pill(content, TR("Enter LTE Mode"), ls_go_cb);
+    lte_caption(content, TR("options"), NOCSIF_GOLD, 14, 0);
     lte_opts_make(&s_ls->opts, content);
     lv_obj_add_event_cb(scr, ls_timer_deleted_cb, LV_EVENT_DELETE, lv_timer_create(ls_tick, 300, NULL));
     if (have) {
         char t[64];
         cellscan_summary(&s_ls->box, t, sizeof t);
         lte_caption(content, t, NOCSIF_GOLD, 14, 0);
-        if (s_ls->box.ncells) lte_caption(content, "tap one to see more", NOCSIF_ASH, 0, 0);
+        if (s_ls->box.ncells) lte_caption(content, TR("tap one to see more"), NOCSIF_ASH, 0, 0);
         lte_list_begin(&s_ls->list, content, ls_row_cb);
         lte_list_fill(&s_ls->list, &s_ls->box);
     }
 
     static const char *const what[] = {
-        "find towers: which cell networks (2G to 5G) are here, and how strong",
-        "watch for changes: it learns which towers are usual here, and tells you when one is new, odd or gone",
-        "signal hunt: an arrow to a tower you pick, or to a phone that is sending",
-        "live radio: watch Wi-Fi, Bluetooth and phone signals move",
+        TRN("find towers: which cell networks (2G to 5G) are here, and how strong"),
+        TRN("watch for changes: it learns which towers are usual here, and tells you when one is new, odd or gone"),
+        TRN("signal hunt: an arrow to a tower you pick, or to a phone that is sending"),
+        TRN("live radio: watch Wi-Fi, Bluetooth and phone signals move"),
     };
-    for (size_t i = 0; i < sizeof what / sizeof what[0]; i++) lte_caption(content, what[i], NOCSIF_BONE, i ? 6 : 16, 0);
+    for (size_t i = 0; i < sizeof what / sizeof what[0]; i++) lte_caption(content, TR(what[i]), NOCSIF_BONE, i ? 6 : 16, 0);
     nocsif_app_content_line(content,
-        "WiFi and Bluetooth are off in LTE Mode, since it uses their radio. NFC, Sub-GHz, USB, GPS, Life, System and all your settings are the same. "
+        TR("WiFi and Bluetooth are off in LTE Mode, since it uses their radio. NFC, Sub-GHz, USB, GPS, Life, System and all your settings are the same. "
         "Leave LTE Mode, or any restart, brings everything back. "
-        "The LTE receiver only listens and never sends. Calls and texts are encrypted: it can't read those.",
+        "The LTE receiver only listens and never sends. Calls and texts are encrypted: it can't read those."),
         &nocsif_mono_11, NOCSIF_ASH, 14);
     nocsif_app_content_line(content,
-        "The towers it found are forgotten when the watch is switched off; what Watch for changes learned stays until you have it forgotten. "
-        "Based on github.com/jonathanmuller/NoModem (AGPL-3.0).",
+        TR("The towers it found are forgotten when the watch is switched off; what Watch for changes learned stays until you have it forgotten. "
+        "Based on github.com/jonathanmuller/NoModem (AGPL-3.0)."),
         &nocsif_mono_11, NOCSIF_ASH, 8);
     return scr;
 }

@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "ui_app.h"
 #include "ui_nav.h"
 #include "ui_theme.h"
@@ -86,7 +87,7 @@ static lv_obj_t *omit_row(lv_obj_t *list, const char *name, const char *meta, lv
 static void omit_status_count(lv_obj_t *status, int n)
 {
     char b[32];
-    snprintf(b, sizeof b, "%d hidden", n);
+    snprintf(b, sizeof b, TR("%d hidden"), n);
     nocsif_app_label_set(status, b);
 }
 
@@ -115,7 +116,7 @@ static void ble_omit_clear_cb(lv_event_t *e)
     for (int i = 0; i < NOCSIF_BLE_OMIT_MAX; i++) {
         if (s_bo->rows[i].row) { lv_obj_add_flag(s_bo->rows[i].row, LV_OBJ_FLAG_HIDDEN); s_bo->rows[i].row = NULL; }
     }
-    nocsif_app_label_set(s_bo->status, "0 hidden");
+    nocsif_app_label_set(s_bo->status, TR("0 hidden"));
 }
 
 static lv_obj_t *ble_omit_enter(void *arg)
@@ -123,15 +124,15 @@ static lv_obj_t *ble_omit_enter(void *arg)
     (void)arg;
     nocsif_ble_init();
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Omitted Devices", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Omitted Devices"), NULL, &content);
     omit_scaffold_style(content);
 
     int n = nocsif_ble_omit_count();
-    { char b[48]; snprintf(b, sizeof b, "%d hidden " NOCSIF_DOT " tap to un-hide", n);
+    { char b[48]; snprintf(b, sizeof b, TR("%d hidden " NOCSIF_DOT " tap to un-hide"), n);
       s_bo->status = omit_status_label(content, b); }
 
     if (n > 0) {
-        lv_obj_t *clr = nocsif_app_action_row(content, "Clear all", NOCSIF_GOLD, NULL, NULL, ble_omit_clear_cb, NULL);
+        lv_obj_t *clr = nocsif_app_action_row(content, TR("Clear all"), NOCSIF_GOLD, NULL, NULL, ble_omit_clear_cb, NULL);
         lv_obj_set_width(clr, lv_pct(100));
     }
 
@@ -142,14 +143,14 @@ static lv_obj_t *ble_omit_enter(void *arg)
         memcpy(s_bo->rows[i].addr, o.addr, 6);
         s_bo->rows[i].type = o.addr_type;
         char mac[40];
-        snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X " NOCSIF_DOT " tap to remove",
+        snprintf(mac, sizeof mac, TR("%02X:%02X:%02X:%02X:%02X:%02X " NOCSIF_DOT " tap to remove"),
                  o.addr[5], o.addr[4], o.addr[3], o.addr[2], o.addr[1], o.addr[0]);
-        s_bo->rows[i].row = omit_row(list, o.name[0] ? o.name : "(unnamed)", mac, ble_omit_remove_cb, i);
+        s_bo->rows[i].row = omit_row(list, o.name[0] ? o.name : TR("(unnamed)"), mac, ble_omit_remove_cb, i);
     }
 
     if (n == 0) {
         nocsif_app_content_line(content,
-                                "nothing hidden yet " NOCSIF_DOT " long-press a device in Signal Hunt to omit it",
+                                TR("nothing hidden yet " NOCSIF_DOT " long-press a device in Signal Hunt to omit it"),
                                 &nocsif_mono_11, NOCSIF_ASH, 6);
     }
     return scr;
@@ -185,7 +186,7 @@ static void wifi_omit_clear_cb(lv_event_t *e)
     for (int i = 0; i < NOCSIF_WIFI_OMIT_MAX; i++) {
         if (s_wo->rows[i].row) { lv_obj_add_flag(s_wo->rows[i].row, LV_OBJ_FLAG_HIDDEN); s_wo->rows[i].row = NULL; }
     }
-    nocsif_app_label_set(s_wo->status, "0 hidden");
+    nocsif_app_label_set(s_wo->status, TR("0 hidden"));
 }
 
 static lv_obj_t *wifi_omit_enter(void *arg)
@@ -193,15 +194,15 @@ static lv_obj_t *wifi_omit_enter(void *arg)
     (void)arg;
     nocsif_wifi_init();
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Omitted WiFi", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Omitted WiFi"), NULL, &content);
     omit_scaffold_style(content);
 
     int n = nocsif_wifi_omit_count();
-    { char b[56]; snprintf(b, sizeof b, "%d hidden " NOCSIF_DOT " tap to un-hide " NOCSIF_DOT " (not on Join)", n);
+    { char b[56]; snprintf(b, sizeof b, TR("%d hidden " NOCSIF_DOT " tap to un-hide " NOCSIF_DOT " (not on Join)"), n);
       s_wo->status = omit_status_label(content, b); }
 
     if (n > 0) {
-        lv_obj_t *clr = nocsif_app_action_row(content, "Clear all", NOCSIF_GOLD, NULL, NULL, wifi_omit_clear_cb, NULL);
+        lv_obj_t *clr = nocsif_app_action_row(content, TR("Clear all"), NOCSIF_GOLD, NULL, NULL, wifi_omit_clear_cb, NULL);
         lv_obj_set_width(clr, lv_pct(100));
     }
 
@@ -211,14 +212,14 @@ static lv_obj_t *wifi_omit_enter(void *arg)
         if (!nocsif_wifi_omit_get(i, &o)) continue;
         memcpy(s_wo->rows[i].mac, o.mac, 6);
         char mac[40];
-        snprintf(mac, sizeof mac, "%02X:%02X:%02X:%02X:%02X:%02X " NOCSIF_DOT " tap to remove",
+        snprintf(mac, sizeof mac, TR("%02X:%02X:%02X:%02X:%02X:%02X " NOCSIF_DOT " tap to remove"),
                  o.mac[0], o.mac[1], o.mac[2], o.mac[3], o.mac[4], o.mac[5]);
-        s_wo->rows[i].row = omit_row(list, o.name[0] ? o.name : "(unnamed)", mac, wifi_omit_remove_cb, i);
+        s_wo->rows[i].row = omit_row(list, o.name[0] ? o.name : TR("(unnamed)"), mac, wifi_omit_remove_cb, i);
     }
 
     if (n == 0) {
         nocsif_app_content_line(content,
-                                "nothing hidden yet " NOCSIF_DOT " long-press a signal in Signal Hunt to omit it",
+                                TR("nothing hidden yet " NOCSIF_DOT " long-press a signal in Signal Hunt to omit it"),
                                 &nocsif_mono_11, NOCSIF_ASH, 6);
     }
     return scr;
@@ -255,22 +256,22 @@ static void lora_omit_clear_cb(lv_event_t *e)
     for (int i = 0; i < NOCSIF_LORA_OMIT_MAX; i++) {
         if (s_lo->rows[i].row) { lv_obj_add_flag(s_lo->rows[i].row, LV_OBJ_FLAG_HIDDEN); s_lo->rows[i].row = NULL; }
     }
-    nocsif_app_label_set(s_lo->status, "0 hidden");
+    nocsif_app_label_set(s_lo->status, TR("0 hidden"));
 }
 
 static lv_obj_t *lora_omit_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Omitted Signals", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Omitted Signals"), NULL, &content);
     omit_scaffold_style(content);
 
     int n = nocsif_lora_omit_count();
-    { char b[56]; snprintf(b, sizeof b, "%d hidden " NOCSIF_DOT " tap to un-hide", n);
+    { char b[56]; snprintf(b, sizeof b, TR("%d hidden " NOCSIF_DOT " tap to un-hide"), n);
       s_lo->status = omit_status_label(content, b); }
 
     if (n > 0) {
-        lv_obj_t *clr = nocsif_app_action_row(content, "Clear all", NOCSIF_GOLD, NULL, NULL, lora_omit_clear_cb, NULL);
+        lv_obj_t *clr = nocsif_app_action_row(content, TR("Clear all"), NOCSIF_GOLD, NULL, NULL, lora_omit_clear_cb, NULL);
         lv_obj_set_width(clr, lv_pct(100));
     }
 
@@ -280,15 +281,15 @@ static lv_obj_t *lora_omit_enter(void *arg)
         if (!nocsif_lora_omit_get(i, &o)) continue;
         s_lo->rows[i].mhz = o.mhz;
         char nmb[28], sub[64];
-        snprintf(nmb, sizeof nmb, "%.2f MHz", (double)o.mhz);
-        snprintf(sub, sizeof sub, "%s%s\xC2\xB1%.0f kHz " NOCSIF_DOT " tap to remove",
+        snprintf(nmb, sizeof nmb, TR("%.2f MHz"), (double)o.mhz);
+        snprintf(sub, sizeof sub, TR("%s%s\xC2\xB1%.0f kHz " NOCSIF_DOT " tap to remove"),
                  o.note[0] ? o.note : "", o.note[0] ? " " NOCSIF_DOT " " : "", (double)(o.tol_mhz * 1000.0f));
         s_lo->rows[i].row = omit_row(list, nmb, sub, lora_omit_remove_cb, i);
     }
 
     if (n == 0)
         nocsif_app_content_line(content,
-                                "nothing hidden yet " NOCSIF_DOT " long-press a LoRa signal in Signal Hunt to omit it",
+                                TR("nothing hidden yet " NOCSIF_DOT " long-press a LoRa signal in Signal Hunt to omit it"),
                                 &nocsif_mono_11, NOCSIF_ASH, 6);
     return scr;
 }

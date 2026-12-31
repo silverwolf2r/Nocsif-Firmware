@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 48 px
  * Bpp: 4
- * Opts: --font D:\Docker\nocsif-p4-6c\firmware\src\fonts\.fontwork\JetBrainsMono.ttf --size 48 --bpp 4 --format lvgl --no-compress -r 0x30-0x3A --lv-font-name nocsif_num_48 -o D:\Docker\nocsif-p4-6c\firmware\src\fonts\nocsif_num_48.c
+ * Opts: --size 48 --bpp 4 --format lvgl --no-compress --font .fontwork/JetBrainsMono.ttf -r 0x30-0x3A --lv-font-name nocsif_num_48 -o nocsif_num_48.c
  ******************************************************************************/
 
 #include "lvgl.h"

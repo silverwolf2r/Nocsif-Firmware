@@ -19,6 +19,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/semphr.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_partition.h"
 #include "nomodem.h"       /* LTE Mode: when a write has to wait */
@@ -46,12 +47,14 @@ static int       s_head;                 /* sector index to write next */
 static uint32_t  s_next_seq = 1;
 static bool      s_ready;
 
-/* RAM accumulator, guarded by a spinlock (the tee runs from any logging task). */
+/* RAM accumulator, guarded by a spinlock (the tee runs from any logging task). Both buffers are PSRAM, allocated
+ * once at init: the CPU is the only thing that touches them, and as .bss they took 8 KB out of the contiguous
+ * internal-DMA pool (docs/RAM-BUDGET.md row 2e). */
 static portMUX_TYPE s_spin = portMUX_INITIALIZER_UNLOCKED;
-static char      s_ram[LB_PAYLOAD];
+static char     *s_ram;                  /* [LB_PAYLOAD] */
 static uint32_t  s_ram_len;
 
-static char      s_snap[LB_PAYLOAD];     /* commit scratch (flush task only) */
+static char     *s_snap;                 /* [LB_PAYLOAD] commit scratch (under s_commit_mtx) */
 static SemaphoreHandle_t s_commit_mtx;   /* serializes commits (task + explicit flush) */
 static vprintf_like_t    s_orig_vprintf; /* the console logger we tee to */
 static volatile bool     s_clear_req;    /* set by clear(); the flush task does the slow erase */
@@ -63,7 +66,7 @@ static void lb_ram_put(const char *data, uint32_t n)
 {
     if (!s_ready || n == 0) return;
     portENTER_CRITICAL(&s_spin);
-    if (s_ram_len + n <= sizeof(s_ram)) {   /* drop-if-full: the flush task drains it every ~2s */
+    if (s_ram_len + n <= LB_PAYLOAD) {   /* drop-if-full: the flush task drains it every ~2s */
         memcpy(s_ram + s_ram_len, data, n);
         s_ram_len += n;
     }
@@ -72,7 +75,26 @@ static void lb_ram_put(const char *data, uint32_t n)
 
 /* ---- flash commit ------------------------------------------------------------------------------ */
 
-/* Snapshots the RAM buffer and writes it to the head sector (erase + header + payload), then advances the ring. */
+/* Write one sector (header + payload) a flash page at a time from the stack. IDF writes a PSRAM source in 32-byte
+ * pieces, each with its own cache-off window; one 256-byte page per call is what the flash programs in one go. */
+static esp_err_t lb_write_sector(size_t off, const lb_hdr_t *h, const char *payload, uint32_t plen)
+{
+    uint32_t page[256 / sizeof(uint32_t)];
+    uint32_t fill = sizeof(*h), done = 0;                /* the first page starts with the header */
+    memcpy(page, h, sizeof(*h));
+    do {
+        uint32_t n = sizeof(page) - fill;
+        if (n > plen - done) n = plen - done;
+        memcpy((char *)page + fill, payload + done, n);
+        esp_err_t e = esp_partition_write(s_part, off, page, fill + n);
+        if (e != ESP_OK) return e;
+        off += fill + n;
+        done += n;
+        fill = 0;
+    } while (done < plen);
+    return ESP_OK;
+}
+
 static void lb_commit(void)
 {
     if (!s_ready) return;
@@ -90,8 +112,7 @@ static void lb_commit(void)
         uint32_t plen = (len + 3u) & ~3u;               /* 4-byte-aligned write size */
         if (plen > len) memset(s_snap + len, 0, plen - len);
         if (esp_partition_erase_range(s_part, off, LB_SECTOR_SZ) == ESP_OK &&
-            esp_partition_write(s_part, off, &h, sizeof(h)) == ESP_OK &&
-            esp_partition_write(s_part, off + sizeof(h), s_snap, plen) == ESP_OK) {
+            lb_write_sector(off, &h, s_snap, plen) == ESP_OK) {
             s_next_seq++;
             s_head = (s_head + 1) % s_num_sectors;
         } else {
@@ -175,6 +196,9 @@ void nocsif_logbook_init(void)
     }
     s_commit_mtx = xSemaphoreCreateMutex();
     if (!s_commit_mtx) { ESP_LOGE(TAG, "mutex alloc failed — persistent log disabled"); return; }
+    s_ram  = heap_caps_malloc(LB_PAYLOAD, MALLOC_CAP_SPIRAM);
+    s_snap = heap_caps_malloc(LB_PAYLOAD, MALLOC_CAP_SPIRAM);
+    if (!s_ram || !s_snap) { ESP_LOGE(TAG, "buffer alloc failed — persistent log disabled"); return; }
 
     /* Scan sector headers for the highest sequence number = the newest sector; resume after it. */
     uint32_t max_seq = 0; int max_idx = -1;

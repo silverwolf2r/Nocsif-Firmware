@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "apps/apps.h"
 #include "apps/lte_ui.h"
 #define CELLSCAN_DOT NOCSIF_DOT
@@ -43,14 +44,14 @@
 
 /* The bands in reach (nomodem's bands.h, nr_scan.c). MHz: of their downlink; how long a search takes: lte_seconds(), nr_seconds(). */
 static const struct { uint8_t band; const char *name; uint16_t mhz; } k_lte[] = {
-    { CELLSCAN_BAND_ALL_FDD, "everywhere", 466 }, { CELLSCAN_BAND_ALL, "everywhere + TDD", 868 }, { 1, "B1 2100", 60 }, { 2, "B2 1900 PCS", 60 },
-    { 3, "B3 1800 part", 40 }, { 4, "B4 AWS", 45 }, { 7, "B7 2600", 70 }, { 23, "B23 2180", 20 }, { 25, "B25 1900", 65 }, { 30, "B30 2300 WCS", 10 },
-    { 34, "B34 2000 TDD", 15 }, { 38, "B38 2600 TDD", 50 }, { 39, "B39 1900 TDD", 40 }, { 40, "B40 2300 TDD", 100 }, { 41, "B41 2500 TDD", 194 },
-    { 66, "B66 AWS", 90 }, { 70, "B70 2000", 25 },
+    { CELLSCAN_BAND_ALL_FDD, TRN("everywhere"), 466 }, { CELLSCAN_BAND_ALL, TRN("everywhere + TDD"), 868 }, { 1, "B1 2100", 60 }, { 2, TRN("B2 1900 PCS"), 60 },
+    { 3, TRN("B3 1800 part"), 40 }, { 4, TRN("B4 AWS"), 45 }, { 7, "B7 2600", 70 }, { 23, "B23 2180", 20 }, { 25, "B25 1900", 65 }, { 30, TRN("B30 2300 WCS"), 10 },
+    { 34, TRN("B34 2000 TDD"), 15 }, { 38, TRN("B38 2600 TDD"), 50 }, { 39, TRN("B39 1900 TDD"), 40 }, { 40, TRN("B40 2300 TDD"), 100 }, { 41, TRN("B41 2500 TDD"), 194 },
+    { 66, TRN("B66 AWS"), 90 }, { 70, "B70 2000", 25 },
 }, k_nr[] = {
-    { CELLSCAN_BAND_ALL, "everywhere", 0 }, { 1, "n1 2100", 60 }, { 3, "n3 1800 part", 40 }, { 7, "n7 2600", 70 }, { 25, "n2 / n25 1900", 65 },
+    { CELLSCAN_BAND_ALL, TRN("everywhere"), 0 }, { 1, "n1 2100", 60 }, { 3, TRN("n3 1800 part"), 40 }, { 7, "n7 2600", 70 }, { 25, "n2 / n25 1900", 65 },
     { 30, "n30 2300", 10 }, { 34, "n34 2000", 15 }, { 38, "n38 2600", 50 }, { 39, "n39 1900", 40 }, { 40, "n40 2300", 100 }, { 41, "n41 2500", 194 },
-    { 66, "n66 AWS", 90 }, { 70, "n70 2000", 25 },
+    { 66, TRN("n66 AWS"), 90 }, { 70, "n70 2000", 25 },
 };
 enum { NLTE = sizeof k_lte / sizeof k_lte[0], NNR = sizeof k_nr / sizeof k_nr[0], KHZ_MIN = 1840000, KHZ_MAX = 2780000 };
 /* Below 1 GHz the LoRa chip listens, for 2G and 3G only: what their towers send on there. */
@@ -146,10 +147,10 @@ static void ticks(lv_obj_t *scr, lv_timer_cb_t cb, uint32_t ms) { lv_obj_add_eve
 const char *lte_trouble(const struct nomodem_now *n)
 {
     static char s[48];
-    if (n->rc == 1) return "starting the receiver";
-    if (n->rc == -EIO) return "the radio is silent: enter LTE Mode again";     /* engine.c, hears() */
-    if (n->rc != 0) { snprintf(s, sizeof s, "the receiver did not start (%d)", n->rc); return s; }
-    return n->job == NOMODEM_LISTEN ? "Watch for changes makes room" : n->job != NOMODEM_IDLE ? "finishing something else" : NULL;
+    if (n->rc == 1) return TR("starting the receiver");
+    if (n->rc == -EIO) return TR("the radio is silent: enter LTE Mode again");     /* engine.c, hears() */
+    if (n->rc != 0) { snprintf(s, sizeof s, TR("the receiver did not start (%d)"), n->rc); return s; }
+    return n->job == NOMODEM_LISTEN ? TR("Watch for changes makes room") : n->job != NOMODEM_IDLE ? TR("finishing something else") : NULL;
 }
 
 /* For a screen that has yet to begin: true when the receiver is free. What runs is told to stop. */
@@ -164,7 +165,7 @@ bool lte_receiver_free(const struct nomodem_now *n)
 static void span_text(int s, char *t, size_t n)      /* "50 s", "11 min" */
 {
     if (s < 90) snprintf(t, n, "%d s", (s + 9) / 10 * 10);
-    else        snprintf(t, n, "%d min", (s + 59) / 60);
+    else        snprintf(t, n, TR("%d min"), (s + 59) / 60);
 }
 
 /* apps/lte_watch.c's (lte_ui.h) */
@@ -201,7 +202,7 @@ int lte_search_s(int kinds, bool known)
 bool lte_bands_text(char *t, size_t n)
 {
     const int l = band_at(false), r = band_at(true);
-    snprintf(t, n, "4G: %s, 5G: %s (LTE Settings)", k_lte[l].name, k_nr[r].name);
+    snprintf(t, n, TR("4G: %s, 5G: %s (LTE Settings)"), TR(k_lte[l].name), TR(k_nr[r].name));
     return l || r;
 }
 
@@ -295,7 +296,7 @@ static void lw_normal_cb(lv_event_t *e)
 {
     (void)e;
     if (!s_lw) return;
-    nocsif_app_toast(nocsif_ltewatch_accept(&s_lw->cell) ? "OK, that is normal here" : "no longer in the list");
+    nocsif_app_toast(nocsif_ltewatch_accept(&s_lw->cell) ? TR("OK, that is normal here") : TR("no longer in the list"));
     nocsif_nav_back();
 }
 
@@ -303,23 +304,23 @@ static lv_obj_t *lw_enter(void *arg)
 {
     s_lw->cell = *(const cellscan_cell_t *)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold("Tower", "what it tells every phone", &content);
+    lv_obj_t *scr = scaffold(TR("Tower"), TR("what it tells every phone"), &content);
     if (!scr) return NULL;
     const char *key, *why;
     char v[48];
-    for (int i = 0; (why = cellscan_reason(s_lw->cell.why, i)); i++) lte_caption(content, why, NOCSIF_GOLD, i ? 0 : 4, 0);
+    for (int i = 0; (why = TR(cellscan_reason(s_lw->cell.why, i))); i++) lte_caption(content, why, NOCSIF_GOLD, i ? 0 : 4, 0);
     if (s_lw->cell.why)
-        lte_caption(content, s_lw->cell.why & CELLSCAN_WHY_ODD ? "worth a look, but no proof: networks rebuild their towers as well"
-                                                               : "networks do that all the time", NOCSIF_ASH, 2, 8);
+        lte_caption(content, s_lw->cell.why & CELLSCAN_WHY_ODD ? TR("worth a look, but no proof: networks rebuild their towers as well")
+                                                               : TR("networks do that all the time"), NOCSIF_ASH, 2, 8);
     for (int nerd = 0; nerd < 2; nerd++) {
-        if (nerd) lte_caption(content, "nerd details", NOCSIF_GOLD, 16, 0);
+        if (nerd) lte_caption(content, TR("nerd details"), NOCSIF_GOLD, 16, 0);
         for (int k = 0; cellscan_detail(&s_lw->cell, nerd, k, &key, v, sizeof v); k++) act_row(content, key, v, NULL, NULL, NULL);
         if (nerd) continue;
-        if (s_lw->cell.why && nocsif_ltemode_active()) nocsif_app_lora_pill(content, "This is normal", lw_normal_cb);
+        if (s_lw->cell.why && nocsif_ltemode_active()) nocsif_app_lora_pill(content, TR("This is normal"), lw_normal_cb);
         if (s_lw->cell.why & CELLSCAN_WHY_GONE) continue;
         const bool in = nocsif_ltemode_active();
-        nocsif_app_lora_pill(content, in ? "Hunt this tower" : "Hunt it in LTE Mode", lw_hunt_cb);
-        if (!in) s_lw->why = lte_caption(content, "the watch restarts, then open Signal Hunt", NOCSIF_ASH, 4, 0);
+        nocsif_app_lora_pill(content, in ? TR("Hunt this tower") : TR("Hunt it in LTE Mode"), lw_hunt_cb);
+        if (!in) s_lw->why = lte_caption(content, TR("the watch restarts, then open Signal Hunt"), NOCSIF_ASH, 4, 0);
     }
     return scr;
 }
@@ -334,8 +335,8 @@ void lte_tower_open(const cellscan_cell_t *cell)
 /* ---- Find Towers ------------------------------------------------------------------------------------- */
 
 static const struct { uint8_t kind; const char *name; } k_find[] = {
-    { CELLSCAN_KIND_LTE, "4G towers" }, { CELLSCAN_KIND_NR, "5G towers" }, { CELLSCAN_KIND_BOTH, "4G + 5G" }, { CELLSCAN_KIND_OLD, "2G + 3G" },
-    { CELLSCAN_KIND_ALL, "Everything" },
+    { CELLSCAN_KIND_LTE, TRN("4G towers") }, { CELLSCAN_KIND_NR, TRN("5G towers") }, { CELLSCAN_KIND_BOTH, "4G + 5G" }, { CELLSCAN_KIND_OLD, "2G + 3G" },
+    { CELLSCAN_KIND_ALL, TRN("Everything") },
 };
 enum { NFIND = sizeof k_find / sizeof k_find[0] };
 typedef struct {
@@ -353,17 +354,17 @@ static void lf_estimates(bool known)
     char t[16], v[24];
     for (int i = 0; i < NFIND; i++) {
         const int kind = k_find[i].kind;
-        if (khz_low(lte_one_khz()) && !(kind & CELLSCAN_KIND_OLD)) snprintf(v, sizeof v, "not there");
-        else if (s_one_khz)                  snprintf(v, sizeof v, "some seconds");
-        else if (kind == CELLSCAN_KIND_NR && !known) snprintf(v, sizeof v, "do 4G first");
+        if (khz_low(lte_one_khz()) && !(kind & CELLSCAN_KIND_OLD)) snprintf(v, sizeof v, TR("not there"));
+        else if (s_one_khz)                  snprintf(v, sizeof v, TR("some seconds"));
+        else if (kind == CELLSCAN_KIND_NR && !known) snprintf(v, sizeof v, TR("do 4G first"));
         else {
             span_text(lte_search_s(kind, known), t, sizeof t);
-            snprintf(v, sizeof v, "about %s", t);
+            snprintf(v, sizeof v, TR("about %s"), t);
         }
         nocsif_app_label_set(s_lf->est[i], v);
     }
     char o[72];
-    if (lte_one_khz())                     snprintf(o, sizeof o, "only around %ld.%ld MHz (LTE Settings)", (long)(s_one_khz / 1000), (long)(s_one_khz % 1000 / 100));
+    if (lte_one_khz())                     snprintf(o, sizeof o, TR("only around %ld.%ld MHz (LTE Settings)"), (long)(s_one_khz / 1000), (long)(s_one_khz % 1000 / 100));
     else if (!lte_bands_text(o, sizeof o)) o[0] = 0;
     nocsif_app_label_set(s_lf->only, o);
     show(s_lf->only, o[0]);
@@ -390,32 +391,32 @@ static void lf_tick(lv_timer_t *t)
     }
     char s[64], v[16];
     if (busy) {
-        snprintf(s, sizeof s, "searching for %s", n.now_kind == CELLSCAN_KIND_GSM ? "2G" : n.now_kind == CELLSCAN_KIND_UMTS ? "3G" : n.now_kind == CELLSCAN_KIND_NR ? "5G" : "4G");
-        nocsif_app_label_set(s_lf->status, n.stopping ? "stopping" : n.waits ? "waiting: NFC or Sub-GHz is busy" : n.naming ? "found one: reading its name" : s);
+        snprintf(s, sizeof s, TR("searching for %s"), n.now_kind == CELLSCAN_KIND_GSM ? "2G" : n.now_kind == CELLSCAN_KIND_UMTS ? "3G" : n.now_kind == CELLSCAN_KIND_NR ? "5G" : "4G");
+        nocsif_app_label_set(s_lf->status, n.stopping ? TR("stopping") : n.waits ? TR("waiting: NFC or Sub-GHz is busy") : n.naming ? TR("found one: reading its name") : s);
         if (n.part >= 0) lv_bar_set_value(s_lf->bar, n.part, LV_ANIM_OFF);
         const unsigned took = (unsigned)(n.took_ms / 1000), here = (unsigned)(n.part_ms / 1000);      /* the time left: of this part */
         if (n.part >= 30 && here >= 5 && !n.stopping) {
             span_text((int)((int64_t)here * (1000 - n.part) / n.part), v, sizeof v);
-            snprintf(s, sizeof s, "%d%% " NOCSIF_DOT " about %s left", n.part / 10, v);
+            snprintf(s, sizeof s, TR("%d%% " NOCSIF_DOT " about %s left"), n.part / 10, v);
         } else snprintf(s, sizeof s, "%u:%02u", took / 60, took % 60);
         nocsif_app_label_set(s_lf->left, s);
-        if (n.khz) snprintf(s, sizeof s, "now at %ld.%ld MHz", (long)(n.khz / 1000), (long)(n.khz % 1000 / 100));
-        else       snprintf(s, sizeof s, "tuning");
+        if (n.khz) snprintf(s, sizeof s, TR("now at %ld.%ld MHz"), (long)(n.khz / 1000), (long)(n.khz % 1000 / 100));
+        else       snprintf(s, sizeof s, TR("tuning"));
         nocsif_app_label_set(s_lf->at, s);
-        nocsif_app_label_set(s_lf->stop, n.stopping ? "Stopping" : "Stop");
+        nocsif_app_label_set(s_lf->stop, n.stopping ? TR("Stopping") : TR("Stop"));
         const unsigned k = (unsigned)s_lf->box.ncells;
-        if (k) snprintf(s, sizeof s, "%u tower%s so far", k, k == 1 ? "" : "s");
-        else   snprintf(s, sizeof s, "no tower yet");
+        if (k) snprintf(s, sizeof s, TR("%u tower%s so far"), k, k == 1 ? "" : "s");
+        else   snprintf(s, sizeof s, TR("no tower yet"));
         nocsif_app_label_set(s_lf->sum, s);
-        nocsif_app_label_set(s_lf->hint, "it goes on when you leave this screen");
+        nocsif_app_label_set(s_lf->hint, TR("it goes on when you leave this screen"));
     } else {
         const char *w = n.job == NOMODEM_LISTEN && !s_lf->want ? NULL : lte_trouble(&n);
-        nocsif_app_label_set(s_lf->status, w ? w : s_lf->want ? "starting" : "what should it look for?");
+        nocsif_app_label_set(s_lf->status, w ? w : s_lf->want ? TR("starting") : TR("what should it look for?"));
         lf_estimates(n.xtal_known);
         cellscan_summary(&s_lf->box, s, sizeof s);
         const bool deaf = n.rc < 0 && !s_lf->box.ncells;      /* then "no towers found" would be wrong */
         nocsif_app_label_set(s_lf->sum, deaf ? "" : s);
-        nocsif_app_label_set(s_lf->hint, deaf ? "" : n.low_missed ? "not at 850 and 900 MHz: the LoRa chip was busy" : s_lf->box.ncells ? "tap one to see more" : s_lf->box.kind != CELLSCAN_KIND_NONE ? "try near a window, or go outside" : "");
+        nocsif_app_label_set(s_lf->hint, deaf ? "" : n.low_missed ? TR("not at 850 and 900 MHz: the LoRa chip was busy") : s_lf->box.ncells ? TR("tap one to see more") : s_lf->box.kind != CELLSCAN_KIND_NONE ? TR("try near a window, or go outside") : "");
     }
     show(s_lf->busy, busy);
     show(s_lf->idle, !busy);
@@ -440,20 +441,20 @@ static lv_obj_t *lf_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold("Find Towers", "2G to 5G cell towers", &content);
+    lv_obj_t *scr = scaffold(TR("Find Towers"), TR("2G to 5G cell towers"), &content);
     if (!scr) return NULL;
     s_lf->status = lte_caption(content, " ", NOCSIF_STEEL, 0, 2);
 
     s_lf->idle = column(content);
-    for (int i = 0; i < NFIND; i++) act_row(s_lf->idle, k_find[i].name, "", &s_lf->est[i], lf_go_cb, (void *)(intptr_t)k_find[i].kind);
+    for (int i = 0; i < NFIND; i++) act_row(s_lf->idle, TR(k_find[i].name), "", &s_lf->est[i], lf_go_cb, (void *)(intptr_t)k_find[i].kind);
     s_lf->only = lte_caption(s_lf->idle, "", NOCSIF_GOLD, 10, 0);
-    s_lf->slow = lte_caption(s_lf->idle, "the first 4G search is slow: the radio tunes itself on a tower. after that all are faster.", NOCSIF_ASH, 10, 0);
+    s_lf->slow = lte_caption(s_lf->idle, TR("the first 4G search is slow: the radio tunes itself on a tower. after that all are faster."), NOCSIF_ASH, 10, 0);
 
     s_lf->busy = column(content);
     s_lf->bar  = progress_bar(s_lf->busy);
     s_lf->left = lte_caption(s_lf->busy, " ", NOCSIF_WHITE, 8, 0);
     s_lf->at   = lte_caption(s_lf->busy, " ", NOCSIF_ASH, 0, 0);
-    s_lf->stop = nocsif_app_lora_pill(s_lf->busy, "Stop", lf_stop_cb);
+    s_lf->stop = nocsif_app_lora_pill(s_lf->busy, TR("Stop"), lf_stop_cb);
 
     s_lf->sum  = lte_caption(content, " ", NOCSIF_GOLD, 14, 0);
     s_lf->hint = lte_caption(content, " ", NOCSIF_ASH, 0, 0);
@@ -478,7 +479,7 @@ const char *nocsif_lte_find_tag(void)       /* the menu row's */
     static char s[24];
     struct nomodem_now n;
     nomodem_now(&n);
-    if (n.job == NOMODEM_SCAN) { snprintf(s, sizeof s, n.part >= 0 ? "%d%%" : "busy", n.part / 10); return s; }
+    if (n.job == NOMODEM_SCAN) { snprintf(s, sizeof s, n.part >= 0 ? "%d%%" : TR("busy"), n.part / 10); return s; }
     return n.rc < 0 ? "n/a" : "";
 }
 
@@ -511,11 +512,11 @@ static void lr_texts(void)
     char s[24];
     const struct live_view *k = &live_views[s_lr->view];
     nocsif_app_label_set(s_lr->name_lbl, k->name);
-    snprintf(s, sizeof s, "%d of %d", s_lr->view + 1, live_nviews);
+    snprintf(s, sizeof s, TR("%d of %d"), s_lr->view + 1, live_nviews);
     nocsif_app_label_set(s_lr->view_lbl, s);
     snprintf(s, sizeof s, "%ld", (long)(k->from / 1000));
     nocsif_app_label_set(s_lr->from, s);
-    snprintf(s, sizeof s, "%ld MHz", (long)(k->to / 1000));
+    snprintf(s, sizeof s, TR("%ld MHz"), (long)(k->to / 1000));
     nocsif_app_label_set(s_lr->to, s);
 }
 
@@ -560,11 +561,11 @@ static void lr_tick(lv_timer_t *t)
     nomodem_live_unlock();
     char s[64];
     if (!khz) {
-        nocsif_app_label_set(s_lr->what, "all quiet right now");
-        nocsif_app_label_set(s_lr->who, "tap the picture to ask what is there");
+        nocsif_app_label_set(s_lr->what, TR("all quiet right now"));
+        nocsif_app_label_set(s_lr->who, TR("tap the picture to ask what is there"));
         return;
     }
-    snprintf(s, sizeof s, "%s %ld MHz, %s", s_lr->at >= 0 ? "here:" : "loudest:", (long)(khz / 1000), up < 6 ? "quiet" : up < 15 ? "weak" : up < 28 ? "loud" : "very loud");
+    snprintf(s, sizeof s, TR("%s %ld MHz, %s"), s_lr->at >= 0 ? TR("here:") : TR("loudest:"), (long)(khz / 1000), up < 6 ? TR("quiet") : up < 15 ? TR("weak") : up < 28 ? TR("loud") : TR("very loud"));
     nocsif_app_label_set(s_lr->what, s);
     live_what(khz, s, sizeof s);
     nocsif_app_label_set(s_lr->who, s);
@@ -585,7 +586,7 @@ static void lr_view_cb(lv_event_t *e)
     s_lr->view = (s_lr->view + 1) % live_nviews;
     lr_mark(-1);
     lr_texts();
-    nocsif_app_label_set(s_lr->what, "listening");
+    nocsif_app_label_set(s_lr->what, TR("listening"));
     nocsif_app_label_set(s_lr->who, " ");
     nomodem_live_view(s_lr->view);
 }
@@ -616,7 +617,7 @@ static lv_obj_t *lr_enter(void *arg)
         s_lr->shade[i] = i < 12 ? lv_color_mix(NOCSIF_VIOLET, lv_color_hex(0x0A0A0C), (uint8_t)(i * 255 / 12))
                                 : lv_color_mix(lv_color_hex(0xF0F0F0), NOCSIF_VIOLET, (uint8_t)((i - 11) * 52));
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold("Live Radio", "what's in the air right now", &content);
+    lv_obj_t *scr = scaffold(TR("Live Radio"), TR("what's in the air right now"), &content);
     if (!scr) return NULL;
     lv_obj_t *row = nocsif_app_action_row(content, "", NOCSIF_VIOLET, "", &s_lr->view_lbl, lr_view_cb, NULL);
     lv_obj_set_width(row, lv_pct(100));
@@ -644,7 +645,7 @@ static lv_obj_t *lr_enter(void *arg)
         lv_obj_add_style(*end[i], &nocsif_style_font_caption, 0);
         lv_obj_set_style_text_color(*end[i], NOCSIF_ASH, 0);
     }
-    s_lr->what = lte_caption(content, "listening", NOCSIF_WHITE, 8, 0);
+    s_lr->what = lte_caption(content, TR("listening"), NOCSIF_WHITE, 8, 0);
     lv_obj_remove_style(s_lr->what, &nocsif_style_font_caption, 0);
     lv_obj_add_style(s_lr->what, &nocsif_style_font_name, 0);
     lv_obj_set_style_text_align(s_lr->what, LV_TEXT_ALIGN_CENTER, 0);
@@ -685,7 +686,7 @@ static void lm_band_cb(lv_event_t *e)
 {
     s_pick_nr = lv_event_get_user_data(e) != NULL;
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold(s_pick_nr ? "5G Bands" : "4G Bands", "look in one band only: faster", &content);
+    lv_obj_t *scr = scaffold(s_pick_nr ? TR("5G Bands") : TR("4G Bands"), TR("look in one band only: faster"), &content);
     if (!scr) return;
     int32_t ppb;
     const bool known = xtal_now(&ppb);
@@ -693,7 +694,7 @@ static void lm_band_cb(lv_event_t *e)
     for (int i = 0; i < (s_pick_nr ? NNR : NLTE); i++) {
         char v[16] = "";
         span_text(s_pick_nr ? nr_seconds(i, known) : lte_seconds(i, known), v, sizeof v);
-        lv_obj_set_width(nocsif_app_action_row(content, s_pick_nr ? k_nr[i].name : k_lte[i].name, i == now ? NOCSIF_VIOLET : NOCSIF_BONE, v, NULL,
+        lv_obj_set_width(nocsif_app_action_row(content, TR(s_pick_nr ? k_nr[i].name : k_lte[i].name), i == now ? NOCSIF_VIOLET : NOCSIF_BONE, v, NULL,
                                                lb_pick_cb, (void *)(intptr_t)i), lv_pct(100));
     }
     nocsif_nav_push(scr);
@@ -713,7 +714,7 @@ static void lq_show(void)
     const bool ok = typed_khz(s_lq->typed) != 0;
     lv_label_set_text(s_lq->shown, s_lq->typed[0] ? s_lq->typed : "2140.0");
     lv_obj_set_style_text_color(s_lq->shown, s_lq->typed[0] ? NOCSIF_WHITE : NOCSIF_ASH, 0);
-    nocsif_app_label_set(s_lq->hint, strlen(s_lq->typed) < 4 || ok ? "looks 1 MHz to either side of it" : "1840 to 2780; for 2G and 3G also 870 to 893 and 926 to 959");
+    nocsif_app_label_set(s_lq->hint, strlen(s_lq->typed) < 4 || ok ? TR("looks 1 MHz to either side of it") : TR("1840 to 2780; for 2G and 3G also 870 to 893 and 926 to 959"));
     show(lv_obj_get_parent(s_lq->use), ok);
 }
 static void lq_key_cb(lv_event_t *e)
@@ -740,7 +741,7 @@ static lv_obj_t *lq_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold("Frequency", "in MHz", &content);
+    lv_obj_t *scr = scaffold(TR("Frequency"), TR("in MHz"), &content);
     if (!scr) return NULL;
     s_lq->shown = lv_label_create(content);
     lv_obj_set_width(s_lq->shown, lv_pct(100));
@@ -763,7 +764,7 @@ static lv_obj_t *lq_enter(void *arg)
     lv_obj_set_style_border_width(kp, 0, LV_PART_ITEMS);
     lv_obj_add_flag(kp, LV_OBJ_FLAG_GESTURE_BUBBLE);
     lv_obj_add_event_cb(kp, lq_key_cb, LV_EVENT_VALUE_CHANGED, NULL);
-    s_lq->use = nocsif_app_lora_pill(content, "Use it", lq_use_cb);
+    s_lq->use = nocsif_app_lora_pill(content, TR("Use it"), lq_use_cb);
     lq_show();
     return scr;
 }
@@ -809,13 +810,13 @@ static void lm_where_cb(lv_event_t *e)
 
 void lte_opts_make(lte_opts_t *o, lv_obj_t *content)
 {
-    act_row(content, "4G bands", "", &o->b4, lm_band_cb, NULL);
-    act_row(content, "5G bands", "", &o->b5, lm_band_cb, (void *)1);
-    act_row(content, "One frequency", "", &o->one, lm_one_cb, NULL);
-    act_row(content, "Where you are", lte_where_name(), &o->where, lm_where_cb, o);
-    lte_caption(content, "phones send on other frequencies in other countries: for hunting them", NOCSIF_ASH, 4, 4);
-    act_row(content, "Radio tuning", "", &o->xtal, lm_xtal_cb, o);
-    lte_caption(content, "by the LoRa chip or a 4G tower: makes searches faster", NOCSIF_ASH, 4, 4);
+    act_row(content, TR("4G bands"), "", &o->b4, lm_band_cb, NULL);
+    act_row(content, TR("5G bands"), "", &o->b5, lm_band_cb, (void *)1);
+    act_row(content, TR("One frequency"), "", &o->one, lm_one_cb, NULL);
+    act_row(content, TR("Where you are"), lte_where_name(), &o->where, lm_where_cb, o);
+    lte_caption(content, TR("phones send on other frequencies in other countries: for hunting them"), NOCSIF_ASH, 4, 4);
+    act_row(content, TR("Radio tuning"), "", &o->xtal, lm_xtal_cb, o);
+    lte_caption(content, TR("by the LoRa chip or a 4G tower: makes searches faster"), NOCSIF_ASH, 4, 4);
     lte_opts_tick(o);
 }
 
@@ -829,14 +830,14 @@ void lte_opts_tick(lte_opts_t *o)
         nomodem_now(&n);
         if (lte_receiver_free(&n) && nomodem_forget_xtal()) o->forget = false;
     }
-    nocsif_app_label_set(o->b4, k_lte[band_at(false)].name);
-    nocsif_app_label_set(o->b5, k_nr[band_at(true)].name);
-    if (khz) snprintf(s, sizeof s, "%ld.%ld MHz " NOCSIF_DOT " tap: off", (long)(khz / 1000), (long)(khz % 1000 / 100));
-    nocsif_app_label_set(o->one, khz ? s : "off");
+    nocsif_app_label_set(o->b4, TR(k_lte[band_at(false)].name));
+    nocsif_app_label_set(o->b5, TR(k_nr[band_at(true)].name));
+    if (khz) snprintf(s, sizeof s, TR("%ld.%ld MHz " NOCSIF_DOT " tap: off"), (long)(khz / 1000), (long)(khz % 1000 / 100));
+    nocsif_app_label_set(o->one, khz ? s : TR("off"));
     if (o->armed_ms && lv_tick_elaps(o->armed_ms) >= 4000) o->armed_ms = 0;
     const bool known = xtal_now(&ppb);
-    snprintf(s, sizeof s, "%+.1f ppm", ppb / 1000.0);
-    nocsif_app_label_set(o->xtal, !known ? "not yet" : o->armed_ms ? "tap again: forget" : s);
+    snprintf(s, sizeof s, TR("%+.1f ppm"), ppb / 1000.0);
+    nocsif_app_label_set(o->xtal, !known ? TR("not yet") : o->armed_ms ? TR("tap again: forget") : s);
 }
 
 static void lm_test_cb(lv_event_t *e)
@@ -856,25 +857,25 @@ static void lm_tick(lv_timer_t *t)
     if (s_lm->want && lte_receiver_free(&n) && nomodem_test()) s_lm->want = false, nomodem_now(&n);
     char s[40];
     lte_opts_tick(&s_lm->o);
-    if (n.job == NOMODEM_TEST)    snprintf(s, sizeof s, n.stopping ? "stopping" : "%d of %d " NOCSIF_DOT " tap: stop", n.done, n.of);
-    else if (n.rc)                snprintf(s, sizeof s, "%s", n.rc == 1 ? "starting" : "no receiver");
-    else if (n.of && n.wrong)     snprintf(s, sizeof s, "%d of %d wrong", n.wrong, n.done);
-    else if (n.of)                snprintf(s, sizeof s, n.done == n.of ? "passed (%d)" : "stopped at %d", n.done);
-    else                          snprintf(s, sizeof s, "run");
+    if (n.job == NOMODEM_TEST)    snprintf(s, sizeof s, n.stopping ? TR("stopping") : TR("%d of %d " NOCSIF_DOT " tap: stop"), n.done, n.of);
+    else if (n.rc)                snprintf(s, sizeof s, "%s", n.rc == 1 ? TR("starting") : TR("no receiver"));
+    else if (n.of && n.wrong)     snprintf(s, sizeof s, TR("%d of %d wrong"), n.wrong, n.done);
+    else if (n.of)                snprintf(s, sizeof s, n.done == n.of ? TR("passed (%d)") : TR("stopped at %d"), n.done);
+    else                          snprintf(s, sizeof s, TR("run"));
     nocsif_app_label_set(s_lm->test, s);
 }
 static lv_obj_t *lm_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = scaffold("LTE Settings", "bands " NOCSIF_DOT " tuning " NOCSIF_DOT " self-test", &content);
+    lv_obj_t *scr = scaffold(TR("LTE Settings"), TR("bands " NOCSIF_DOT " tuning " NOCSIF_DOT " self-test"), &content);
     if (!scr) return NULL;
     lte_opts_make(&s_lm->o, content);
-    act_row(content, "Self-test", "", &s_lm->test, lm_test_cb, NULL);
-    lte_caption(content, "decodes made-up towers, and is it fast enough?", NOCSIF_ASH, 4, 4);
+    act_row(content, TR("Self-test"), "", &s_lm->test, lm_test_cb, NULL);
+    lte_caption(content, TR("decodes made-up towers, and is it fast enough?"), NOCSIF_ASH, 4, 4);
     nocsif_app_content_line(content,
-        "It only listens and never sends. Calls and texts are encrypted: it can't read those. "
-        "The receiver is based on github.com/jonathanmuller/NoModem (AGPL-3.0).", &nocsif_mono_11, NOCSIF_ASH, 12);
+        TR("It only listens and never sends. Calls and texts are encrypted: it can't read those. "
+        "The receiver is based on github.com/jonathanmuller/NoModem (AGPL-3.0)."), &nocsif_mono_11, NOCSIF_ASH, 12);
     lm_tick(NULL);
     ticks(scr, lm_tick, 300);
     return scr;
@@ -902,6 +903,6 @@ const char *nocsif_lte_bg_tick(void)
     cellscan_summary(b, t, sizeof t);
     lv_free(b);
     if (stopped) return NULL;
-    snprintf(s, sizeof s, "LTE: %s", n.rc < 0 ? "the radio went silent" : t);
+    snprintf(s, sizeof s, TR("LTE: %s"), n.rc < 0 ? TR("the radio went silent") : t);
     return s;
 }

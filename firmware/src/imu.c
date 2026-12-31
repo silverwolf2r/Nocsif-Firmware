@@ -39,6 +39,7 @@
 #include "bhy2_parse.h"
 #include "bhy2_defs.h"
 #include "bhi260_fw.h"
+#include "i18n.h"
 
 static const char *TAG = "imu";
 
@@ -636,7 +637,7 @@ const char *nocsif_imu_status_str(void)
     switch (st) {
     case NOCSIF_IMU_OFF:     strcpy(buf, "off");        break;
     case NOCSIF_IMU_BOOTING: strcpy(buf, "booting");    break;
-    case NOCSIF_IMU_FAILED:  strcpy(buf, "not found");  break;
+    case NOCSIF_IMU_FAILED:  strcpy(buf, TRN("not found"));  break;
     case NOCSIF_IMU_ONLINE:
         if (have) snprintf(buf, sizeof buf, "x%+d y%+d z%+d mg",
                            (int)lroundf(x * 1000.0f), (int)lroundf(y * 1000.0f), (int)lroundf(z * 1000.0f));

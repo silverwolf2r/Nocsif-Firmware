@@ -23,6 +23,7 @@
  * LV_SCR_LOAD_ANIM_MOVE_LEFT/RIGHT), the detached-screen pattern lv_obj_create(NULL),
  * LV_STATE_DISABLED, lv_canvas_set_px/fill_bg, and lv_draw_buf_width_to_stride.
  */
+#include "i18n.h"
 #include "ui_nav.h"
 
 #include <stdint.h>
@@ -80,7 +81,7 @@ static const char *TAG = "ui_nav";
 /* A screen root carrying this flag opts OUT of swipe-to-back: screen_gesture_cb ignores a
  * swipe-right on it, so the ONLY way back is the corner arrow. Set via
  * nocsif_nav_disable_swipe_back — for the NFC read screens, where a tag pressed to the antenna
- * can drag as a swipe and pop the screen mid-read. The corner arrow (back_click_cb) is a CLICK,
+ * can drag as a swipe and pop the screen mid-read. The corner arrow (back_btn_cb) is a CLICK,
  * not a GESTURE, so it keeps working. */
 #define NAV_FLAG_NO_SWIPE_BACK  LV_OBJ_FLAG_USER_2
 
@@ -124,6 +125,14 @@ static nocsif_drag_move_cb_t  s_drag_move;
 static nocsif_drag_end_cb_t   s_drag_end;
 static int32_t                s_pull_x0, s_pull_y0;
 static bool                   s_pull_active;
+/* Back arrow: a press that travels further than this is a swipe or the Control-Center pull, not a tap. LVGL
+ * sends CLICKED either way, and the arrow's touch area covers the whole corner, so without this a pull-down
+ * from there would also go back a screen. Measured as distance, not as an LVGL gesture: a slow drag never
+ * becomes a gesture. = NAV_PULL_START, so a press that opened the shade always counts as travelled. An
+ * on-wrist tap slides 10-14 px, well inside it. */
+#define NAV_TAP_SLOP    NAV_PULL_START
+static lv_point_t             s_bk_p0;
+static bool                   s_bk_moved;
 
 /* Clears a label's registry slot when it's deleted (its screen was freed on
  * nav-back), so the tick timer never writes into a dangling widget. Runs on the
@@ -206,7 +215,7 @@ void nocsif_nav_header_tick(void)
         if (s_live[i].label == NULL) {
             continue;
         }
-        const char *s = s_live[i].getter();
+        const char *s = TR(s_live[i].getter());
         if (s == NULL) {
             continue;
         }
@@ -427,10 +436,16 @@ static void nav_back_user(void)
 
 /* ---- event callbacks ---- */
 
-static void back_click_cb(lv_event_t *e)
+/* PRESSED / PRESSING / CLICKED on the back arrow (see NAV_TAP_SLOP). */
+static void back_btn_cb(lv_event_t *e)
 {
-    (void)e;
-    nav_back_user();
+    lv_indev_t *indev = lv_indev_active();
+    if (indev == NULL) return;
+    lv_event_code_t code = lv_event_get_code(e);
+    lv_point_t pt; lv_indev_get_point(indev, &pt);
+    if (code == LV_EVENT_PRESSED) { s_bk_p0 = pt; s_bk_moved = false; }
+    if (LV_ABS(pt.x - s_bk_p0.x) > NAV_TAP_SLOP || LV_ABS(pt.y - s_bk_p0.y) > NAV_TAP_SLOP) s_bk_moved = true;
+    if (code == LV_EVENT_CLICKED && !s_bk_moved) nav_back_user();
 }
 
 /* A row tap pushes the target screen captured in the event's user_data. */
@@ -511,19 +526,15 @@ static void build_dashed_rule(lv_obj_t *parent)
     lv_obj_add_event_cb(cv, dashed_rule_deleted_cb, LV_EVENT_DELETE, buf);
 }
 
-/* ---- header ---- *
- * A 26px top pad and roughly 64px total height (spec section 4): [back arrow? +
- * serif title?] ... [mono clock] [battery]. title==NULL means Home, with no back
- * arrow or title shown. The clock is bound to the RTC (P4.2) and the battery to the
- * PMU gauge (P4.3); both are seeded with their current value at build time and then
- * kept current, update-on-change, by the single header tick — so a freshly built or
- * rebuilt header always shows the live value immediately, never a placeholder. */
-/* (section 4.8a companion) The current screen's title, mirrored to the phone via
- * nocsif_companion_state_json. Updated every time a header is built; a NULL title
- * (Home) reads back as "Home". This is always a fresh copy, never the caller's own
- * pointer (which might point at a stack-local string). Read from the HTTP/timer
- * task — a plain scalar snapshot read, so any race is harmless. */
-static char s_cur_title[40] = "Home";
+/* ---- header ---------------------------------------------------------------- *
+ * 26px top pad, ~64px tall (spec §4): [back? + serif title?] … [mono clock] [battery].
+ * title==NULL => Home (no back, no title). Clock is bound to the RTC (P4.2) and battery to the
+ * PMU gauge (P4.3): both are seeded at build time and kept current update-on-change by the
+ * single header tick (they show the live value at once on a rebuilt header, never a placeholder). */
+/* §4.8a Companion — the current screen's title, mirrored to the phone (nocsif_companion_state_json).
+ * Seeded whenever a header is built; NULL title (Home) reads back as "Home". A copy (never the caller's
+ * pointer, which may be a stack string). Read from the HTTP/timer task — a scalar snapshot, benign race. */
+static char s_cur_title[64] = "Home";
 const char *nocsif_nav_current_title(void) { return s_cur_title; }
 
 /* Header charging indicator (P4.3): the icon font's lightning bolt (shared with the flashlight glyph)
@@ -538,7 +549,7 @@ static const char *header_charge_glyph(void)
 
 static void build_header(lv_obj_t *screen_root, const char *title)
 {
-    snprintf(s_cur_title, sizeof s_cur_title, "%s", title ? title : "Home");
+    snprintf(s_cur_title, sizeof s_cur_title, "%s", title ? title : TR("Home"));
     lv_obj_t *h = lv_obj_create(screen_root);
     lv_obj_remove_style_all(h);
     lv_obj_set_width(h, NOCSIF_DISP_W);
@@ -574,9 +585,19 @@ static void build_header(lv_obj_t *screen_root, const char *title)
         lv_obj_set_style_text_font(bk, &nocsif_icons, 0);
         lv_obj_set_style_text_color(bk, NOCSIF_VIOLET, 0);
         lv_obj_add_flag(bk, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_add_flag(bk, LV_OBJ_FLAG_GESTURE_BUBBLE);   /* a swipe starting on the arrow still bubbles up for swipe-back */
-        lv_obj_set_ext_click_area(bk, 12);           /* enlarges the touch target for comfort */
-        lv_obj_add_event_cb(bk, back_click_cb, LV_EVENT_CLICKED, NULL);
+        lv_obj_add_flag(bk, LV_OBJ_FLAG_GESTURE_BUBBLE);   /* swipe starting on the arrow still bubbles */
+        /* Touch area = the whole top-left corner, down to the header's bottom edge. It reaches a little
+         * way over the title, which is not tappable. */
+        lv_obj_set_ext_click_area(bk, NOCSIF_HIT_PAD_BACK);
+        lv_obj_add_event_cb(bk, back_btn_cb, LV_EVENT_PRESSED,  NULL);
+        lv_obj_add_event_cb(bk, back_btn_cb, LV_EVENT_PRESSING, NULL);
+        lv_obj_add_event_cb(bk, back_btn_cb, LV_EVENT_CLICKED,  NULL);
+        /* The arrow covers part of the header's pull-down surface, so it drives the pull too. */
+        if (s_drag_begin != NULL) {
+            lv_obj_add_event_cb(bk, header_drag_cb, LV_EVENT_PRESSED,  NULL);
+            lv_obj_add_event_cb(bk, header_drag_cb, LV_EVENT_PRESSING, NULL);
+            lv_obj_add_event_cb(bk, header_drag_cb, LV_EVENT_RELEASED, NULL);
+        }
 
         lv_obj_t *t = lv_label_create(h);
         lv_label_set_text(t, title);
@@ -596,7 +617,7 @@ static void build_header(lv_obj_t *screen_root, const char *title)
      * ui.c binds this to the HID-armed indicator (names the HID keyboard when it is the live class). */
     lv_obj_t *bdg = NULL;
     if (s_badge_getter != NULL) {
-        const char *b0 = s_badge_getter();
+        const char *b0 = TR(s_badge_getter());
         bdg = lv_label_create(h);
         lv_label_set_text(bdg, (b0 != NULL) ? b0 : "");
         nocsif_label_font_scaled(bdg, &nocsif_mono_11);
@@ -646,7 +667,7 @@ static void build_header(lv_obj_t *screen_root, const char *title)
      * keeps it current, update-on-change at the battery's slow cadence (P4.3). Plain "NN%" in
      * steel, no charge glyph — matches the mockup's .bat. */
     lv_obj_t *bat = lv_label_create(h);
-    lv_label_set_text(bat, nocsif_power_batt_str());
+    lv_label_set_text(bat, TR(nocsif_power_batt_str()));
     lv_obj_add_style(bat, &nocsif_style_battery, 0);
     nocsif_nav_register_live_label(bat, nocsif_power_batt_str);
 
@@ -914,10 +935,9 @@ lv_obj_t *nocsif_menu_add_row(lv_obj_t *list, const char *icon, const char *name
     /* An optional status tag (spec section 6) — only drawn when there's actually something to say. */
     if (tag != NULL && tag_kind != NOCSIF_TAG_NONE) {
         lv_obj_t *tg = lv_label_create(row);
-        /* A live tag (P4.3): seeded from the getter so it shows the current value right
-         * at build time, then registered so the header tick keeps it current, update-on-change.
-         * Otherwise it's just a static, unchanging tag. */
-        lv_label_set_text(tg, tag_getter ? tag_getter() : tag);
+        /* Live tag (P4.3): seed from the getter so it shows the current value at build time,
+         * then register it so the header tick keeps it current update-on-change. Else static. */
+        lv_label_set_text(tg, TR(tag_getter ? tag_getter() : tag));
         lv_obj_add_style(tg, &nocsif_style_row_tag, 0);
         lv_color_t c = NOCSIF_ASH;
         if (tag_kind == NOCSIF_TAG_READY) c = NOCSIF_STEEL;

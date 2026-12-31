@@ -33,6 +33,7 @@
 #include "buttons.h"
 #include "rtc.h"
 #include "settings.h"
+#include "i18n.h"
 #include "reliability.h"
 #include "coex.h"             /* NOCSIF_DMA_CAPS + nocsif_int_dma_largest/_free — shared int-DMA gauge */
 #include "radio_state.h"      /* shared live radio-state accessor (CC-tile self-test) */
@@ -234,9 +235,13 @@ void app_main(void)
         ESP_LOGE(TAG, "P4.4 settings init FAILED — using defaults (see errors above).");
     }
 
-    /* M11 power — apply the persisted CPU DFS policy (Settings > Power >
-     * Power saver). Needs settings; a no-op unless "dfs_en" is on. Early so
-     * any downclock applies through the rest of boot. */
+    /* UI languages — read the saved choice (NVS "ui.lang") and unpack it into PSRAM before any screen is
+     * built, so the whole UI comes up translated. English costs nothing; a missing/short language falls back
+     * to English for this boot. This also covers the LTE Mode boot, which shares this app_main. */
+    nocsif_i18n_init();
+
+    /* M11 power — apply the persisted CPU DFS policy (Settings > Power > Power saver). Needs settings;
+     * a no-op unless "dfs_en" is on. Early so any downclock applies through the rest of boot. */
     nocsif_pm_init();
 
     /* M0.1 — bring up the shared I2C bus and scan for the on-board devices. */

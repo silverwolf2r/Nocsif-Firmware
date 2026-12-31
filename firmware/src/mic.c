@@ -14,12 +14,11 @@
  *     put across an active mic session (park only fires when nothing wants the mic) and reopens fine
  *     under BLE + WiFi + LoRa — each DMA descriptor is its own 512 B block, no contiguous 2.3 KB claim.
  *
- * Signal path: on the ESP32-S3 the I2S peripheral does PDM->PCM in hardware
- * (PCM default slot config) with the high-pass filter on, so DC is largely
- * removed on-chip; the RMS is still computed about the per-block mean
- * (AC-coupled) for robustness, a fixed gain applied, and the result clamped
- * to 0..100. MIC_GAIN is the sensitivity knob — raise it if the bar barely
- * moves on-device (the E1·2 proof is "blow -> bar moves").
+ * Signal path: on the ESP32-S3 the I2S peripheral does PDM->PCM in hardware (PCM default slot config)
+ * and that is ALL it does: the S3 has no PDM high-pass (only the P4 does), so the PCM carries the mic's DC
+ * offset (~600 raw) and any room hum. The meter takes its RMS about the per-block mean, applies a fixed
+ * gain and clamps to 0..100; memos and the tuner high-pass in software (biquad_t). MIC_GAIN is the
+ * sensitivity knob — raise it if the bar barely moves on-device (the E1·2 proof is "blow -> bar moves").
  */
 #include "mic.h"
 
@@ -44,6 +43,7 @@
 #include "sdcard.h"               /* nocsif_sdcard_lock/unlock — /sd access for the WAV flush */
 #include "usb_gadget.h"           /* nocsif_usb_gadget_claim_sd — own /sd away from USB-MSC while writing */
 #include "coex.h"                 /* nocsif_log_dma_free — the boot reserve's int-DMA telemetry */
+#include "i18n.h"
 
 static const char *TAG = "mic";
 
@@ -65,6 +65,9 @@ static const char *TAG = "mic";
  * needed. Measured whole channel (ring + descriptors + channel/queue/semaphore objects + GDMA): 2,328 B. */
 #define MIC_DMA_DESC_NUM  4
 #define MIC_DMA_FRAME_NUM MIC_READ_FRAMES
+/* Reads thrown away after the channel opens. The first 16 ms come out pinned at negative full scale and the
+ * offset takes ~200 ms to settle; in a memo that was a loud pop, and it held the leveler down for a second. */
+#define MIC_SETTLE_READS  6
 /* The late reserve only claims the channel while the pool can afford it: the LoRa Signal-Alerts watch
  * (ui.c lora_alert_tick) refuses to arm the radio under `largest < 4096`, so the reserve must leave at
  * least that plus WiFi association (~0.5 KB) plus margin after its own ~2.3 KB. Measured 2026-09-24:
@@ -117,12 +120,12 @@ static const char *TAG = "mic";
  * cap leaving the words at -25 dBFS — quieter than the old pass, and inaudible on this driver. The words
  * need ~40 dB; what the low cap was meant to prevent (a blown-up noise floor in the pauses) is the gate's
  * job, so the cap is 64x with the gate carrying the pauses at -16 dB under the words. */
-#define MIC_LOUD_DC_R        0.99f                   /* one-pole DC blocker, ~25 Hz: the PDM path leaves an
-                                                        offset of several hundred raw units that WANDERS
-                                                        (means of 400-1300 measured on 30 s takes, on-chip
-                                                        35.5 Hz HPF notwithstanding); under every RMS and
-                                                        envelope figure below it kept the gate shut 98 % of
-                                                        a take whose words were 3x the floor            */
+#define MIC_LOUD_HP_HZ       200.0f                  /* 24 dB/oct high-pass ahead of everything below. It removes the
+                                                        mic's DC offset (up to 3 % of full scale by its datasheet; the
+                                                        S3 has no on-chip PDM high-pass) and room hum: ~28 raw at
+                                                        ~120 Hz against ~100 raw of speech was lifted with the words
+                                                        to a sixth to a third of their level, swelling with each gain
+                                                        move = the "fuzzy" memo. The speaker has nothing down there. */
 #define MIC_LOUD_BLK         160                     /* 10 ms analysis blocks at 16 kHz                    */
 #define MIC_LOUD_MIN_SAMPLES (MIC_LOUD_BLK * 20)     /* under 200 ms there is nothing to analyse            */
 #define MIC_LOUD_NOISE_PCT   20                      /* block percentile taken as the noise floor           */
@@ -180,13 +183,29 @@ static const char *TAG = "mic";
  * instead (choppy tones, sparse pitch). Dropped chunks are handled by the 4-descriptor ring plus the
  * overflow guard (a spliced window is discarded, never analysed), so the worker can stay polite. */
 #define MIC_TASK_PRIO     3
+/* While a take is running the worker only copies 256 samples every 16 ms, but it must do so within the
+ * ring's 64 ms. At prio 3 it did not: with Home on screen a 5 s take lost 80 of its 312 chunks (each one a
+ * splice you can hear). So it records at the audio worker's tier and drops back for anything heavy: the YIN
+ * pass, and the loudness pass + save. */
+#define MIC_REC_PRIO      5
 /* Pitch detection (YIN) — grab-bag batch. A ~96 ms window (1536 samples @16 kHz) resolves down to
  * ~21 Hz; recompute on a 50%-overlap slide (~20 Hz update). Window + YIN scratch live in PSRAM,
  * allocated only while a tuner screen has pitch enabled. */
 #define MIC_PITCH_BUF     1536
 #define MIC_PITCH_HALF    (MIC_PITCH_BUF / 2)
 #define MIC_PITCH_THRESH  0.15f         /* YIN absolute threshold                        */
-#define MIC_PITCH_MINCLR  0.55f         /* below this confidence -> report "no pitch"    */
+#define MIC_PITCH_NEAR    0.20f         /* no dip under it: the first one this close to the deepest */
+#define MIC_PITCH_MINCLR  0.70f         /* below this confidence -> report "no pitch"    */
+/* The window is band-passed first. A low string keeps its period through the harmonics, so cutting its
+ * fundamental with the ~120 Hz room hum costs little and wins back most quiet plucks. */
+#define MIC_PITCH_HP_HZ   200.0f        /* 24 dB/oct                                     */
+#define MIC_PITCH_LP_HZ   2000.0f       /* 12 dB/oct                                     */
+#define MIC_PITCH_GAIN    8.0f          /* ... and scale: a pluck is ~100 raw, so keep the fraction bits */
+/* Hum is periodic too, so it read as a note with nobody playing. A note must stand MIC_PITCH_OVER above the
+ * room level, which falls quickly but only creeps up (0.5 dB/s): a fast rise swallowed the notes themselves. */
+#define MIC_PITCH_OVER    1.5f
+#define MIC_PITCH_BG_INIT 20.0f         /* raw units: a first guess that lets a real note through at once */
+#define MIC_PITCH_BG_UP   1.00277f      /* per window (48 ms)                            */
 #define MIC_PITCH_MINHZ   40.0f
 #define MIC_PITCH_MAXHZ   1500.0f
 
@@ -208,6 +227,7 @@ static float               s_gain = MIC_GAIN_DEFAULT; /* RMS->level gain (aligne
 static i2s_chan_handle_t   s_rx;                      /* NULL until the channel claims its DMA     */
 /* Touched only by the worker task. */
 static bool                s_rx_enabled;              /* channel enabled = capturing               */
+static int                 s_settle;                  /* reads still to discard after an open      */
 static int64_t             s_yin_max_us;              /* longest YIN pass this capture (telemetry) */
 /* PCM read scratch — PSRAM (lazily allocated): i2s_channel_read memcpy's out of the DMA ring into it,
  * so it needs no DMA capability; keeping it out of internal SRAM saves 512 B of the scarce pool. */
@@ -224,8 +244,15 @@ static volatile bool       s_rec_stop_req;             /* UI -> worker */
 static char                s_rec_path[96];             /* set before start_req; worker-read */
 /* Worker-only. */
 static bool                s_recording;
-static uint8_t            *s_rec_buf;                  /* PSRAM PCM buffer */
-static size_t              s_rec_len;                  /* bytes captured */
+static uint8_t            *s_rec_buf;                  /* PSRAM PCM buffer  */
+static size_t              s_rec_len;                  /* bytes captured    */
+static uint32_t            s_rec_ovf_mark;             /* s_rx_ovf when this take started */
+/* Bench controls (bridge `mic`): keep a take exactly as captured, stop it at a set length, and pick the PDM
+ * down-sampling ratio so both can be compared on one build. The normal recorder resets raw / cap itself. */
+static volatile bool       s_rec_raw;                  /* skip rec_loudness for this take */
+static volatile size_t     s_rec_cap = MIC_REC_CAP_BYTES;
+static volatile uint8_t    s_pdm_ratio = 16;           /* wanted: 8 or 16   */
+static uint8_t             s_pdm_ratio_open;           /* what the open channel uses (worker only) */
 
 /* ---- pitch detection (grab-bag batch) ------------------------------------- */
 static volatile bool       s_pitch_on;                 /* UI -> worker: analyze pitch          */
@@ -284,6 +311,12 @@ static esp_err_t mic_create_channel(void)
             .invert_flags = { .clk_inv = 0 },
         },
     };
+    /* PDM clock on the CLK pin = sample_rate * 64 * (DSR_16S ? 2 : 1): 2.048 MHz here, 1.024 MHz with the
+     * IDF default (DSR_8S); both are inside the mic's standard mode. Measured on the watch, same room: 2.048
+     * is ~1-2 dB quieter above 5 kHz and no different below ~1 kHz, so it is a small gain, not the cure for
+     * a fuzzy memo (that is MIC_LOUD_HP_HZ). The PCM rate is the same, so the DMA ring is unaffected. */
+    const uint8_t ratio = s_pdm_ratio;
+    pdm.clk_cfg.dn_sample_mode = (ratio == 16) ? I2S_PDM_DSR_16S : I2S_PDM_DSR_8S;
     err = i2s_channel_init_pdm_rx_mode(rx, &pdm);
     if (err != ESP_OK) {
         ESP_LOGE(TAG, "i2s_channel_init_pdm_rx_mode failed: %s", esp_err_to_name(err));
@@ -295,8 +328,9 @@ static esp_err_t mic_create_channel(void)
         ESP_LOGW(TAG, "overflow callback not registered (drops will go uncounted)");
     }
     s_rx = rx;
-    ESP_LOGI(TAG, "PDM RX channel ready (CLK=%d DAT=%d, %d Hz mono LEFT, %d x %d-frame DMA) — MEMS mic",
-             MIC_CLK_GPIO, MIC_DAT_GPIO, MIC_SAMPLE_RATE, MIC_DMA_DESC_NUM, MIC_DMA_FRAME_NUM);
+    s_pdm_ratio_open = ratio;
+    ESP_LOGI(TAG, "PDM RX channel ready (CLK=%d DAT=%d, %d Hz mono LEFT, PDM clock %d Hz, %d x %d-frame DMA) — MEMS mic",
+             MIC_CLK_GPIO, MIC_DAT_GPIO, MIC_SAMPLE_RATE, MIC_SAMPLE_RATE * 8 * ratio, MIC_DMA_DESC_NUM, MIC_DMA_FRAME_NUM);
     return ESP_OK;
 }
 
@@ -317,6 +351,7 @@ static esp_err_t mic_open(void)
         return err;
     }
     s_rx_enabled = true;
+    s_settle = MIC_SETTLE_READS;
     ESP_LOGI(TAG, "PDM RX capturing");
     return ESP_OK;
 }
@@ -497,19 +532,41 @@ static inline int16_t knee16(float v)
     return clamp16(v);
 }
 
+/* One second-order Butterworth-family section (RBJ), transposed direct form II. Two high-passes with these
+ * Qs in a row make a 4th-order (24 dB/oct) Butterworth. */
+typedef struct { float b0, b1, b2, a1, a2, z1, z2; } biquad_t;
+static const float k_hp4_q[2] = { 0.54119610f, 1.30656296f };
+
+static void biquad_set(biquad_t *f, bool high, float hz, float q)
+{
+    const float w = 2.0f * (float)M_PI * hz / (float)MIC_SAMPLE_RATE, c = cosf(w);
+    const float al = sinf(w) / (2.0f * q), a0 = 1.0f + al;
+    f->b0 = f->b2 = (high ? 1.0f + c : 1.0f - c) * 0.5f / a0;
+    f->b1 = high ? -2.0f * f->b0 : 2.0f * f->b0;
+    f->a1 = -2.0f * c / a0;
+    f->a2 = (1.0f - al) / a0;
+    f->z1 = f->z2 = 0.0f;
+}
+
+static inline float biquad_run(biquad_t *f, float x)
+{
+    const float y = f->b0 * x + f->z1;
+    f->z1 = f->b1 * x - f->a1 * y + f->z2;
+    f->z2 = f->b2 * x - f->a2 * y;
+    return y;
+}
+
 /* Record-side loudness: noise gate + compressor + make-up over the whole take (see MIC_LOUD_* above). */
 static void rec_loudness(int16_t *pcm, size_t n)
 {
     if (n < MIC_LOUD_MIN_SAMPLES) return;
-    /* 0. DC blocker, in place (see MIC_LOUD_DC_R). */
+    /* 0. High-pass, in place (see MIC_LOUD_HP_HZ), starting from rest rather than from the offset. */
     {
-        float xp = 0.0f, yp = 0.0f;
-        for (size_t i = 0; i < n; i++) {
-            const float x = (float)pcm[i];
-            const float y = x - xp + MIC_LOUD_DC_R * yp;
-            xp = x; yp = y;
-            pcm[i] = clamp16(y);
-        }
+        const float x0 = (float)pcm[0];
+        biquad_t    hp[2];
+        for (int k = 0; k < 2; k++) biquad_set(&hp[k], true, MIC_LOUD_HP_HZ, k_hp4_q[k]);
+        for (size_t i = 0; i < n; i++)
+            pcm[i] = clamp16(biquad_run(&hp[1], biquad_run(&hp[0], (float)pcm[i] - x0)));
     }
     /* 1. Analysis: per-block RMS + peak envelope, then the levels as percentiles. */
     const size_t nblk = n / MIC_LOUD_BLK;
@@ -612,11 +669,16 @@ static void rec_loudness(int16_t *pcm, size_t n)
 /* Stop recording + flush the WAV (worker context). Frees the PSRAM buffer, publishes DONE/ERROR. */
 static void rec_finalize(void)
 {
+    vTaskPrioritySet(NULL, MIC_TASK_PRIO);               /* capture is over: be polite again */
     s_recording = false;
     taskENTER_CRITICAL(&s_lock);
     s_rec_state = NOCSIF_MIC_REC_SAVING;
     taskEXIT_CRITICAL(&s_lock);
-    if (s_rec_buf != NULL && s_rec_len > 0) {
+    if (s_rx_ovf != s_rec_ovf_mark) {
+        ESP_LOGW(TAG, "record: %u chunk(s) of %d samples dropped during the take (spliced, may click)",
+                 (unsigned)(s_rx_ovf - s_rec_ovf_mark), MIC_READ_FRAMES);
+    }
+    if (s_rec_buf != NULL && s_rec_len > 0 && !s_rec_raw) {
         rec_loudness((int16_t *)s_rec_buf, s_rec_len / sizeof(int16_t));   /* gate + compress + make-up */
     }
     bool ok;
@@ -673,12 +735,15 @@ static float yin_pitch(const int16_t *buf, int n, int sr, float thresh, float *o
     int tau = 2;
     while (tau < half - 1 && d[tau] >= thresh) tau++;
     if (tau >= half - 1 || d[tau] >= thresh) {
-        int best = 2;                                   /* nothing below threshold -> global min */
-        for (int t = 3; t < half; t++) if (d[t] < d[best]) best = t;
-        tau = best;
-    } else {
-        while (tau + 1 < half && d[tau + 1] < d[tau]) tau++;   /* descend to the local min */
+        /* Nothing below the threshold (a noisy or quiet note). Every multiple of the period dips about as
+         * deep as the period itself, so the deepest dip is often a multiple = an octave or more too low.
+         * Take the first dip nearly as deep as the deepest instead. */
+        float best = d[2];
+        for (int t = 3; t < half; t++) if (d[t] < best) best = d[t];
+        tau = 2;
+        while (tau < half - 1 && d[tau] > best + MIC_PITCH_NEAR) tau++;
     }
+    while (tau + 1 < half && d[tau + 1] < d[tau]) tau++;       /* descend to the local min */
     if (out_clar) *out_clar = 1.0f - d[tau];
     /* Sub-sample interpolation on the RAW squared difference (recomputed at just the 3 lags needed), not
      * on d': the cumulative-mean normalisation tilts d' around a dip, and a parabola fitted to a tilted
@@ -724,6 +789,40 @@ static float yin_pitch(const int16_t *buf, int n, int sr, float thresh, float *o
     return (float)sr / better;
 }
 
+/* Band-pass ahead of the pitch window (see MIC_PITCH_HP_HZ). Worker-only state. */
+static biquad_t s_pf[3];
+static float    s_pf_x0;                                 /* first sample: start from rest, not from the offset */
+
+static void pitch_filter_reset(float first)
+{
+    for (int k = 0; k < 2; k++) biquad_set(&s_pf[k], true, MIC_PITCH_HP_HZ, k_hp4_q[k]);
+    biquad_set(&s_pf[2], false, MIC_PITCH_LP_HZ, 0.70710678f);
+    s_pf_x0 = first;
+}
+
+static int16_t pitch_filter(int16_t raw)
+{
+    float v = (float)raw - s_pf_x0;
+    for (int k = 0; k < 3; k++) v = biquad_run(&s_pf[k], v);
+    return clamp16(v * MIC_PITCH_GAIN);
+}
+
+static float s_pitch_bg;                                 /* background level, raw units (worker only) */
+
+/* Does this (filtered) window stand above the room? `periodic` = YIN found a confident note in it. */
+static bool pitch_above_room(const int16_t *w, int n, bool periodic)
+{
+    float sum = 0.0f, sq = 0.0f;
+    for (int i = 0; i < n; i++) { const float v = (float)w[i]; sum += v; sq += v * v; }
+    const float mean = sum / (float)n;
+    const float lvl  = sqrtf(fmaxf(sq / (float)n - mean * mean, 0.0f)) / MIC_PITCH_GAIN;
+    const bool  note = periodic && lvl > s_pitch_bg * MIC_PITCH_OVER;
+    if (lvl < s_pitch_bg)  s_pitch_bg += (lvl - s_pitch_bg) * 0.5f;     /* the room is quieter than thought */
+    else                   s_pitch_bg = fminf(s_pitch_bg * MIC_PITCH_BG_UP, lvl);
+    if (s_pitch_bg < 1.0f) s_pitch_bg = 1.0f;
+    return note;
+}
+
 static void mic_task(void *arg)
 {
     (void)arg;
@@ -765,6 +864,7 @@ static void mic_task(void *arg)
             ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
             continue;
         }
+        if (s_rx_enabled && !s_recording && s_pdm_ratio_open != s_pdm_ratio) mic_close();   /* bench: reopen at the new ratio */
         if (!s_rx_enabled) {
             if (mic_open() != ESP_OK) {
                 set_state(NOCSIF_MIC_FAILED);
@@ -799,8 +899,10 @@ static void mic_task(void *arg)
                 taskEXIT_CRITICAL(&s_lock);
             } else {
                 s_rec_len = 0;
+                s_rec_ovf_mark = s_rx_ovf;
                 s_rec_err = NOCSIF_MIC_ERR_NONE;
                 s_recording = true;
+                vTaskPrioritySet(NULL, MIC_REC_PRIO);
                 taskENTER_CRITICAL(&s_lock);
                 s_rec_secs  = 0;
                 s_rec_state = NOCSIF_MIC_REC_RECORDING;
@@ -819,6 +921,7 @@ static void mic_task(void *arg)
             ESP_LOGW(TAG, "i2s_channel_read: %s", esp_err_to_name(err));
             continue;
         }
+        if (s_settle > 0) { s_settle--; continue; }     /* start-up transient, see MIC_SETTLE_READS */
         uint8_t rms_pct, peak_pct;
         process_block(s_buf, got / sizeof(int16_t), &rms_pct, &peak_pct);
         s_level_f = s_level_f + MIC_LEVEL_EMA * ((float)rms_pct - s_level_f);   /* glide the level */
@@ -832,32 +935,40 @@ static void mic_task(void *arg)
         /* Pitch analysis (tuner screens): accumulate a window of the same PCM, run YIN on a full
          * window, then slide by half for the next estimate. Buffers are lazily allocated in PSRAM. */
         if (s_pitch_on) {
-            if (!s_pw)  s_pw  = heap_caps_malloc(MIC_PITCH_BUF  * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+            if (!s_pw) {
+                s_pw = heap_caps_malloc(MIC_PITCH_BUF * sizeof(int16_t), MALLOC_CAP_SPIRAM);
+                pitch_filter_reset((float)s_buf[0]);
+                s_pitch_bg = MIC_PITCH_BG_INIT;
+            }
             if (!s_yin) s_yin = heap_caps_malloc(MIC_PITCH_HALF * sizeof(float),   MALLOC_CAP_SPIRAM);
             if (s_pw && s_yin) {
                 size_t ns = got / sizeof(int16_t);
                 if (s_pw_n == 0) s_pw_ovf_mark = s_rx_ovf;        /* a fresh window starts here */
-                for (size_t i = 0; i < ns && s_pw_n < MIC_PITCH_BUF; i++) s_pw[s_pw_n++] = s_buf[i];
-                if (s_pw_n >= MIC_PITCH_BUF) {
-                    if (s_rx_ovf != s_pw_ovf_mark) {
-                        /* The ring dropped a chunk somewhere inside this window: it is spliced, and a
-                         * spliced sinusoid still yields a confident but WRONG period (the phase jump
-                         * across the splice skews every dip). Throw the window away, start clean. */
-                        s_pw_n = 0;
-                        continue;
-                    }
+                for (size_t i = 0; i < ns && s_pw_n < MIC_PITCH_BUF; i++) s_pw[s_pw_n++] = pitch_filter(s_buf[i]);
+                const uint32_t ovf = s_rx_ovf;
+                if (s_pw_n >= MIC_PITCH_BUF && ovf != s_pw_ovf_mark) {
+                    /* The ring dropped a chunk somewhere inside this window: it is spliced, and a
+                     * spliced sinusoid still yields a confident but WRONG period (the phase jump
+                     * across the splice skews every dip). Throw the window away, start clean. */
+                    s_pw_n = 0;
+                } else if (s_pw_n >= MIC_PITCH_BUF) {
                     float clar = 0.0f;
+                    if (s_recording) vTaskPrioritySet(NULL, MIC_TASK_PRIO);     /* see MIC_REC_PRIO */
                     int64_t t0 = esp_timer_get_time();
                     float hz = yin_pitch(s_pw, MIC_PITCH_BUF, MIC_SAMPLE_RATE, MIC_PITCH_THRESH, &clar);
                     int64_t dt = esp_timer_get_time() - t0;
+                    if (s_recording) vTaskPrioritySet(NULL, MIC_REC_PRIO);
                     if (dt > s_yin_max_us) s_yin_max_us = dt;
-                    if (clar < MIC_PITCH_MINCLR || hz < MIC_PITCH_MINHZ || hz > MIC_PITCH_MAXHZ) hz = 0.0f;
+                    const bool ok = clar >= MIC_PITCH_MINCLR && hz >= MIC_PITCH_MINHZ && hz <= MIC_PITCH_MAXHZ;
+                    if (!pitch_above_room(s_pw, MIC_PITCH_BUF, ok)) hz = 0.0f;
                     taskENTER_CRITICAL(&s_lock);
                     s_pitch_hz = hz; s_pitch_clar = clar;
                     taskEXIT_CRITICAL(&s_lock);
                     memmove(s_pw, s_pw + MIC_PITCH_HALF, MIC_PITCH_HALF * sizeof(int16_t));
                     s_pw_n = MIC_PITCH_HALF;
-                    s_pw_ovf_mark = s_rx_ovf;                      /* the retained half is clean */
+                    /* The count from BEFORE the pass: a chunk dropped while YIN ran is missing right after the
+                     * retained half, so it has to spoil the next window (it used to slip through, +20-30 c). */
+                    s_pw_ovf_mark = ovf;
                 }
             }
         } else if (s_pw || s_yin) {          /* pitch turned off while the meter keeps capturing */
@@ -869,8 +980,9 @@ static void mic_task(void *arg)
         /* Append this block to the recording buffer + auto-stop at the cap. */
         if (s_recording && s_rec_buf) {
             size_t bytes = got;
-            if (s_rec_len + bytes > MIC_REC_CAP_BYTES) {
-                bytes = MIC_REC_CAP_BYTES - s_rec_len;
+            const size_t cap = s_rec_cap;
+            if (s_rec_len + bytes > cap) {
+                bytes = cap - s_rec_len;
             }
             if (bytes) {
                 memcpy(s_rec_buf + s_rec_len, s_buf, bytes);
@@ -879,7 +991,7 @@ static void mic_task(void *arg)
             taskENTER_CRITICAL(&s_lock);
             s_rec_secs = (uint32_t)(s_rec_len / ((uint32_t)MIC_SAMPLE_RATE * 2));
             taskEXIT_CRITICAL(&s_lock);
-            if (s_rec_len >= MIC_REC_CAP_BYTES) {   /* hit the cap -> auto-stop */
+            if (s_rec_len >= cap) {                 /* hit the cap → auto-stop */
                 rec_finalize();
                 continue;
             }
@@ -999,7 +1111,7 @@ const char *nocsif_mic_status_str(void)
     switch (st) {
     case NOCSIF_MIC_OFF:    strcpy(buf, "idle");                                               break;
     case NOCSIF_MIC_ACTIVE: snprintf(buf, sizeof buf, "listening %u%%", (unsigned)lvl);        break;
-    case NOCSIF_MIC_FAILED: strcpy(buf, "no mic");                                             break;
+    case NOCSIF_MIC_FAILED: strcpy(buf, TRN("no mic"));                                             break;
     default:                strcpy(buf, "?");                                                  break;
     }
     return buf;
@@ -1038,7 +1150,7 @@ bool nocsif_mic_pitch(float *hz, float *clarity)
 }
 
 /* ---- voice memo recording (E1·3) ------------------------------------------ */
-void nocsif_mic_record_start(const char *path)
+static void record_start(const char *path, size_t cap, bool raw)
 {
     if (s_task == NULL || path == NULL || path[0] == '\0') {
         return;
@@ -1046,6 +1158,8 @@ void nocsif_mic_record_start(const char *path)
     if (s_recording || s_rec_start_req) {
         return;                      /* already recording / queued */
     }
+    s_rec_cap = cap;
+    s_rec_raw = raw;
     strncpy(s_rec_path, path, sizeof s_rec_path - 1);
     s_rec_path[sizeof s_rec_path - 1] = '\0';
     s_rec_stop_req  = false;
@@ -1054,6 +1168,33 @@ void nocsif_mic_record_start(const char *path)
         xTaskNotifyGive(s_task);     /* wake the worker; s_rec_start_req keeps it capturing in the
                                       * background, independent of the UI's set_active live meter */
     }
+}
+
+void nocsif_mic_record_start(const char *path)
+{
+    record_start(path, MIC_REC_CAP_BYTES, false);
+}
+
+void nocsif_mic_bench_record(const char *path, uint32_t ms, bool raw)
+{
+    size_t cap = (size_t)ms * (MIC_SAMPLE_RATE / 1000) * sizeof(int16_t);
+    if (cap == 0 || cap > MIC_REC_CAP_BYTES) cap = MIC_REC_CAP_BYTES;
+    record_start(path, cap, raw);
+}
+
+void nocsif_mic_bench_ratio(int ratio)
+{
+    s_pdm_ratio = (ratio == 8) ? 8 : 16;    /* the worker reopens the channel at the next chance */
+}
+
+int nocsif_mic_pdm_ratio(void)
+{
+    return s_pdm_ratio;
+}
+
+uint32_t nocsif_mic_overflows(void)
+{
+    return s_rx_ovf;
 }
 
 void nocsif_mic_record_stop(void)

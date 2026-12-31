@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 64 px
  * Bpp: 4
- * Opts: --font D:\NocSif_Firmware\nocsif-p4-2-rtc-dc9264\firmware\src\fonts\.fontwork\JetBrainsMono.ttf --size 64 --bpp 4 --format lvgl --no-compress -r 0x30-0x3A --lv-font-name nocsif_num_64 -o D:\NocSif_Firmware\nocsif-p4-2-rtc-dc9264\firmware\src\fonts\nocsif_num_64.c
+ * Opts: --size 64 --bpp 4 --format lvgl --no-compress --font .fontwork/JetBrainsMono.ttf -r 0x30-0x3A --lv-font-name nocsif_num_64 -o nocsif_num_64.c
  ******************************************************************************/
 
 #include "lvgl.h"

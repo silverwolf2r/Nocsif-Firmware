@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "ui_app.h"
 #include "ui_nav.h"
 #include "ui_theme.h"
@@ -43,6 +44,10 @@
 #define TUN_INTUNE_C   5       /* |cents| <= this -> "in tune"                                  */
 #define TUN_HOLD_MS    1500    /* keep the last reading this long after the note dies           */
 #define TUN_SMOOTH     0.45f   /* EMA weight of a new reading (higher = snappier ball)          */
+#define TUN_HYST_C     15      /* target dead-band past the ±50 c boundary (see the tick): hold the
+                                  current target note/string until the pitch is clearly into the
+                                  neighbour, so a badly-out note near a boundary does not flip the
+                                  target and slam the ball edge-to-edge on noise                   */
 #define TUN_MAX_STR    8
 
 typedef struct { const char *name; const float *f; const char *const *lab; int n; } instr_t;
@@ -59,12 +64,12 @@ static const char *const BAS_L[] = { "E1", "A1", "D2", "G2" };
 static const float BAN_F[] = { 392.00f, 146.83f, 196.00f, 246.94f, 293.66f };
 static const char *const BAN_L[] = { "G4", "D3", "G3", "B3", "D4" };   /* 5-string open G (the short 5th = G4) */
 static const instr_t k_instruments[] = {
-    { "Guitar",  GUI_F, GUI_L, 6 },
-    { "Violin",  VIO_F, VIO_L, 4 },
-    { "Cello",   CEL_F, CEL_L, 4 },
-    { "Ukulele", UKE_F, UKE_L, 4 },
-    { "Bass",    BAS_F, BAS_L, 4 },
-    { "Banjo",   BAN_F, BAN_L, 5 },
+    { TRN("Guitar"),  GUI_F, GUI_L, 6 },
+    { TRN("Violin"),  VIO_F, VIO_L, 4 },
+    { TRN("Cello"),   CEL_F, CEL_L, 4 },
+    { TRN("Ukulele"), UKE_F, UKE_L, 4 },
+    { TRN("Bass"),    BAS_F, BAS_L, 4 },
+    { TRN("Banjo"),   BAN_F, BAN_L, 5 },
 };
 #define TUN_NINSTR ((int)(sizeof k_instruments / sizeof k_instruments[0]))
 
@@ -98,6 +103,8 @@ typedef struct {
     lv_obj_t *pill[TUN_MAX_STR + 1];  /* [0] = auto, [1..n] = strings                                  */
     float     cents_f;                /* smoothed cents                                                */
     float     hz_hist[3];             /* the last three raw estimates — a median kills a lone outlier   */
+    float     hz_prev;                /* the reading one tick ago (0 = none), see the tick              */
+    float     target_hz;              /* the note / string on show                                      */
     int       hz_n;                   /* how many of hz_hist are valid (reset with the target)         */
     bool      have;                   /* a reading is being shown (smoothing primed, ball visible)     */
     bool      intune;                 /* last painted colour state (restyle only on change)            */
@@ -173,8 +180,8 @@ static void tuner_show_idle(void)
         s_tun->target_s = -1;
         if (s_tun->shown != -1) { s_tun->shown = -1; tuner_pills_refresh(); }
     }
-    nocsif_app_label_set(s_tun->freq, failed ? "mic unavailable" : "listening");
-    nocsif_app_label_set(s_tun->verdict, failed ? "not enough internal RAM" : "play a note");
+    nocsif_app_label_set(s_tun->freq, failed ? TR("mic unavailable") : TR("listening"));
+    nocsif_app_label_set(s_tun->verdict, failed ? TR("not enough internal RAM") : TR("play a note"));
     nocsif_app_label_set(s_tun->detail, "");
     if (s_tun->have) {
         tuner_ball_show(false);
@@ -192,7 +199,17 @@ static void tuner_tick(lv_timer_t *t)
     uint32_t now = lv_tick_get();
     float hz = 0.0f, clar = 0.0f;
     bool muted = (s_tun->mute_until != 0) && ((int32_t)(s_tun->mute_until - now) > 0);
-    if (muted || !nocsif_mic_pitch(&hz, &clar)) {
+    bool heard = !muted && nocsif_mic_pitch(&hz, &clar);
+    /* A reading away from the note on show counts only when the tick before it read the same (two
+     * independent windows). A quiet note drops in and out, which restarts the median below, so a lone
+     * stray reading used to go straight to the dial and stay there for the whole hold time. */
+    const float prev = s_tun->hz_prev;
+    s_tun->hz_prev = heard ? hz : 0.0f;
+    if (heard && !(prev > 0.0f && fabsf(1200.0f * log2f(hz / prev)) < 50.0f) &&
+        !(s_tun->have && fabsf(1200.0f * log2f(hz / s_tun->target_hz)) < 50.0f + (float)TUN_HYST_C)) {
+        heard = false;
+    }
+    if (!heard) {
         s_tun->hz_n = 0;                                  /* the median restarts with the next note */
         if (s_tun->have && lv_tick_elaps(s_tun->last_ms) < TUN_HOLD_MS) return;   /* hold the last reading */
         tuner_show_idle();
@@ -215,6 +232,14 @@ static void tuner_tick(lv_timer_t *t)
     float target;
     if (s_tun->instr < 0) {
         int m = (int)lroundf(69.0f + 12.0f * log2f(hz / 440.0f));
+        /* Hysteresis: hold the current target note through a dead-band past the ±50 c boundary, so a
+         * badly-out note near the midpoint between two notes does not flip the target on noise (which
+         * would slam the ball from one end to the other). Re-target only once clearly into the neighbour.
+         * Skipped until a reading is shown (`have`), so a fresh note always snaps to the nearest. */
+        if (s_tun->have && s_tun->target_m != 0) {
+            float ctgt = 1200.0f * log2f(hz / tun_midi_hz(s_tun->target_m));
+            if (fabsf(ctgt) < 50.0f + (float)TUN_HYST_C) m = s_tun->target_m;
+        }
         if (m != s_tun->target_m) {
             char nb[16];
             s_tun->target_m = m;
@@ -234,6 +259,10 @@ static void tuner_tick(lv_timer_t *t)
                 float c = fabsf(1200.0f * log2f(hz / ins->f[i]));
                 if (c < bestc) { bestc = c; si = i; }
             }
+            if (s_tun->have && s_tun->target_s >= 0 &&          /* same dead-band between two strings */
+                fabsf(1200.0f * log2f(hz / ins->f[s_tun->target_s])) < bestc + 2.0f * (float)TUN_HYST_C) {
+                si = s_tun->target_s;
+            }
         }
         if (si != s_tun->target_s) {
             s_tun->target_s = si;
@@ -244,6 +273,7 @@ static void tuner_tick(lv_timer_t *t)
         target = ins->f[si];
     }
 
+    s_tun->target_hz = target;
     float cents = 1200.0f * log2f(hz / target);
     bool fresh = !s_tun->have;
     if (fresh) { s_tun->cents_f = cents; s_tun->have = true; tuner_ball_show(true); }
@@ -255,10 +285,10 @@ static void tuner_tick(lv_timer_t *t)
     if (fresh || intune != s_tun->intune) tuner_paint_intune(intune);
 
     char b[48];
-    snprintf(b, sizeof b, "%.1f Hz", (double)hz);
+    snprintf(b, sizeof b, TR("%.1f Hz"), (double)hz);
     nocsif_app_label_set(s_tun->freq, b);
-    nocsif_app_label_set(s_tun->verdict, intune ? "in tune" : (ci < 0 ? "tune up" : "tune down"));
-    snprintf(b, sizeof b, "%+d c " NOCSIF_DOT " target %.1f Hz", ci, (double)target);
+    nocsif_app_label_set(s_tun->verdict, intune ? TR("in tune") : (ci < 0 ? TR("tune up") : TR("tune down")));
+    snprintf(b, sizeof b, TR("%+d c " NOCSIF_DOT " target %.1f Hz"), ci, (double)target);
     nocsif_app_label_set(s_tun->detail, b);
 }
 
@@ -337,8 +367,8 @@ static lv_obj_t *tuner_enter(void *arg)
 {
     const instr_t *ins_arg = (const instr_t *)arg;
     int instr = ins_arg ? (int)(ins_arg - k_instruments) : -1;
-    const char *title = ins_arg ? ins_arg->name : "Piano Tuner";
-    const char *cap   = ins_arg ? "tune by ear " NOCSIF_DOT " mic" : "any note " NOCSIF_DOT " mic";
+    const char *title = ins_arg ? TR(ins_arg->name) : TR("Piano Tuner");
+    const char *cap   = ins_arg ? TR("tune by ear " NOCSIF_DOT " mic") : TR("any note " NOCSIF_DOT " mic");
 
     nocsif_mic_init();   /* lazy worker create (idempotent) */
 
@@ -355,7 +385,7 @@ static lv_obj_t *tuner_enter(void *arg)
 
     if (!nocsif_mic_available()) {
         lv_obj_t *na = lv_label_create(content);
-        lv_label_set_text(na, "Microphone unavailable (safe mode, or the worker did not start).");
+        lv_label_set_text(na, TR("Microphone unavailable (safe mode, or the worker did not start)."));
         lv_label_set_long_mode(na, LV_LABEL_LONG_WRAP);
         lv_obj_set_width(na, lv_pct(100));
         lv_obj_add_style(na, &nocsif_style_font_caption, 0);
@@ -417,19 +447,19 @@ static lv_obj_t *tuner_enter(void *arg)
 
     /* the target note, big, inside the dial; the measured Hz beneath it */
     s_tun->note = tuner_dial_label(wrap, "--", &nocsif_serif_30f, NOCSIF_WHITE, 200, 0, TUN_DIAL_CY - 62);
-    s_tun->freq = tuner_dial_label(wrap, "listening", &nocsif_mono_13, NOCSIF_STEEL, 200, 0, TUN_DIAL_CY - 22);
+    s_tun->freq = tuner_dial_label(wrap, TR("listening"), &nocsif_mono_13, NOCSIF_STEEL, 200, 0, TUN_DIAL_CY - 22);
     /* dial end labels: the neighbour notes (piano — at +-50 c you are halfway to them) or flat / sharp */
     if (instr < 0) {
         s_tun->end_lo = tuner_dial_label(wrap, "", &nocsif_mono_16, NOCSIF_STEEL, 80, -TUN_ARC_R, TUN_DIAL_CY + 26);
         s_tun->end_hi = tuner_dial_label(wrap, "", &nocsif_mono_16, NOCSIF_STEEL, 80,  TUN_ARC_R, TUN_DIAL_CY + 26);
     } else {
-        s_tun->end_lo = tuner_dial_label(wrap, "flat",  &nocsif_mono_13, NOCSIF_ASH, 80, -TUN_ARC_R, TUN_DIAL_CY + 26);
-        s_tun->end_hi = tuner_dial_label(wrap, "sharp", &nocsif_mono_13, NOCSIF_ASH, 80,  TUN_ARC_R, TUN_DIAL_CY + 26);
+        s_tun->end_lo = tuner_dial_label(wrap, TR("flat"),  &nocsif_mono_13, NOCSIF_ASH, 80, -TUN_ARC_R, TUN_DIAL_CY + 26);
+        s_tun->end_hi = tuner_dial_label(wrap, TR("sharp"), &nocsif_mono_13, NOCSIF_ASH, 80,  TUN_ARC_R, TUN_DIAL_CY + 26);
     }
 
     /* the verdict + its detail line */
     s_tun->verdict = lv_label_create(content);
-    lv_label_set_text(s_tun->verdict, "play a note");
+    lv_label_set_text(s_tun->verdict, TR("play a note"));
     lv_obj_set_width(s_tun->verdict, lv_pct(100));
     lv_obj_set_style_text_align(s_tun->verdict, LV_TEXT_ALIGN_CENTER, 0);
     nocsif_label_font_scaled(s_tun->verdict, &nocsif_mono_20);
@@ -458,14 +488,14 @@ static lv_obj_t *tuner_enter(void *arg)
         lv_obj_set_style_pad_row(row, 6, 0);
         lv_obj_set_style_pad_top(row, 14, 0);
         lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
-        s_tun->pill[0] = tuner_pill(row, "auto", 0);
+        s_tun->pill[0] = tuner_pill(row, TR("auto"), 0);
         for (int i = 0; i < ins->n && i < TUN_MAX_STR; i++) {
             s_tun->pill[i + 1] = tuner_pill(row, ins->lab[i], i + 1);
         }
         tuner_pills_refresh();
-        hint_txt = "tap a string to hear it and tune to it";
+        hint_txt = TR("tap a string to hear it and tune to it");
     } else {
-        hint_txt = "chromatic " NOCSIF_DOT " the nearest note is the target";
+        hint_txt = TR("chromatic " NOCSIF_DOT " the nearest note is the target");
     }
     lv_obj_t *hint = lv_label_create(content);
     lv_label_set_text(hint, hint_txt);
@@ -514,10 +544,10 @@ static lv_obj_t *tuner_pick_enter(void *arg)
 {
     (void)arg;
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Tuner", "pick an instrument", &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Tuner"), TR("pick an instrument"), &content);
     lv_obj_t *list = nocsif_menu_list(content);
     for (int i = 0; i < TUN_NINSTR; i++) {
-        lv_obj_t *row = nocsif_menu_add_row(list, NOCSIF_ICON_SPEAKER, k_instruments[i].name, NULL,
+        lv_obj_t *row = nocsif_menu_add_row(list, NOCSIF_ICON_SPEAKER, TR(k_instruments[i].name), NULL,
                                             NULL, NOCSIF_TAG_NONE, false, NULL);
         lv_obj_add_flag(row, LV_OBJ_FLAG_CLICKABLE);
         lv_obj_add_event_cb(row, tuner_pick_cb, LV_EVENT_CLICKED, (void *)(intptr_t)i);

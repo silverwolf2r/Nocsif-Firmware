@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "apps/apps.h"
 #include "ui.h"
 #include "ui_theme.h"
@@ -35,12 +36,12 @@
  * front-end is matched for 915 MHz, so the 900/850 windows read best and the lower bands read attenuated. */
 typedef struct { const char *name; float lo, hi; } cm_band_t;
 static const cm_band_t k_cm_bands[] = {
-    { "900 DL 925\xE2\x80\x93""960",  925.0f, 960.0f },  /* GSM-900/E-GSM + LTE B8 / 5G n8 — best read (near 915) */
-    { "850 DL 869\xE2\x80\x93""894",  869.0f, 894.0f },  /* GSM-850 + LTE B5 / B26 / n5 */
-    { "800 DL 791\xE2\x80\x93""821",  791.0f, 821.0f },  /* LTE B20 / n20 */
-    { "700 DL 758\xE2\x80\x93""803",  758.0f, 803.0f },  /* LTE B28 / n28 (+ B12/B17 edge) */
-    { "700 DL 729\xE2\x80\x93""768",  729.0f, 768.0f },  /* LTE B12 / B13 / B14 / B17 */
-    { "600 DL 617\xE2\x80\x93""652",  617.0f, 652.0f },  /* LTE B71 / n71 */
+    { TRN("900 DL 925\xE2\x80\x93""960"),  925.0f, 960.0f },  /* GSM-900/E-GSM + LTE B8 / 5G n8 — best read (near 915) */
+    { TRN("850 DL 869\xE2\x80\x93""894"),  869.0f, 894.0f },  /* GSM-850 + LTE B5 / B26 / n5 */
+    { TRN("800 DL 791\xE2\x80\x93""821"),  791.0f, 821.0f },  /* LTE B20 / n20 */
+    { TRN("700 DL 758\xE2\x80\x93""803"),  758.0f, 803.0f },  /* LTE B28 / n28 (+ B12/B17 edge) */
+    { TRN("700 DL 729\xE2\x80\x93""768"),  729.0f, 768.0f },  /* LTE B12 / B13 / B14 / B17 */
+    { TRN("600 DL 617\xE2\x80\x93""652"),  617.0f, 652.0f },  /* LTE B71 / n71 */
 };
 #define CM_NBANDS   ((int)(sizeof k_cm_bands / sizeof k_cm_bands[0]))
 #define CM_SIG_ROWS 6            /* anomaly/carrier list rows */
@@ -167,17 +168,17 @@ static int cm_collect(const nocsif_lora_survey_t *s, bool have_base)
 static const char *cm_cls_name(int cls)
 {
     switch (cls) {
-    case NOCSIF_CELLPROBE_STEADY: return "Steady carrier";
-    case NOCSIF_CELLPROBE_BURSTY: return "Bursty / intermittent";
-    default:                      return "No carrier";
+    case NOCSIF_CELLPROBE_STEADY: return TR("Steady carrier");
+    case NOCSIF_CELLPROBE_BURSTY: return TR("Bursty / intermittent");
+    default:                      return TR("No carrier");
     }
 }
 static const char *cm_cls_hint(int cls)
 {
     switch (cls) {
-    case NOCSIF_CELLPROBE_STEADY: return "flat constant carrier " NOCSIF_DOT " consistent with a cellular beacon (not a confirmation)";
-    case NOCSIF_CELLPROBE_BURSTY: return "comes and goes " NOCSIF_DOT " looks like data / ISM traffic, not a beacon";
-    default:                      return "energy near the noise floor";
+    case NOCSIF_CELLPROBE_STEADY: return TR("flat constant carrier " NOCSIF_DOT " consistent with a cellular beacon (not a confirmation)");
+    case NOCSIF_CELLPROBE_BURSTY: return TR("comes and goes " NOCSIF_DOT " looks like data / ISM traffic, not a beacon");
+    default:                      return TR("energy near the noise floor");
     }
 }
 static void cm_probe_tick(lv_timer_t *t)
@@ -186,8 +187,8 @@ static void cm_probe_tick(lv_timer_t *t)
     if (!s_cm || !s_cm->cmp_status) return;
     nocsif_lora_cellprobe_t p;
     bool have = nocsif_lora_cellprobe_snapshot(&p);
-    if (!have) { nocsif_app_label_set(s_cm->cmp_status, "probing..."); return; }
-    char st[48]; snprintf(st, sizeof st, "%.2f MHz " NOCSIF_DOT " %s", (double)p.mhz, p.done ? "done" : "probing...");
+    if (!have) { nocsif_app_label_set(s_cm->cmp_status, TR("probing...")); return; }
+    char st[48]; snprintf(st, sizeof st, TR("%.2f MHz " NOCSIF_DOT " %s"), (double)p.mhz, p.done ? TR("done") : TR("probing..."));
     if (strcmp(lv_label_get_text(s_cm->cmp_status), st) != 0) lv_label_set_text(s_cm->cmp_status, st);
 
     const char *v = cm_cls_name(p.cls);
@@ -202,7 +203,7 @@ static void cm_probe_tick(lv_timer_t *t)
      * fixed buffer; the numbers line is at most ~70 bytes. */
     char stats[96];
     snprintf(stats, sizeof stats,
-             "mean %d dBm " NOCSIF_DOT " span %d dB " NOCSIF_DOT " sd %d.%d dB " NOCSIF_DOT " duty %d%%\n%d samples",
+             TR("mean %d dBm " NOCSIF_DOT " span %d dB " NOCSIF_DOT " sd %d.%d dB " NOCSIF_DOT " duty %d%%\n%d samples"),
              p.mean, p.span, p.stddev_x10 / 10, p.stddev_x10 % 10, p.duty, p.n);
     nocsif_app_label_set(s_cm->cmp_stats, stats);
     nocsif_app_label_set(s_cm->cmp_hint, cm_cls_hint(p.cls));
@@ -223,14 +224,14 @@ static void cm_probe_deleted_cb(lv_event_t *e)
 static lv_obj_t *build_cm_probe(void)
 {
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Steadiness", "parked RSSI " NOCSIF_DOT " steady vs bursty", &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Steadiness"), TR("parked RSSI " NOCSIF_DOT " steady vs bursty"), &content);
     s_cm->cmp_scr = scr;
     lv_obj_set_style_pad_hor(content, 26, 0);
 
     s_cm->cmp_status = lv_label_create(content);
     lv_obj_add_style(s_cm->cmp_status, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(s_cm->cmp_status, NOCSIF_STEEL, 0);
-    lv_label_set_text(s_cm->cmp_status, "probing...");
+    lv_label_set_text(s_cm->cmp_status, TR("probing..."));
     lv_obj_set_style_pad_bottom(s_cm->cmp_status, 10, 0);
 
     s_cm->cmp_verdict = lv_label_create(content);
@@ -272,10 +273,10 @@ static lv_obj_t *build_cm_probe(void)
     lv_label_set_text(s_cm->cmp_hint, "");
 
     nocsif_app_content_line(content,
-        "Parks the radio here and measures how steady the carrier is. A cellular broadcast channel transmits "
+        TR("Parks the radio here and measures how steady the carrier is. A cellular broadcast channel transmits "
         "continuously at constant power, so it reads STEADY (flat, high duty). Bursty energy is ordinary "
         "traffic. This reads energy only " NOCSIF_NDASH " STEADY is consistent with a cell-site simulator but never a "
-        "confirmation (a real tower reads the same).",
+        "confirmation (a real tower reads the same)."),
         &nocsif_mono_11, NOCSIF_ASH, 12);
 
     nocsif_lora_cellprobe_start(s_cm->cmp_mhz, s_cm->cmp_floor, CM_PROBE_MS);
@@ -314,7 +315,7 @@ static void cm_apply_band(void)
     nocsif_lora_survey_reset();
     cm_baseline_load(idx);
     s_cm->ema_init = false;   /* new window → re-seed the smoothing from the first fresh sweep */
-    if (s_cm->band_lbl) nocsif_app_label_set(s_cm->band_lbl, k_cm_bands[idx].name);
+    if (s_cm->band_lbl) nocsif_app_label_set(s_cm->band_lbl, TR(k_cm_bands[idx].name));
 }
 static void cm_band_cb(lv_event_t *e)   /* tap cycles to the next cellular window */
 {
@@ -345,13 +346,17 @@ static void cm_clear_cb(lv_event_t *e)  /* forget this window's baseline */
     s_cm_base_have = false;
     for (int i = 0; i < NOCSIF_LORA_SURVEY_BINS; i++) s_cm_base[i] = -120;
 }
+static const char *cm_watch_str(void)
+{
+    return !nocsif_settings_get_i32("cm_watch", 0) ? TR("off") : nocsif_mesh_on() ? TR("waits: Meshtastic") : TR("on");
+}
 static void cm_watch_cb(lv_event_t *e)  /* arm/disarm the background cellular-anomaly watch (needs a baseline) */
 {
     (void)e;
     int on = !nocsif_settings_get_i32("cm_watch", 0);
     nocsif_settings_set_i32("cm_watch", on);
     if (on) nocsif_lora_init();
-    if (s_cm && s_cm->watch_lbl) nocsif_app_label_set(s_cm->watch_lbl, on ? "on" : "off");
+    if (s_cm && s_cm->watch_lbl) nocsif_app_label_set(s_cm->watch_lbl, cm_watch_str());
 }
 
 static void cbm_tick(lv_timer_t *t)
@@ -387,15 +392,15 @@ static void cbm_tick(lv_timer_t *t)
     int nanom = 0; for (int i = 0; i < ncand; i++) if (s_cm->cand[i].anom) nanom++;
 
     char buf[112];
-    if (!have)                 snprintf(buf, sizeof buf, "scanning the band...");
-    else if (!s_cm_base_have)  snprintf(buf, sizeof buf, "%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " learn a baseline",
+    if (!have)                 snprintf(buf, sizeof buf, TR("scanning the band..."));
+    else if (!s_cm_base_have)  snprintf(buf, sizeof buf, TR("%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " learn a baseline"),
                                         (unsigned long)s.sweeps, s.floor);
-    else                       snprintf(buf, sizeof buf, "%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " %d anomal%s",
+    else                       snprintf(buf, sizeof buf, TR("%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " %d anomal%s"),
                                         (unsigned long)s.sweeps, s.floor, nanom, nanom == 1 ? "y" : "ies");
     if (strcmp(lv_label_get_text(s_cm->status), buf) != 0) lv_label_set_text(s_cm->status, buf);
 
     if (s_cm->base_lbl) {
-        const char *bl = s_cm_base_have ? "learned" : "not learned";
+        const char *bl = s_cm_base_have ? TR("learned") : TR("not learned");
         if (strcmp(lv_label_get_text(s_cm->base_lbl), bl) != 0) lv_label_set_text(s_cm->base_lbl, bl);
     }
 
@@ -426,18 +431,18 @@ static void cbm_tick(lv_timer_t *t)
         if (!r->row) continue;
         if (i < ncand) {
             lv_obj_clear_flag(r->row, LV_OBJ_FLAG_HIDDEN);
-            char nm[24]; snprintf(nm, sizeof nm, "%.2f MHz", (double)nocsif_lora_survey_freq_mhz(s_cm->cand[i].bin));
+            char nm[24]; snprintf(nm, sizeof nm, TR("%.2f MHz"), (double)nocsif_lora_survey_freq_mhz(s_cm->cand[i].bin));
             if (strcmp(lv_label_get_text(r->name), nm) != 0) lv_label_set_text(r->name, nm);
             char meta[72];
             int cbin = s_cm->cand[i].bin;
             if (s_cm->cand[i].anom) {
                 int over = s_cm->cand[i].cur - s_cm_base[cbin];   /* over the learned baseline */
-                snprintf(meta, sizeof meta, "%d dBm " NOCSIF_DOT " +%d dB over baseline " NOCSIF_DOT " anomaly",
+                snprintf(meta, sizeof meta, TR("%d dBm " NOCSIF_DOT " +%d dB over baseline " NOCSIF_DOT " anomaly"),
                          s_cm->cand[i].cur, over);
             } else {
                 int over = s_cm->cand[i].cur - (have ? s.floor : -120);   /* over the noise floor */
                 if (over < 0) over = 0;
-                snprintf(meta, sizeof meta, "%d dBm " NOCSIF_DOT " +%d dB over floor " NOCSIF_DOT " carrier",
+                snprintf(meta, sizeof meta, TR("%d dBm " NOCSIF_DOT " +%d dB over floor " NOCSIF_DOT " carrier"),
                          s_cm->cand[i].cur, over);
             }
             if (strcmp(lv_label_get_text(r->meta), meta) != 0) lv_label_set_text(r->meta, meta);
@@ -466,7 +471,7 @@ static lv_obj_t *cellmon_enter(void *arg)
 
     lv_obj_t *content;
     lv_obj_t *scr = nocsif_screen_scaffold(
-        "Cell-Band Monitor", "sx1262 " NOCSIF_DOT " low-band cellular " NOCSIF_DOT " energy only", &content);
+        TR("Cell-Band Monitor"), TR("sx1262 " NOCSIF_DOT " low-band cellular " NOCSIF_DOT " energy only"), &content);
     s_cm->scr = scr;
     lv_obj_set_style_pad_hor(content, 26, 0);
     lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
@@ -474,19 +479,19 @@ static lv_obj_t *cellmon_enter(void *arg)
     s_cm->status = lv_label_create(content);
     lv_obj_add_style(s_cm->status, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(s_cm->status, NOCSIF_STEEL, 0);
-    lv_label_set_text(s_cm->status, "starting...");
+    lv_label_set_text(s_cm->status, TR("starting..."));
     lv_obj_set_style_pad_bottom(s_cm->status, 6, 0);
 
     int idx = cm_active_idx();
-    lv_obj_t *br = nocsif_app_action_row(content, "Band", NOCSIF_VIOLET, k_cm_bands[idx].name, &s_cm->band_lbl, cm_band_cb, NULL);
+    lv_obj_t *br = nocsif_app_action_row(content, TR("Band"), NOCSIF_VIOLET, TR(k_cm_bands[idx].name), &s_cm->band_lbl, cm_band_cb, NULL);
     lv_obj_set_width(br, lv_pct(100));
-    lv_obj_t *lr = nocsif_app_action_row(content, "Baseline", NOCSIF_GOLD, "", &s_cm->base_lbl, NULL, NULL);
+    lv_obj_t *lr = nocsif_app_action_row(content, TR("Baseline"), NOCSIF_GOLD, "", &s_cm->base_lbl, NULL, NULL);
     lv_obj_set_width(lr, lv_pct(100));
-    lv_obj_t *wr = nocsif_app_action_row(content, "Background watch", NOCSIF_GOLD,
-                                 nocsif_settings_get_i32("cm_watch", 0) ? "on" : "off", &s_cm->watch_lbl, cm_watch_cb, NULL);
+    lv_obj_t *wr = nocsif_app_action_row(content, TR("Background watch"), NOCSIF_GOLD,
+                                 cm_watch_str(), &s_cm->watch_lbl, cm_watch_cb, NULL);
     lv_obj_set_width(wr, lv_pct(100));
     /* The background watch posts Cell alerts; this was the one alert type with no settings entry. */
-    lv_obj_t *acr = nocsif_app_action_row(content, "Alert settings", NOCSIF_VIOLET, "", NULL,
+    lv_obj_t *acr = nocsif_app_action_row(content, TR("Alert settings"), NOCSIF_VIOLET, "", NULL,
                                   nocsif_app_open_cell_alert_cfg, NULL);
     lv_obj_set_width(acr, lv_pct(100));
     lv_obj_set_style_pad_bottom(acr, 6, 0);
@@ -531,7 +536,7 @@ static lv_obj_t *cellmon_enter(void *arg)
     }
 
     lv_obj_t *cap = lv_label_create(content);
-    lv_label_set_text(cap, "strong / anomalous carriers " NOCSIF_DOT " tap to probe steadiness");
+    lv_label_set_text(cap, TR("strong / anomalous carriers " NOCSIF_DOT " tap to probe steadiness"));
     lv_obj_add_style(cap, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(cap, NOCSIF_STEEL, 0);
     lv_obj_set_style_pad_top(cap, 12, 0);
@@ -550,15 +555,15 @@ static lv_obj_t *cellmon_enter(void *arg)
         lv_obj_add_event_cb(s_cm->rows[i].row, cm_row_tap_cb, LV_EVENT_SHORT_CLICKED, (void *)(intptr_t)i);
     }
 
-    nocsif_app_lora_pill(content, "Learn baseline (here = normal)", cm_learn_cb);
-    nocsif_app_lora_pill(content, "Clear baseline", cm_clear_cb);
+    nocsif_app_lora_pill(content, TR("Learn baseline (here = normal)"), cm_learn_cb);
+    nocsif_app_lora_pill(content, TR("Clear baseline"), cm_clear_cb);
 
     nocsif_app_content_line(content,
-        "Pointed at a cellular downlink band, this shows energy per channel and " NOCSIF_NDASH " once you LEARN a baseline "
+        TR("Pointed at a cellular downlink band, this shows energy per channel and " NOCSIF_NDASH " once you LEARN a baseline "
         "where things are normal " NOCSIF_NDASH " flags a channel that rises above it (gold). A new strong low-band carrier "
         "is CONSISTENT WITH a cell-site simulator but also with a real tower; this reads energy only and "
         "cannot read cell identity, so it scores anomalies, it does not confirm. Tap a carrier to probe "
-        "whether it is a steady beacon-like carrier or bursty traffic.",
+        "whether it is a steady beacon-like carrier or bursty traffic."),
         &nocsif_mono_11, NOCSIF_ASH, 10);
 
     cm_apply_band();                 /* set the survey window to the saved band + load its baseline */

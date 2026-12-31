@@ -1,13 +1,11 @@
 /*
  * NocSif — PDM microphone (I2S PDM RX) — M11 watch-core, slice E1·2.
  *
- * The T-Watch Ultra carries a PDM MEMS microphone on I2S: PDM clock =
- * GPIO17, PDM data = GPIO18. It reads on I2S_NUM_0 (the MAX98357A amp uses
- * I2S_NUM_1, so the two compose freely), 16 kHz mono LEFT slot. On the
- * ESP32-S3 the I2S peripheral does PDM->PCM in hardware (with a high-pass
- * filter), so this driver reads 16-bit signed PCM directly. The mic sits on
- * the always-on 3.3 V domain — not the BLDO2 amp rail — so no power-rail
- * toggle is needed (deliberately independent of the speaker).
+ * The T-Watch Ultra carries a PDM MEMS microphone on I2S: PDM clock = GPIO17, PDM data = GPIO18.
+ * It reads on I2S_NUM_0 (the MAX98357A amp uses I2S_NUM_1, so the two compose freely), 16 kHz mono
+ * LEFT slot. On the ESP32-S3 the I2S peripheral does PDM->PCM in hardware (without a high-pass: the DC
+ * offset comes through), so this driver reads 16-bit signed PCM directly. The mic sits on the always-on 3.3 V domain — NOT
+ * the BLDO2 amp rail — so no power-rail toggle is needed (deliberately independent of the speaker).
  *
  * E1·2 scope: a proof-of-life level meter — capture audio, reduce it to a
  * smoothed RMS/peak level, and expose that as a cached 0..100 value the
@@ -138,6 +136,15 @@ void nocsif_mic_record_start(const char *path);
 
 /* Requests stop: the worker finalizes and writes the WAV (state -> SAVING -> DONE/ERROR). */
 void nocsif_mic_record_stop(void);
+
+/* Bench hooks for the bridge `mic` command. _bench_record: a take of `ms` that stops itself; raw = keep the
+ * samples exactly as captured (no gate / leveler / make-up), for noise measurements. _bench_ratio: the PDM
+ * down-sampling ratio, 8 (1.024 MHz mic clock) or 16 (2.048 MHz), until the next reboot. _overflows: capture
+ * chunks dropped since boot. */
+void     nocsif_mic_bench_record(const char *path, uint32_t ms, bool raw);
+void     nocsif_mic_bench_ratio(int ratio);
+int      nocsif_mic_pdm_ratio(void);
+uint32_t nocsif_mic_overflows(void);
 
 /* Cached recording state / elapsed (or last-recorded) whole seconds. LVGL-safe. */
 nocsif_mic_rec_state_t nocsif_mic_record_state(void);

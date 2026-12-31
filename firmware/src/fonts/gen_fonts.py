@@ -54,6 +54,25 @@ RANGES = ["0x20-0x7F", "0xB0", "0xB7", "0x2013",   # ASCII + deg + middot + en-d
           "0x2014",   # — em dash      ("ready — tap Sync now", help text)
           "0x2026",   # … ellipsis     ("Writing…", "waiting for GNSS time…")
           "0x2212"]   # − minus sign   (LoRa alert threshold "stored as −dBm")
+
+# Languages (de es fr it nl pt): the Western-European accented letters, Spanish/French punctuation,
+# typographic quotes and the Euro sign. Both faces carry these (Fraunces covers Latin-1 + Latin Extended-A).
+# ×(0xD7) and ÷(0xF7) are deliberately skipped. See docs/I18N.md.
+LATIN_EXT = ["0xA1",        # ¡ inverted exclamation (Spanish)
+             "0xAB", "0xBB",# « » guillemets (French/Spanish/Portuguese quotes)
+             "0xBF",        # ¿ inverted question (Spanish)
+             "0xC0-0xD6",   # À..Ö  (accented capitals, up to Ö)
+             "0xD8-0xF6",   # Ø..ö  (skips × 0xD7)
+             "0xF8-0xFF",   # ø..ÿ  (skips ÷ 0xF7)
+             "0x152", "0x153", "0x178",            # Œ œ Ÿ (French)
+             "0x2018", "0x2019", "0x201C-0x201E",  # ‘ ’ “ ” „ curly quotes
+             "0x20AC"]      # € euro
+# Russian: the Cyrillic block the Russian texts use. Fraunces has no Cyrillic, so for the SERIF cuts these
+# glyphs come from the mono face as a fallback (a mono-styled Cyrillic title is the accepted trade-off); the
+# mono cuts carry them directly. Kept to the Russian letters to hold the flash cost down.
+CYRILLIC = ["0x401",        # Ё
+            "0x410-0x44F",  # А..я
+            "0x451"]        # ё
 # Label glyphs only the MONO face has (Fraunces has no arrows / geometric shapes / dingbats). They
 # appear only in mono captions and status lines, never in a serif title, so serif cuts skip them.
 MONO_EXTRA = ["0x2192",   # → arrow        ("track → microSD", portal "log → /sd/…")
@@ -136,20 +155,25 @@ def normalize_include(path):
 
 def build(sym):
     px, face = FONTS[sym][0], FONTS[sym][1]
-    if len(FONTS[sym]) > 2:
-        ranges = FONTS[sym][2]
-    else:
-        ranges = RANGES + (MONO_EXTRA if face == MONO_FACE else [])
-    src = face_path(face)
-    # Relative paths (run from HERE) so the generated "Opts:" header carries no local checkout path.
-    rel = lambda p: os.path.relpath(p, HERE).replace("\\", "/")
+    rel = lambda p: os.path.relpath(p, HERE).replace("\\", "/")   # paths from HERE: no checkout path in the header
+    # Font groups: [(ttf_path, [ranges])]. lv_font_conv applies each -r to the --font that precedes it, so a
+    # later font fills codepoints the ranges name. Serif cuts take their Cyrillic from the mono face (fallback).
+    if len(FONTS[sym]) > 2:                      # explicit, restricted range (wordmark / numeric cut): as-is
+        groups = [(face_path(face), FONTS[sym][2])]
+    elif face == MONO_FACE:                      # mono: Latin + mono-only symbols + Cyrillic, all one face
+        groups = [(face_path(face), RANGES + LATIN_EXT + MONO_EXTRA + CYRILLIC)]
+    else:                                        # serif: Latin from Fraunces, Cyrillic from the mono face
+        groups = [(face_path(face), RANGES + LATIN_EXT),
+                  (face_path(MONO_FACE), CYRILLIC)]
     out = os.path.join(HERE, sym + ".c")
-    cmd = ["npx", "-y", "lv_font_conv@1.5.3", "--font", rel(src), "--size", str(px),
+    cmd = ["npx", "-y", "lv_font_conv@1.5.3", "--size", str(px),
            "--bpp", "4", "--format", "lvgl", "--no-compress"]
-    for r in ranges:
-        cmd += ["-r", r]
+    for src, ranges in groups:
+        cmd += ["--font", rel(src)]
+        for r in ranges:
+            cmd += ["-r", r]
     cmd += ["--lv-font-name", sym, "-o", rel(out)]
-    print("conv", sym, f"({px}px, {os.path.basename(src)})")
+    print("conv", sym, f"({px}px, {', '.join(os.path.basename(s) for s, _ in groups)})")
     subprocess.run(cmd, check=True, shell=(os.name == "nt"), cwd=HERE)
     normalize_include(out)
 

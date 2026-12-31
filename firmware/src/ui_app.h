@@ -93,6 +93,14 @@ lv_obj_t *nocsif_app_action_row(lv_obj_t *parent, const char *name, lv_color_t n
 lv_obj_t *nocsif_app_content_line(lv_obj_t *content, const char *text,
                                   const lv_font_t *font, lv_color_t color, int pad_top);
 
+/* A caption and a box with a value under it; a tap calls cb. *val_out receives the value's label. ui.c's lora_range_box. */
+void      nocsif_app_field_box(lv_obj_t *parent, const char *title, lv_obj_t **val_out, lv_event_cb_t cb);
+
+/* Open the one-field keyboard screen. `action` is its button ("Save"); that calls apply with the text and closes it. */
+enum { NOCSIF_APP_KB_NUMBER, NOCSIF_APP_KB_NAME, NOCSIF_APP_KB_TEXT };
+void      nocsif_app_edit_text(const char *title, const char *hint, const char *cur, int maxlen, int kb,
+                               const char *action, void (*apply)(const char *text));
+
 /* A label-only bottom-row control button (equal-width flex child; CLICKED -> cb). *lbl_out (if non-NULL)
  * receives its label. ui.c's hunt_ctrl_btn (also the BLE / WiFi / LoRa detail panels' buttons). */
 lv_obj_t *nocsif_app_ctrl_btn(lv_obj_t *parent, const char *txt, lv_event_cb_t cb, lv_obj_t **lbl_out);

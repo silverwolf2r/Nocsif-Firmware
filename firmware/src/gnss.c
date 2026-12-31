@@ -33,6 +33,7 @@
 #include "ltemode.h"        /* nocsif_ltemode_active — the interrupts are locked for longer there */
 #include "usb_gadget.h"     /* nocsif_usb_gadget_claim_sd — own /sd away from USB-MSC while writing */
 #include "wifi.h"           /* wardrive: passive monitor AP table + control (WiFi+GPS fusion) */
+#include "i18n.h"
 
 static const char *TAG = "gnss";
 
@@ -396,7 +397,7 @@ static bool ensure_uart(void);   /* fwd — shared with the selftest path */
 /* Powers up (if cold) and starts live NMEA streaming, resetting the accumulator first. */
 static void live_start(void)
 {
-    if (!ensure_uart()) { publish_status("err"); publish_readout("UART init failed."); return; }
+    if (!ensure_uart()) { publish_status("err"); publish_readout(TRN("UART init failed.")); return; }
 
     /* Fresh session: clear the accumulator + liveness BEFORE going live, so the
      * UI shows "warming up" rather than stale data from a previous session. */
@@ -412,7 +413,7 @@ static void live_start(void)
         if (e != ESP_OK) {
             ESP_LOGE(TAG, "GNSS rail (BLDO1) enable failed: %s", esp_err_to_name(e));
             publish_status("err");
-            publish_readout("GNSS rail failed — PMU not ready.");
+            publish_readout(TRN("GNSS rail failed — PMU not ready."));
             return;
         }
         s_powered = true;
@@ -420,7 +421,7 @@ static void live_start(void)
 
     s_live_on = true;   /* live now — the tick shows WARMING UP through the settle below */
     publish_status("live");
-    publish_readout("GNSS live \xE2\x80\x94 streaming NMEA.");
+    publish_readout(TRN("GNSS live \xE2\x80\x94 streaming NMEA."));
 
     /* receive-only: RX only, TX untouched (console-safe) */
     uart_set_pin(GNSS_UART_PORT, UART_PIN_NO_CHANGE, GNSS_PIN_RX, UART_PIN_NO_CHANGE, UART_PIN_NO_CHANGE);
@@ -438,7 +439,7 @@ static void live_stop(void)
     if (s_powered) { nocsif_power_gnss_rail(false); s_powered = false; }
     s_brought_up = false;
     publish_status("idle");
-    publish_readout("GNSS idle.");
+    publish_readout(TRN("GNSS idle."));
     ESP_LOGI(TAG, "live fix OFF (rail off)");
 }
 
@@ -833,7 +834,7 @@ static void hw_selftest(void)
         ESP_LOGW(TAG, "  BLDO1 rail was enabled + verified; a live receiver streams within ~1 s even with no fix.");
         ESP_LOGW(TAG, "  Confirms the operator's dead-GPS finding (same class as the dead NFC/haptic). M8 stays HW-BLOCKED.");
         publish_status("dead");
-        publish_readout("GNSS silent on all bauds — not transmitting (confirms dead GPS).");
+        publish_readout(TRN("GNSS silent on all bauds — not transmitting (confirms dead GPS)."));
     }
     ESP_LOGW(TAG, "======================================================================");
 }
@@ -894,7 +895,7 @@ static void bring_up(void)
     if (perr != ESP_OK) {
         ESP_LOGE(TAG, "GNSS rail (BLDO1) enable failed: %s", esp_err_to_name(perr));
         publish_status("err");
-        publish_readout("GNSS rail failed — PMU not ready.");
+        publish_readout(TRN("GNSS rail failed — PMU not ready."));
         return;
     }
     s_powered = true;
@@ -902,7 +903,7 @@ static void bring_up(void)
 
     if (!ensure_uart()) {
         publish_status("err");
-        publish_readout("UART init failed.");
+        publish_readout(TRN("UART init failed."));
         return;
     }
     s_brought_up = true;
@@ -912,7 +913,7 @@ static void bring_up(void)
 static void do_selftest(void)
 {
     publish_status("test");
-    publish_readout("GNSS proof-of-life\xE2\x80\xA6");
+    publish_readout(TRN("GNSS proof-of-life\xE2\x80\xA6"));
 
     if (!s_brought_up) {
         bring_up();
@@ -953,12 +954,12 @@ esp_err_t nocsif_gnss_init(void)
     }
     if (nocsif_reliability_safe_mode()) {
         publish_status("off");
-        publish_readout("GNSS disabled (safe mode).");
+        publish_readout(TRN("GNSS disabled (safe mode)."));
         ESP_LOGW(TAG, "safe mode — GNSS bring-up skipped");
         return ESP_OK;
     }
     publish_status("idle");
-    publish_readout("GNSS idle. Run the proof-of-life to probe the receiver.");
+    publish_readout(TRN("GNSS idle. Run the proof-of-life to probe the receiver."));
 
     /* Stack in PSRAM: the UART RX ring is driver-owned (internal-DMA,
      * ISR-fed); this task only parses NMEA and writes GPX/wardrive files over

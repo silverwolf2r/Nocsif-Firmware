@@ -37,6 +37,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "esp_http_client.h"
+#include "i18n.h"
 #if defined(CONFIG_MBEDTLS_CERTIFICATE_BUNDLE)
 #  include "esp_crt_bundle.h"         /* HTTPS sign-in pages                                       */
 #endif
@@ -619,13 +620,13 @@ static sr_t si_signin(uint32_t gen, bool submit, bool have_page, bool fill)
             }
             pf_build_body(w->pg, fi, sx, &pfv, true, w->body, sizeof w->body);
             filled = typed = true;
-            pub(gen, NOCSIF_SI_SIGNING, "sending your details");
+            pub(gen, NOCSIF_SI_SIGNING, TRN("sending your details"));
         } else {
             s_can_accept = true;
             if (!submit) return SR_NOSUBMIT;
             if (submits >= SI_MAX_STEPS) return SR_STILL;
             pf_build_body(w->pg, fi, sx, NULL, true, w->body, sizeof w->body);
-            pub(gen, NOCSIF_SI_SIGNING, "accepting the terms");
+            pub(gen, NOCSIF_SI_SIGNING, TRN("accepting the terms"));
         }
 
         int st = si_submit(gen, fi, sx, typed);
@@ -674,11 +675,11 @@ static void si_run_once(uint32_t flags, bool fill)
 {
     const uint32_t gen = s_link_gen;
     const bool manual = (flags & (SI_F_MANUAL | SI_F_ACCEPT)) != 0;
-    if (!nocsif_wifi_connected()) { pub(gen, NOCSIF_SI_NONE, "not connected"); return; }
-    if (!si_alloc()) { pub(gen, NOCSIF_SI_FAILED, "out of memory"); return; }
+    if (!nocsif_wifi_connected()) { pub(gen, NOCSIF_SI_NONE, TRN("not connected")); return; }
+    if (!si_alloc()) { pub(gen, NOCSIF_SI_FAILED, TRN("out of memory")); return; }
     const nocsif_signin_state_t before = s_state;
     const bool quiet = (flags & SI_F_QUIET) && before != NOCSIF_SI_NONE && before != NOCSIF_SI_CHECKING;
-    if (!quiet) pub(gen, NOCSIF_SI_CHECKING, "checking the internet");
+    if (!quiet) pub(gen, NOCSIF_SI_CHECKING, TRN("checking the internet"));
     s_w->jar[0] = '\0';
 
     bool have_page = false;
@@ -693,7 +694,7 @@ static void si_run_once(uint32_t flags, bool fill)
         return;
     }
     if (d == DET_OFFLINE) {
-        pub(gen, NOCSIF_SI_OFFLINE, "connected, but no internet");
+        pub(gen, NOCSIF_SI_OFFLINE, TRN("connected, but no internet"));
         timer_once(s_t_recheck, recheck_us());
         return;
     }
@@ -708,7 +709,7 @@ static void si_run_once(uint32_t flags, bool fill)
         scpy(e->url, sizeof e->url, s_w->cur);
         pf_host_of(s_w->cur, e->host, sizeof e->host);
         e->needs[0] = '\0';
-        scpy(e->detail, sizeof e->detail, "sign-in page found");
+        scpy(e->detail, sizeof e->detail, TRN("sign-in page found"));
         txt_flip(NOCSIF_SI_SIGNIN);
     }
     const bool net_ok = nocsif_signin_net_auto(txt()->ssid);   /* one NVS read per sign-in page, this task */
@@ -739,10 +740,10 @@ static void si_run_once(uint32_t flags, bool fill)
         pub(gen, NOCSIF_SI_SIGNIN, !s_auto ? "terms page - tap Accept terms" : "auto-accept is off for this network");
         break;
     case SR_SCRIPT:
-        pub(gen, NOCSIF_SI_FAILED, "page needs a full browser (script)");
+        pub(gen, NOCSIF_SI_FAILED, TRN("page needs a full browser (script)"));
         break;
     case SR_NOFORM:
-        pub(gen, NOCSIF_SI_FAILED, "no sign-in form found on the page");
+        pub(gen, NOCSIF_SI_FAILED, TRN("no sign-in form found on the page"));
         break;
     case SR_FETCH:
         pub(gen, NOCSIF_SI_FAILED, strncasecmp(s_w->cur, "https:", 6) ? "couldn't open the sign-in page"
@@ -752,16 +753,16 @@ static void si_run_once(uint32_t flags, bool fill)
         pub(gen, NOCSIF_SI_FAILED, fill ? "sent, but still no internet" : "accepted, but still no internet");
         break;
     case SR_REFUSED:
-        pub(gen, NOCSIF_SI_NEEDS_INPUT, "the page didn't accept those details");
+        pub(gen, NOCSIF_SI_NEEDS_INPUT, TRN("the page didn't accept those details"));
         break;
     case SR_CHANGED:
-        pub(gen, NOCSIF_SI_NEEDS_INPUT, "the page changed - check the fields again");
+        pub(gen, NOCSIF_SI_NEEDS_INPUT, TRN("the page changed - check the fields again"));
         break;
     case SR_CAPTCHA:
-        pub(gen, NOCSIF_SI_FAILED, "page has a robot check - finish it on a phone");
+        pub(gen, NOCSIF_SI_FAILED, TRN("page has a robot check - finish it on a phone"));
         break;
     case SR_SOCIAL:
-        pub(gen, NOCSIF_SI_FAILED, "page wants a social account - use a phone");
+        pub(gen, NOCSIF_SI_FAILED, TRN("page wants a social account - use a phone"));
         break;
     }
     if (needs_owner && !manual && !s_evt_sent && gen == s_link_gen) {
@@ -855,7 +856,7 @@ void nocsif_signin_init(void)
         s_p = NULL; s_form = NULL; s_fill = NULL;
         return;
     }
-    scpy(s_p->t[0].detail, sizeof s_p->t[0].detail, "not connected");
+    scpy(s_p->t[0].detail, sizeof s_p->t[0].detail, TRN("not connected"));
     s_check = nocsif_settings_get_i32(K_CHECK, 1) != 0;
     s_auto  = nocsif_settings_get_i32(K_AUTO, 1) != 0;
     const esp_timer_create_args_t a1 = { .callback = t_settle_cb,  .name = "si_settle" };
@@ -904,7 +905,7 @@ void nocsif_signin_link_down(void)
     memset(s_fill, 0, sizeof *s_fill);
     s_fill_ready = false;
     e->url[0] = e->host[0] = e->needs[0] = '\0';
-    scpy(e->detail, sizeof e->detail, "not connected");
+    scpy(e->detail, sizeof e->detail, TRN("not connected"));
     txt_flip(NOCSIF_SI_NONE);
 }
 
