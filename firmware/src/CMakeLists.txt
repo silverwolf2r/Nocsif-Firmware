@@ -1,4 +1,7 @@
 idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.c" "touch.c" "ui.c" "sdcard.c"
+                            # UI languages: the lookup (i18n.c) + the generated packs (i18n_data.c, built from
+                            # firmware/i18n/*.po by the pre-build hook in platformio.ini). See docs/I18N.md.
+                            "i18n.c" "i18n_data.c"
                             # SD bounce-crash fix — static pool that serves spi_master's per-transfer DMA
                             # bounce buffers for the SD transaction in flight, via the --wrap linker flags
                             # in platformio.ini (docs/LESSONS.md 2026-09-23; RAM-BUDGET conflict #6).
@@ -54,6 +57,9 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # /sd/nocsif/Networks (clone AP / save probe / import from a host; merge by
                             # SSID; pair with a captive-portal page). Small text files via sdfs claim+lock.
                             "netstore.c"
+                            # Per-device Bluetooth names + notes: one small text file per address under
+                            # /sd/nocsif/ble/labels (same claim+lock as netstore.c).
+                            "ble_labels.c"
                             # #4 — WEP (RC4) key recovery: portable Klein/PTW + FMS statistics core.
                             # Pure computation (no platform deps); fed IV+keystream samples by the WiFi
                             # capture/replay path, runs the recovery pass on a PSRAM-stack worker.
@@ -137,8 +143,11 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # custom ESP32-S3 HAL (nocsif_esp_hal.h) on the shared SPI3 bus. C++.
                             # Lazy safe-mode-gated bring-up; boot self-test = radio bring-up + TX test.
                             "lora.cpp"
-                            # GNSS (u-blox MIA-M10Q / LS550G) worker. Dedicated UART; lazy
-                            # safe-mode-gated bring-up; baud/pin sweep to acquire NMEA/UBX framing.
+                            # Meshtastic: its packets, channels and message list (no radio; tools/meshtastic_test)
+                            "meshtastic.c"
+                            # M8 — GNSS (u-blox MIA-M10Q / LS550G) worker. Dedicated UART; lazy
+                            # safe-mode-gated bring-up. Proof-of-life = BLDO1 + baud/pin sweep for
+                            # NMEA/UBX framing (this unit's GPS was reported dead — instrumented recheck).
                             "gnss.c"
                             # BHI260AP inertial sensor hub worker (accelerometer bring-up).
                             # Drives the vendored Bosch BHY2 API (firmware/components/bhy2) over
@@ -181,6 +190,7 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
                             # (ui_app.h); migrated screens live one app per file under apps/ (docs/UI-APPS-PLAN.md)
                             "ui_app.c"
                             "apps/omit.c" "apps/tuner.c" "apps/hunt.c" "apps/hunt_lte.c" "apps/lora_survey.c" "apps/cellmon.c"
+                            "apps/sigalert.c" "apps/mesh.c"
                             # LTE Mode — the boot mode (its receiver: components/nomodem), the way into it, and its tools
                             "ltemode.c" "ltewatch.c" "apps/ltescan.c" "apps/lte.c" "apps/lte_watch.c"
                             # UI-shell P1/P3.2 — embedded LVGL fonts (generated 4bpp, see fonts/README.md)
@@ -277,8 +287,9 @@ idf_component_register(SRCS "main.c" "i2c_scan.c" "xl9555.c" "power.c" "display.
 set(NOCSIF_COLD_SRCS
     ui.c wifi.c lora.cpp ble.c bridge.c portal_form.c gateway.c nettools.c signin.c gnss.c ota.c governor.c
     usb_gadget.c webdl.c almanac.c ducky.c power.c weather.c ndef.c imu.c relay.c i2c_scan.c
-    netstore.c haptic.c rtc.c main.c reliability.c settings.c hid_kbd.c xl9555.c buttons.c logbook.c bootos.c
-    memdiag.c ltemode.c ltewatch.c apps/ltescan.c apps/lte.c apps/lte_watch.c apps/omit.c apps/tuner.c apps/hunt.c apps/hunt_lte.c apps/lora_survey.c apps/cellmon.c)
+    netstore.c ble_labels.c haptic.c rtc.c main.c reliability.c settings.c hid_kbd.c xl9555.c buttons.c logbook.c bootos.c
+    memdiag.c ltemode.c ltewatch.c apps/ltescan.c apps/lte.c apps/lte_watch.c apps/omit.c apps/tuner.c apps/hunt.c apps/hunt_lte.c apps/lora_survey.c apps/cellmon.c
+    meshtastic.c apps/sigalert.c apps/mesh.c i18n.c i18n_data.c)
 set_source_files_properties(${NOCSIF_COLD_SRCS} PROPERTIES COMPILE_OPTIONS "-Os")
 
 # Static internal-RAM budget (docs/RAM-BUDGET.md "Static DRAM is the contiguous pool"): the link fails

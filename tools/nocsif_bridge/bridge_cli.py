@@ -9,7 +9,7 @@ scripting and automated tests.
                          ctl bright <0-255> | ctl vol <0-255> | ctl button fn|pwr [--long] | ctl touch x y s
     python bridge_cli.py menu | state | screenshot out.png | log [n] | usb detached|cdc|hid|msc | reboot
     python bridge_cli.py gw [status] | gw mirror [fps=N] [q=N] [pause=0|1] [prio=1..4] [hi=MS] [lo=MS] [tos=N] [sub=420|422] [blk=0|1] [fwd=MS] [codec=0|1] [diff=0|1] [early=0|1] [nodelay=0|1] [txb=BYTES] [idle=MS] [pace=0|1] | gw dns (hotspot DNS relay + NAT table + IP drops) | gw clients (per-device usage + priority) | gw reload | gw share|filter|tunnel|portal|dnst|remote on|off
-    python bridge_cli.py mem [fails] [ext=N]     (internal RAM: pools, failed-allocation ring, heap histogram, malloc threshold)
+    python bridge_cli.py mem [fails|blocks|psram|stacks] [ext=N]   (RAM: pools, failed-allocation ring, block maps, malloc threshold)
     python bridge_cli.py wifi [dump|rejoin] [ps=0|1|2] [coex=0|1|2] [btc=0|1]   (station: RSSI / channel / router link check; dump = driver statistics to the log;
                                                   ps / coex / btc = runtime radio A/B knobs: power save, coexistence preference, Bluetooth controller off/on)
     python bridge_cli.py wifi tune [srx=2..6] [stx=2..8] [rxq=2..64] [agg=0|1] [atx=0|1] [reset=1]   (lean Wi-Fi buffer set, next boot)
@@ -149,6 +149,7 @@ def main():
             print(json.dumps(b.request("gw", a=act, **args)[0], indent=2))
         elif c[0] == "mem":
             # internal-RAM diagnostics: `mem` = pools + heap histogram, `mem fails` = failed-allocation ring,
+            # `mem blocks` / `mem psram` = largest used + free blocks, `mem stacks` = where each task stack lives,
             # `mem ext=N` = live malloc internal-first threshold
             args = {}
             for kv in c[1:]:

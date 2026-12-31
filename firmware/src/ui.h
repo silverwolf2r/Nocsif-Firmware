@@ -124,6 +124,9 @@ void nocsif_ui_mirror_flags(bool *asleep, bool *blank, bool *focused);
  * push). Returns false when nothing changed. Safe from any task (a short spinlock around the grid; the pixels
  * are read unlocked — a capture landing mid-read re-marks its tiles, so the next frame repairs it). */
 bool nocsif_ui_mirror_take(const uint8_t **fb, int *w, int *h, uint32_t tiles[NOCSIF_MIR_TROWS]);
+/* Hand the frame back once it has been read: call after every take. ui.c frees the buffer when nobody watches,
+ * but never while it is on loan. */
+void nocsif_ui_mirror_release(void);
 
 /* §4.8a pull capture: with a phone viewer connected the flush tap copies pixels only during a refresh the
  * mirror asks for. The mirror task calls this when it has a frame buffer free. may_arm = the pacer allows
@@ -173,10 +176,14 @@ void nocsif_ui_render_prof(nocsif_ui_render_prof_t *out, bool reset);
  * planet names, ic = the planet icons, bg = the wallpaper canvas (opaque void instead). Not persisted. */
 void nocsif_ui_home_ab(int lbl_off, int ic_off, int bg_off);
 
-/* LoRa Signal Alerts counters as JSON object MEMBERS (no surrounding braces) for the bridge `lal` command:
- * time per watch state, sweeps, catches vs alerts, strongest reading, the pre-fix rule in shadow. RAM-only,
- * fixed size. reset=true zeroes them at the watch's next tick. Reads cached values only (no NVS), any task. */
-void nocsif_ui_lal_json(char *out, size_t n, bool reset);
+/* Bridge `lal` (apps/sigalert.c): Signal Alerts as JSON object MEMBERS (no surrounding braces). w < 0: the time per
+ * state, counters and the list [number, on, lo kHz, hi kHz, ms per pass, alerts]; else one watch in detail. RAM only,
+ * no NVS, any task. _cmd asks the UI's next tick (~0.5 s) for en | saver | add | on | del | reset; false = one is waiting. */
+void nocsif_ui_lal_json(char *out, size_t n, int w);
+bool nocsif_ui_lal_cmd(const char *a, int w, int lo_khz, int hi_khz, int thr, int v, const char *name);
+/* Bridge `mesh` (apps/mesh.c), likewise. INT32_MIN leaves a number as it is, pname NULL the private channel. */
+void nocsif_ui_mesh_json(char *out, size_t n);
+bool nocsif_ui_mesh_cmd(int on, int preset, int hops, int dbm, int alert, const char *pname, const char *pkey);
 
 #ifdef __cplusplus
 }

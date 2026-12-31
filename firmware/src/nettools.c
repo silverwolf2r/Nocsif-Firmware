@@ -5,9 +5,10 @@
  * the LVGL task reads snapshot copies and polls a generation counter. NO radio I/O — this is pure
  * lwIP sockets over the existing STA link, so it never touches the wifi.c worker or the 802.11 state.
  *
- * ICMP uses one raw socket (fire-and-collect for the sweep; sequential for a targeted ping) rather than
- * 254 esp_ping sessions — far lighter and fully cancellable. Host enrichment reads the lwIP ARP cache
- * (best-effort MAC), maps the OUI to a vendor, and does a NBNS node-status query for the host name. The
+ * Host discovery asks for every address with ARP, in paced rounds that repeat only what is still silent:
+ * a host cannot hide from ARP behind its firewall, and a dozing Wi-Fi client often misses one broadcast.
+ * ICMP (one raw socket, not 254 esp_ping sessions) then only times the hosts that were found. Enrichment
+ * maps the MAC's OUI to a vendor and asks every host for its NBNS name at once (fire-and-collect). The
  * TCP connect-scan runs a small non-blocking socket pool (bounded by the lwIP socket budget) with short
  * timeouts and an optional first-bytes banner grab. */
 
@@ -33,6 +34,7 @@
 #include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "esp_netif.h"
+#include "esp_netif_net_stack.h"       /* esp_netif_get_netif_impl — the lwIP netif the ARP sweep asks on */
 
 #include "lwip/sockets.h"
 #include "lwip/etharp.h"              /* etharp_get_entry — best-effort ARP-cache MAC */
@@ -54,6 +56,7 @@
 #include "reliability.h"              /* nocsif_reliability_safe_mode */
 #include "sdcard.h"                   /* nocsif_sdcard_lock/unlock */
 #include "usb_gadget.h"               /* nocsif_usb_gadget_claim_sd */
+#include "i18n.h"
 
 static const char *TAG = "nettools";
 
@@ -65,10 +68,15 @@ static const char *TAG = "nettools";
 #define NT_STACK          16384       /* PSRAM worker stack (headroom for the TLS handshake in http_tls) */
 #define NT_QLEN           3           /* pending jobs                                          */
 #define NT_ICMP_PAYLOAD   32          /* echo data bytes                                       */
-#define NT_SWEEP_BATCH    24          /* echo requests fired between settle passes              */
 #define NT_SWEEP_MAX      254         /* host cap per sweep (a /24 minus net + broadcast)      */
-#define NT_SWEEP_SETTLE   180         /* ms per batch: drain ICMP + let this batch's ARP resolve */
-#define NT_SWEEP_COLLECT  900         /* ms to collect replies after the last request          */
+#define NT_ARP_ROUNDS     5           /* passes over the addresses that have not answered yet  */
+#define NT_ARP_BURST      8           /* ARP requests per step (broadcasts share few TX buffers) */
+#define NT_ARP_GAP        20          /* ms between steps                                      */
+#define NT_ARP_SETTLE     350         /* ms after each round: > one DTIM, for dozing clients   */
+#define NT_ECHO_ROUNDS    2           /* echo passes over the hosts that have no RTT yet       */
+#define NT_ECHO_BURST     4           /* echoes per drain: lwIP's raw mailbox holds only 6     */
+#define NT_ECHO_COLLECT   400         /* ms to collect replies after each echo pass            */
+#define NT_NBNS_COLLECT   700         /* ms to collect name replies after the last query       */
 #define NT_PING_TIMEOUT   700         /* ms per targeted-ping echo                             */
 #define NT_SCAN_POOL      5           /* concurrent non-blocking connects (socket budget)      */
 #define NT_SCAN_CTIMEOUT  700         /* ms per connect attempt                                */
@@ -120,6 +128,14 @@ static uint32_t              s_nc_rx_gen;
 static char                 *s_nc_tx;               /* PSRAM [NT_NC_TX_MAX]: pending line to send (CPU copy;
                                                        nc_task memcpy's it into its own txbuf) */
 static volatile int          s_nc_tx_len;           /* >0 = a line is pending */
+/* A command script being run over the session: every line already ends in CRLF. Published under NT_LOCK by
+ * the UI, then owned (and freed) by nc_task. */
+static char * volatile       s_nc_scr;              /* PSRAM, NULL = none running */
+static int                   s_nc_scr_len, s_nc_scr_pos, s_nc_scr_line, s_nc_scr_lines;
+static volatile bool         s_nc_scr_stop;
+#define NT_NCS_QUIET     300                        /* ms of silence after a reply = it is complete      */
+#define NT_NCS_NOREPLY   1000                       /* ms to wait for a reply that never starts          */
+#define NT_NCS_LINE_MAX  8000                       /* ms on one line at most (endless output moves on)  */
 
 #define NT_LOCK()   xSemaphoreTake(s_mtx, portMAX_DELAY)
 #define NT_UNLOCK() xSemaphoreGive(s_mtx)
@@ -329,16 +345,9 @@ static int icmp_ping_once(int s, uint32_t ip, uint16_t id, uint16_t seq, int tim
 
 /* ================================ NBNS name query ================================== */
 
-/* Query the NetBIOS node status of `ip` (host-order) and copy the first UNIQUE workstation name into
- * `out`. Best-effort — silence is normal on non-Windows hosts. */
-static void nbns_name(uint32_t ip, char *out, size_t olen)
+/* Send a NetBIOS node-status query (wildcard name "*") to `ip` (host-order). */
+static bool nbns_send(int s, uint32_t ip)
 {
-    out[0] = '\0';
-    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s < 0) return;
-    struct timeval tv = { .tv_sec = 0, .tv_usec = NT_NBNS_TIMEOUT * 1000 };
-    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
-
     /* Node-status request for the wildcard name "*": header + encoded "*" + NBSTAT(0x21)/IN(0x01). */
     static const char enc[] = "CKAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";  /* "*" first-level encoded */
     uint8_t q[50]; int p = 0;
@@ -358,11 +367,13 @@ static void nbns_name(uint32_t ip, char *out, size_t olen)
     dst.sin_family = AF_INET;
     dst.sin_port = htons(137);
     dst.sin_addr.s_addr = htonl(ip);
-    if (sendto(s, q, p, 0, (struct sockaddr *)&dst, sizeof dst) < 0) { close(s); return; }
+    return sendto(s, q, p, 0, (struct sockaddr *)&dst, sizeof dst) >= 0;
+}
 
-    uint8_t r[512];
-    int n = recv(s, r, sizeof r, 0);
-    close(s);
+/* Copy the first UNIQUE workstation name of a node-status reply into `out` ("" if it holds none). */
+static void nbns_parse(const uint8_t *r, int n, char *out, size_t olen)
+{
+    out[0] = '\0';
     if (n < 57) return;                       /* header(12)+name(34)+type/class/ttl/rdlen(10)+count(1) */
 
     /* Skip the header (12) + the echoed question name (1 len byte + 32 + 1 terminator = 34) + TYPE(2)
@@ -390,41 +401,61 @@ static void nbns_name(uint32_t ip, char *out, size_t olen)
     }
 }
 
-/* ================================ ARP-cache enrichment ============================= */
-
-static void host_add(uint32_t ip, int rtt_ms);   /* defined below; used by the ARP fold */
-
-/* Fold the lwIP ARP table into the host list. The /24 sweep sends an echo to every address, and lwIP
- * ARP-resolves each on-link target before it can send — so by the end the ARP table holds every host
- * that answered ARP, INCLUDING the many LAN devices (Windows boxes, phones dozing in power-save, IoT)
- * that silently drop ICMP echo. So we ADD each ARP neighbour on our own /24 as an up-host (rtt -1 =
- * "up via ARP, no echo reply") and fill MAC + vendor on all. This is what takes a real home network
- * from "2 answered ping" to "every device that's actually on the wire". Needs CONFIG_LWIP_ARP_TABLE_SIZE
- * >= the host count (we set 64) so the .1->.254 walk doesn't LRU-evict earlier neighbours. Worker task. */
-static void arp_scan_hosts(uint32_t net, uint32_t mask)
+/* One host's NetBIOS name, waiting up to NT_NBNS_TIMEOUT. Best-effort — silence is normal on
+ * non-Windows hosts. */
+static void nbns_name(uint32_t ip, char *out, size_t olen)
 {
-    uint32_t bcast = net | ~mask;
-    /* etharp_get_entry() returns 0 for BOTH an empty slot and an out-of-range index, so we cannot
-     * break on the first 0 — we iterate a fixed span well past the ARP table and skip empties. */
-    for (size_t i = 0; i < 64; i++) {
-        ip4_addr_t *ipa = NULL; struct netif *nif = NULL; struct eth_addr *eth = NULL;
-        if (!etharp_get_entry(i, &ipa, &nif, &eth)) continue;   /* empty slot / past the table */
-        if (!ipa || !eth) continue;
-        uint32_t hip = ntohl(ipa->addr);
-        if ((hip & mask) != net) continue;                      /* our STA /24 only (skip the SoftAP subnet etc.) */
-        if (hip == net || hip == bcast) continue;               /* skip network + broadcast */
-        host_add(hip, -1);                                      /* add if new (rtt -1 = ARP-only); dedups by IP, keeps a better RTT */
-        NT_LOCK();
-        for (int h = 0; h < s_host_cnt; h++) {
-            if (s_hosts[h].ip == hip && !s_hosts[h].have_mac) {
-                memcpy(s_hosts[h].mac, eth->addr, 6);
-                s_hosts[h].have_mac = true;
-                snprintf(s_hosts[h].vendor, sizeof s_hosts[h].vendor, "%s", nocsif_nettools_oui_vendor(eth->addr));
-                break;
-            }
-        }
-        NT_UNLOCK();
+    out[0] = '\0';
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) return;
+    struct timeval tv = { .tv_sec = 0, .tv_usec = NT_NBNS_TIMEOUT * 1000 };
+    setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    if (nbns_send(s, ip)) {
+        uint8_t r[512];
+        int n = recv(s, r, sizeof r, 0);
+        if (n > 0) nbns_parse(r, n, out, olen);
     }
+    close(s);
+}
+
+/* ================================ ARP sweep ======================================== */
+
+/* One step of the sweep, run on the tcpip thread (this build has no core locking, so neither the ARP
+ * table nor the request call may be touched from the worker): ask for a few addresses, then copy out every
+ * resolved neighbour. etharp_request() adds no table entry of its own. That matters: a send to a silent
+ * address does add one, it stays pending for 5 s, and once the table is full lwIP evicts the RESOLVED
+ * entries first — the hosts we came for. A reply to us always gets an entry, so the table holds only live
+ * neighbours, and folding it after every small burst keeps more than ARP_TABLE_SIZE (64) hosts too. */
+typedef struct {
+    struct netif  *nif;
+    uint32_t       base;                       /* the /24 we sweep, x.x.x.0 host-order        */
+    bool           flush;                      /* in: forget the old neighbours first         */
+    const uint8_t *ask;                        /* in: last octets to ask for                  */
+    int            nask;
+    int            n;                          /* out: resolved neighbours on this /24        */
+    struct { uint8_t octet, mac[6]; } hit[ARP_TABLE_SIZE];
+} arp_step_t;
+
+static esp_err_t arp_step_cb(void *arg)
+{
+    arp_step_t *a = (arp_step_t *)arg;
+    a->n = 0;
+    if (!netif_is_up(a->nif) || !netif_is_link_up(a->nif)) return ESP_ERR_INVALID_STATE;
+    if (a->flush) etharp_cleanup_netif(a->nif);
+    for (int i = 0; i < a->nask; i++) {
+        ip4_addr_t t = { .addr = htonl(a->base | a->ask[i]) };
+        etharp_request(a->nif, &t);
+    }
+    for (size_t i = 0; i < ARP_TABLE_SIZE; i++) {   /* 0 = an empty slot, not the end: never break on it */
+        ip4_addr_t *ipa = NULL; struct netif *nif = NULL; struct eth_addr *eth = NULL;
+        if (!etharp_get_entry(i, &ipa, &nif, &eth) || nif != a->nif) continue;
+        uint32_t hip = ntohl(ipa->addr);
+        if ((hip & 0xFFFFFF00u) != a->base) continue;
+        a->hit[a->n].octet = (uint8_t)hip;
+        memcpy(a->hit[a->n].mac, eth->addr, 6);
+        a->n++;
+    }
+    return ESP_OK;
 }
 
 /* ================================ jobs ============================================= */
@@ -442,149 +473,197 @@ typedef struct {
     uint32_t src_ip;                     /* craft: spoofed source IP (0 = auto / real link IP) */
 } nt_job_t;
 
-static void host_add(uint32_t ip, int rtt_ms)
+/* Add a live host (no-op if known). Bumps the generation, so the list on screen grows as hosts answer. */
+static void host_add(uint32_t ip, int rtt_ms, const uint8_t *mac)
 {
     NT_LOCK();
-    for (int i = 0; i < s_host_cnt; i++) {
-        if (s_hosts[i].ip == ip) {                       /* already known — keep the best RTT */
-            if (rtt_ms >= 0 && (s_hosts[i].rtt_ms < 0 || rtt_ms < s_hosts[i].rtt_ms))
-                s_hosts[i].rtt_ms = (int16_t)rtt_ms;
-            NT_UNLOCK();
-            return;
-        }
-    }
-    if (s_host_cnt < NOCSIF_NT_HOST_MAX) {
+    bool known = false;
+    for (int i = 0; i < s_host_cnt && !known; i++) known = (s_hosts[i].ip == ip);
+    if (!known && s_host_cnt < NOCSIF_NT_HOST_MAX) {
         nocsif_nt_host_t *h = &s_hosts[s_host_cnt++];
         memset(h, 0, sizeof *h);
         h->ip = ip;
-        h->rtt_ms = (int16_t)(rtt_ms >= 0 ? rtt_ms : -1);
+        h->rtt_ms = (int16_t)rtt_ms;
+        if (mac) {
+            memcpy(h->mac, mac, 6);
+            h->have_mac = true;
+            snprintf(h->vendor, sizeof h->vendor, "%s", nocsif_nettools_oui_vendor(mac));
+        }
+        s_gen++;
     }
     NT_UNLOCK();
+}
+
+static int host_cmp(const void *a, const void *b)
+{
+    uint32_t x = ((const nocsif_nt_host_t *)a)->ip, y = ((const nocsif_nt_host_t *)b)->ip;
+    return (x > y) - (x < y);
+}
+
+/* Run one ARP step and add what it found. `have` is indexed by last octet. false = the link went down. */
+static bool arp_step(arp_step_t *a, const uint8_t *ask, int nask, bool have[256])
+{
+    a->ask = ask; a->nask = nask;
+    esp_err_t e = esp_netif_tcpip_exec(arp_step_cb, a);
+    a->flush = false;
+    if (e != ESP_OK) return false;
+    for (int i = 0; i < a->n; i++) {
+        if (have[a->hit[i].octet]) continue;
+        have[a->hit[i].octet] = true;
+        host_add(a->base | a->hit[i].octet, -1, a->hit[i].mac);
+    }
+    return true;
+}
+
+/* Take every waiting echo reply for `id`; replies from hosts without an RTT get one. `ts` = send times,
+ * by host index. Only the worker writes s_hosts, so it may read it unlocked. */
+static void echo_drain(int s, uint16_t id, const int64_t *ts, int ms)
+{
+    int64_t end = esp_timer_get_time() + ms * 1000;
+    int64_t left;
+    while (!s_cancel && (left = end - esp_timer_get_time()) > 0) {
+        fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = left };
+        if (select(s + 1, &rf, NULL, NULL, &tv) <= 0) return;
+        uint8_t in[128]; uint32_t src = 0;
+        int n = recv(s, in, sizeof in, 0);
+        if (n <= 0 || !icmp_parse_reply(in, n, id, &src)) continue;
+        for (int i = 0; i < s_host_cnt; i++) {
+            if (s_hosts[i].ip != src || s_hosts[i].rtt_ms >= 0 || !ts[i]) continue;
+            NT_LOCK(); s_hosts[i].rtt_ms = (int16_t)((esp_timer_get_time() - ts[i]) / 1000); NT_UNLOCK();
+            break;
+        }
+    }
+}
+
+/* Time the hosts that were found. They are up either way: many never answer an echo. */
+static void sweep_echo(void)
+{
+    int s = icmp_open();
+    int64_t *ts = calloc(s_host_cnt, sizeof *ts);
+    if (s >= 0 && ts) {
+        uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF) | 1;
+        for (int r = 0; r < NT_ECHO_ROUNDS && !s_cancel; r++) {
+            id += 2;                               /* a late reply must not be timed against the next pass */
+            int sent = 0;
+            for (int i = 0; i < s_host_cnt && !s_cancel; i++) {
+                if (s_hosts[i].rtt_ms >= 0) continue;
+                uint8_t out[8 + NT_ICMP_PAYLOAD];
+                int len = icmp_build(out, id, (uint16_t)i);
+                struct sockaddr_in dst = { 0 };
+                dst.sin_family = AF_INET;
+                dst.sin_addr.s_addr = htonl(s_hosts[i].ip);
+                ts[i] = esp_timer_get_time();
+                sendto(s, out, len, 0, (struct sockaddr *)&dst, sizeof dst);
+                if (++sent % NT_ECHO_BURST == 0) echo_drain(s, id, ts, 25);
+            }
+            echo_drain(s, id, ts, NT_ECHO_COLLECT);
+        }
+    }
+    free(ts);
+    if (s >= 0) close(s);
+}
+
+/* Take NBNS replies for up to `ms` and store each name on the host it came from. */
+static void nbns_drain(int s, int ms)
+{
+    int64_t end = esp_timer_get_time() + ms * 1000;
+    int64_t left;
+    while (!s_cancel && (left = end - esp_timer_get_time()) > 0) {
+        fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = left };
+        if (select(s + 1, &rf, NULL, NULL, &tv) <= 0) return;
+        uint8_t r[512]; struct sockaddr_in from; socklen_t fl = sizeof from;
+        int n = recvfrom(s, r, sizeof r, 0, (struct sockaddr *)&from, &fl);
+        if (n <= 0) continue;
+        char nm[NOCSIF_NT_NAME]; nbns_parse(r, n, nm, sizeof nm);
+        if (!nm[0]) continue;
+        uint32_t src = ntohl(from.sin_addr.s_addr);
+        for (int i = 0; i < s_host_cnt; i++) {
+            if (s_hosts[i].ip != src) continue;
+            NT_LOCK(); snprintf(s_hosts[i].name, sizeof s_hosts[i].name, "%s", nm); NT_UNLOCK();
+            break;
+        }
+    }
+}
+
+/* Ask every host for its name, then collect: most never answer, so waiting on each in turn costs
+ * NT_NBNS_TIMEOUT per silent host. */
+static void sweep_names(uint32_t self)
+{
+    int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+    if (s < 0) return;
+    int fl = fcntl(s, F_GETFL, 0); fcntl(s, F_SETFL, fl | O_NONBLOCK);
+    for (int i = 0; i < s_host_cnt && !s_cancel; i++) {
+        if (s_hosts[i].ip == self) continue;
+        nbns_send(s, s_hosts[i].ip);
+        nbns_drain(s, 5);
+    }
+    nbns_drain(s, NT_NBNS_COLLECT);
+    close(s);
 }
 
 static void job_sweep(void)
 {
     uint32_t ip = 0, mask = 0, gw = 0;
-    if (!nocsif_nettools_link(&ip, &mask, &gw)) {
-        s_state = NT_ERR_NOLINK; set_status("no network link"); return;
+    esp_netif_t *en = esp_netif_get_handle_from_ifkey("WIFI_STA_DEF");
+    struct netif *nif = en ? (struct netif *)esp_netif_get_netif_impl(en) : NULL;
+    if (!nif || !nocsif_nettools_link(&ip, &mask, &gw)) {
+        s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return;
     }
     NT_LOCK();
     s_host_cnt = 0; s_last_was_scan = false; s_gen++;
     NT_UNLOCK();
 
-    uint32_t net   = ip & mask;
-    uint32_t bcast = net | ~mask;
-    uint32_t first = net + 1;
-    uint32_t last  = (bcast > 0) ? bcast - 1 : net;
-    uint32_t nhosts = (last >= first) ? (last - first + 1) : 0;
-    if (nhosts > NT_SWEEP_MAX) nhosts = NT_SWEEP_MAX;
+    /* The subnet, or our own /24 of it when it is wider. */
+    uint32_t first = (ip & mask) + 1, last = (ip | ~mask) - 1;
+    if (last > first && last - first + 1 > NT_SWEEP_MAX) { first = (ip & 0xFFFFFF00u) + 1; last = first + NT_SWEEP_MAX - 1; }
+    int nhosts = (last >= first) ? (int)(last - first + 1) : 0;
 
     s_state = NT_SWEEP_RUN; s_progress = 0;
-    set_status("sweeping %u host(s)", (unsigned)nhosts);
+    set_status(TRN("sweeping %d address(es)"), nhosts);
+    int64_t t0 = esp_timer_get_time();
 
-    /* We already know we are up. Seed ourselves (RTT 0) and the gateway. */
-    host_add(ip, 0);
+    bool have[256] = { false };
+    have[ip & 0xFF] = true;
+    host_add(ip, 0, NULL);                /* us */
 
-    int s = icmp_open();
-    if (s < 0) {                          /* raw ICMP unavailable — still list what ARP knows */
-        set_status("icmp unavailable; arp only");
-        arp_scan_hosts(net, mask);
-        s_state = NT_DONE; s_progress = 100;
+    /* Start from an empty table: lwIP keeps a neighbour for 5 min, so a device that just left would
+     * still be listed as up. */
+    arp_step_t a = { .nif = nif, .base = ip & 0xFFFFFF00u, .flush = true };
+    bool up = true;
+    for (int r = 0; r < NT_ARP_ROUNDS && up && !s_cancel; r++) {
+        uint8_t ask[NT_SWEEP_MAX]; int n = 0;
+        for (int i = 0; i < nhosts; i++) if (!have[(first + i) & 0xFF]) ask[n++] = (uint8_t)(first + i);
+        for (int i = 0; i < n && up && !s_cancel; i += NT_ARP_BURST) {
+            up = arp_step(&a, &ask[i], (n - i < NT_ARP_BURST) ? n - i : NT_ARP_BURST, have);
+            s_progress = (r * 100 + i * 100 / n) * 75 / (NT_ARP_ROUNDS * 100);      /* 0..75% */
+            vTaskDelay(pdMS_TO_TICKS(NT_ARP_GAP));
+        }
+        for (int t = 0; t < NT_ARP_SETTLE && up && !s_cancel; t += 50) {
+            vTaskDelay(pdMS_TO_TICKS(50));
+            up = arp_step(&a, NULL, 0, have);
+        }
+        ESP_LOGI(TAG, "sweep round %d: asked %d, %d host(s) up", r + 1, n, s_host_cnt);
+        set_status(TRN("sweeping: %d host(s) up"), s_host_cnt);
+    }
+    NT_LOCK(); qsort(s_hosts, s_host_cnt, sizeof *s_hosts, host_cmp); s_gen++; NT_UNLOCK();
+
+    if (up && !s_cancel) {
+        s_progress = 78; set_status(TRN("timing %d host(s)"), s_host_cnt);
+        sweep_echo();
         NT_LOCK(); s_gen++; NT_UNLOCK();
-        return;
     }
-    uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF) | 1;
-    int64_t *send_ts = calloc(nhosts ? nhosts : 1, sizeof(int64_t));
-
-    /* Fire echo requests in batches, draining replies between batches. */
-    uint32_t sent = 0;
-    while (sent < nhosts && !s_cancel) {
-        for (int b = 0; b < NT_SWEEP_BATCH && sent < nhosts; b++, sent++) {
-            uint32_t target = first + sent;
-            uint8_t out[8 + NT_ICMP_PAYLOAD];
-            int len = icmp_build(out, id, (uint16_t)sent);
-            struct sockaddr_in dst = { 0 };
-            dst.sin_family = AF_INET;
-            dst.sin_addr.s_addr = htonl(target);
-            if (send_ts) send_ts[sent] = esp_timer_get_time();
-            sendto(s, out, len, 0, (struct sockaddr *)&dst, sizeof dst);
-        }
-        s_progress = (int)(sent * 90 / (nhosts ? nhosts : 1));   /* send phase = 0..90% */
-        /* Hold a window open between batches to drain ICMP replies AND let this batch's ARP settle.
-         * lwIP resolves each on-link MAC (~40-100 ms on WiFi) before the echo can leave, and only about
-         * ARP_TABLE_SIZE resolutions can be pending at once — so if we fire the next batch before this
-         * one's ARP has resolved, later hosts' ARP requests get dropped and those devices are never
-         * seen. Keep the window open for the whole span (don't break out on an idle select) so the
-         * pending table drains to near-zero before the next volley. */
-        int64_t drain_end = esp_timer_get_time() + NT_SWEEP_SETTLE * 1000;
-        while (esp_timer_get_time() < drain_end && !s_cancel) {
-            fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
-            struct timeval tv = { .tv_sec = 0, .tv_usec = 15 * 1000 };
-            int r = select(s + 1, &rf, NULL, NULL, &tv);
-            if (r < 0) break;
-            if (r == 0) continue;                     /* no ICMP right now — keep waiting for ARP */
-            uint8_t in[128]; uint32_t src = 0;
-            int n = recv(s, in, sizeof in, 0);
-            if (n <= 0) continue;
-            if (icmp_parse_reply(in, n, id, &src)) {
-                int rtt = -1;
-                if (send_ts && src >= first && src < first + nhosts)
-                    rtt = (int)((esp_timer_get_time() - send_ts[src - first]) / 1000);
-                host_add(src, rtt);
-            }
-        }
-        /* Fold the ARP table into our own host list every batch. Hosts resolve as we ping them, and
-         * lwIP's ARP table (default 10 entries) LRU-evicts earlier neighbours as the .1->.254 walk
-         * proceeds — capturing per-batch keeps every device even if the ARP_TABLE_SIZE bump doesn't
-         * take, since s_hosts (64) is never evicted once a host lands in it. */
-        arp_scan_hosts(net, mask);
-    }
-
-    /* Final collect window for stragglers. */
-    int64_t end = esp_timer_get_time() + NT_SWEEP_COLLECT * 1000;
-    while (esp_timer_get_time() < end && !s_cancel) {
-        fd_set rf; FD_ZERO(&rf); FD_SET(s, &rf);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 50 * 1000 };
-        if (select(s + 1, &rf, NULL, NULL, &tv) <= 0) continue;
-        uint8_t in[128]; uint32_t src = 0;
-        int n = recv(s, in, sizeof in, 0);
-        if (n <= 0) continue;
-        if (icmp_parse_reply(in, n, id, &src)) {
-            int rtt = -1;
-            if (send_ts && src >= first && src < first + nhosts)
-                rtt = (int)((esp_timer_get_time() - send_ts[src - first]) / 1000);
-            host_add(src, rtt);
-        }
-    }
-    free(send_ts);
-    close(s);
-
-    /* ARP settle: after the pings stop, keep folding the ARP table for a couple of seconds. Hosts that
-     * were dozing in WiFi power-save answer ARP a beat late, and their entries land now. Poll rather
-     * than one read so a late neighbour is captured the moment it resolves. */
-    s_progress = 92;
-    set_status("resolving hosts");
-    int64_t arp_end = esp_timer_get_time() + 2200 * 1000;
-    while (esp_timer_get_time() < arp_end && !s_cancel) {
-        arp_scan_hosts(net, mask);
-        vTaskDelay(pdMS_TO_TICKS(150));
-    }
-
-    s_progress = 95;
-    set_status("resolving names");
-    arp_scan_hosts(net, mask);
-    /* NBNS name each up host (bounded by NOCSIF_NT_HOST_MAX + the short per-host timeout). */
-    int hc; NT_LOCK(); hc = s_host_cnt; NT_UNLOCK();
-    for (int i = 0; i < hc && !s_cancel; i++) {
-        uint32_t hip; NT_LOCK(); hip = s_hosts[i].ip; NT_UNLOCK();
-        char nm[NOCSIF_NT_NAME]; nbns_name(hip, nm, sizeof nm);
-        if (nm[0]) { NT_LOCK(); snprintf(s_hosts[i].name, sizeof s_hosts[i].name, "%s", nm); NT_UNLOCK(); }
+    if (up && !s_cancel) {
+        s_progress = 90; set_status(TRN("naming %d host(s)"), s_host_cnt);
+        sweep_names(ip);
     }
 
     s_progress = 100;
-    s_state = s_cancel ? NT_CANCELLED : NT_DONE;
+    s_state = s_cancel ? NT_CANCELLED : up ? NT_DONE : NT_ERR_NOLINK;
     NT_LOCK(); s_gen++; NT_UNLOCK();
-    set_status(s_cancel ? "cancelled — %d host(s)" : "%d host(s) up", s_host_cnt);
+    set_status(s_cancel ? "cancelled — %d host(s)" : up ? "%d host(s) up" : "link lost — %d host(s)", s_host_cnt);
+    ESP_LOGI(TAG, "sweep done: %d host(s) in %d ms", s_host_cnt, (int)((esp_timer_get_time() - t0) / 1000));
 }
 
 /* Try to elicit + capture a one-line banner from an already-connected socket. */
@@ -698,11 +777,11 @@ static void scan_ports(uint32_t ip, const uint16_t *ports, int nports, bool bann
 
 static void job_scan(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     NT_LOCK(); s_scan_target = j->ip; s_last_was_scan = true; s_have_fp = false; s_gen++; NT_UNLOCK();
     char ips[16]; nocsif_nettools_ip_str(j->ip, ips, sizeof ips);
     s_state = NT_SCAN_RUN; s_progress = 0;
-    set_status("scanning %s", ips);
+    set_status(TRN("scanning %s"), ips);
     scan_ports(j->ip, j->ports, j->nports, j->banners);
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
@@ -742,11 +821,11 @@ static void devtype_guess(char *out, size_t len, const char *vendor)
 
 static void job_deepdive(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     NT_LOCK(); s_scan_target = j->ip; s_last_was_scan = true; s_have_fp = false; s_gen++; NT_UNLOCK();
     char ips[16]; nocsif_nettools_ip_str(j->ip, ips, sizeof ips);
     s_state = NT_SCAN_RUN; s_progress = 0;
-    set_status("probing %s", ips);
+    set_status(TRN("probing %s"), ips);
 
     nocsif_nt_fp_t fp; memset(&fp, 0, sizeof fp);
     fp.ip = j->ip; fp.ttl = -1; fp.rtt_ms = -1;
@@ -784,20 +863,20 @@ static void job_deepdive(const nt_job_t *j)
     NT_LOCK(); s_fp = fp; s_have_fp = true; s_gen++; NT_UNLOCK();
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
-    if (s_cancel) set_status("cancelled — %d open", s_port_cnt);
-    else set_status("%s: %d open, %s", ips, s_port_cnt, fp.dev_type[0] ? fp.dev_type : "host");
+    if (s_cancel) set_status(TRN("cancelled — %d open"), s_port_cnt);
+    else set_status(TRN("%s: %d open, %s"), ips, s_port_cnt, fp.dev_type[0] ? fp.dev_type : "host");
 }
 
 static void job_ping(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     char ips[16]; nocsif_nettools_ip_str(j->ip, ips, sizeof ips);
     int cnt = j->count; if (cnt < 1) cnt = 1; if (cnt > 8) cnt = 8;
     s_state = NT_PING_RUN; s_progress = 0;
-    set_status("pinging %s", ips);
+    set_status(TRN("pinging %s"), ips);
 
     int s = icmp_open();
-    if (s < 0) { s_state = NT_ERR; set_status("icmp unavailable"); return; }
+    if (s < 0) { s_state = NT_ERR; set_status(TRN("icmp unavailable")); return; }
     uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF) | 1;
     int ok = 0, best = 1 << 30, worst = 0, sum = 0;
     for (int i = 0; i < cnt && !s_cancel; i++) {
@@ -808,8 +887,8 @@ static void job_ping(const nt_job_t *j)
     }
     close(s);
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
-    if (ok > 0) set_status("%s: %d/%d, %d/%d/%d ms", ips, ok, cnt, best, sum / ok, worst);
-    else        set_status("%s: 0/%d — no reply", ips, cnt);
+    if (ok > 0) set_status(TRN("%s: %d/%d, %d/%d/%d ms"), ips, ok, cnt, best, sum / ok, worst);
+    else        set_status(TRN("%s: 0/%d — no reply"), ips, cnt);
 }
 
 /* ================================ DNS ============================================= */
@@ -872,10 +951,10 @@ static int dns_read_name(const uint8_t *m, int mlen, int off, char *out, size_t 
 
 static void job_dns(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     NT_LOCK(); s_dns_cnt = 0; s_gen++; NT_UNLOCK();
     s_state = NT_SCAN_RUN; s_progress = 0;
-    set_status("resolving %s", j->host);
+    set_status(TRN("resolving %s"), j->host);
 
     uint32_t server = j->ip;
     if (server == 0) {
@@ -884,7 +963,7 @@ static void job_dns(const nt_job_t *j)
         if (nif && esp_netif_get_dns_info(nif, ESP_NETIF_DNS_MAIN, &di) == ESP_OK)
             server = ntohl(di.ip.u_addr.ip4.addr);
     }
-    if (server == 0) { s_state = NT_ERR; set_status("no resolver"); return; }
+    if (server == 0) { s_state = NT_ERR; set_status(TRN("no resolver")); return; }
 
     int qtype = j->count ? j->count : NT_DNS_A;
 
@@ -911,24 +990,24 @@ static void job_dns(const nt_job_t *j)
     q[p++] = 0x00; q[p++] = 0x01;     /* IN */
 
     int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s < 0) { s_state = NT_ERR; set_status("socket error"); return; }
+    if (s < 0) { s_state = NT_ERR; set_status(TRN("socket error")); return; }
     struct timeval tv = { .tv_sec = 2, .tv_usec = 0 };
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct sockaddr_in dst = { 0 };
     dst.sin_family = AF_INET; dst.sin_port = htons(53); dst.sin_addr.s_addr = htonl(server);
     if (sendto(s, q, p, 0, (struct sockaddr *)&dst, sizeof dst) < 0) {
-        close(s); s_state = NT_ERR; set_status("send failed"); return;
+        close(s); s_state = NT_ERR; set_status(TRN("send failed")); return;
     }
 
     uint8_t r[600];
     int n = recv(s, r, sizeof r, 0);
     close(s);
-    if (n < 12) { s_state = NT_DONE; set_status("no response"); NT_LOCK(); s_gen++; NT_UNLOCK(); return; }
+    if (n < 12) { s_state = NT_DONE; set_status(TRN("no response")); NT_LOCK(); s_gen++; NT_UNLOCK(); return; }
 
     int ancount = (r[6] << 8) | r[7];
     int rcode = r[3] & 0x0F;
     if (rcode == 3) { s_state = NT_DONE; set_status("NXDOMAIN"); NT_LOCK(); s_gen++; NT_UNLOCK(); return; }
-    if (rcode != 0) { s_state = NT_DONE; set_status("dns rcode %d", rcode); NT_LOCK(); s_gen++; NT_UNLOCK(); return; }
+    if (rcode != 0) { s_state = NT_DONE; set_status(TRN("dns rcode %d"), rcode); NT_LOCK(); s_gen++; NT_UNLOCK(); return; }
 
     int off = 12;
     char tmp[128];
@@ -947,41 +1026,41 @@ static void job_dns(const nt_job_t *j)
         char val[128];
         switch (type) {
         case NT_DNS_A:
-            if (rdlen == 4) { snprintf(val, sizeof val, "%u.%u.%u.%u", r[rd], r[rd+1], r[rd+2], r[rd+3]); dns_add("A     %s", val); }
+            if (rdlen == 4) { snprintf(val, sizeof val, "%u.%u.%u.%u", r[rd], r[rd+1], r[rd+2], r[rd+3]); dns_add(TRN("A     %s"), val); }
             break;
         case NT_DNS_AAAA:
             if (rdlen == 16) {
                 int w = 0;
                 for (int k = 0; k < 16; k += 2) w += snprintf(val + w, sizeof val - w, "%s%02x%02x", k ? ":" : "", r[rd+k], r[rd+k+1]);
-                dns_add("AAAA  %s", val);
+                dns_add(TRN("AAAA  %s"), val);
             }
             break;
-        case NT_DNS_CNAME: dns_read_name(r, n, rd, val, sizeof val); dns_add("CNAME %s", val); break;
-        case NT_DNS_NS:    dns_read_name(r, n, rd, val, sizeof val); dns_add("NS    %s", val); break;
-        case NT_DNS_PTR:   dns_read_name(r, n, rd, val, sizeof val); dns_add("PTR   %s", val); break;
+        case NT_DNS_CNAME: dns_read_name(r, n, rd, val, sizeof val); dns_add(TRN("CNAME %s"), val); break;
+        case NT_DNS_NS:    dns_read_name(r, n, rd, val, sizeof val); dns_add(TRN("NS    %s"), val); break;
+        case NT_DNS_PTR:   dns_read_name(r, n, rd, val, sizeof val); dns_add(TRN("PTR   %s"), val); break;
         case NT_DNS_MX:
-            if (rdlen >= 3) { int pref = (r[rd] << 8) | r[rd+1]; dns_read_name(r, n, rd+2, val, sizeof val); dns_add("MX    %d %s", pref, val); }
+            if (rdlen >= 3) { int pref = (r[rd] << 8) | r[rd+1]; dns_read_name(r, n, rd+2, val, sizeof val); dns_add(TRN("MX    %d %s"), pref, val); }
             break;
         case NT_DNS_TXT:
             if (rdlen >= 1) {
                 int l = r[rd]; if (l > (int)sizeof val - 1) l = sizeof val - 1;
                 if (rd + 1 + l <= n) { memcpy(val, &r[rd+1], l); val[l] = '\0';
                     for (int k = 0; k < l; k++) if (val[k] < 32 || val[k] > 126) val[k] = '.';
-                    dns_add("TXT   %s", val); }
+                    dns_add(TRN("TXT   %s"), val); }
             }
             break;
         case NT_DNS_SOA: {
             char m2[96]; int o2 = dns_read_name(r, n, rd, val, sizeof val); dns_read_name(r, n, o2, m2, sizeof m2);
-            dns_add("SOA   %s %s", val, m2);
+            dns_add(TRN("SOA   %s %s"), val, m2);
             break; }
         case NT_DNS_SRV:
             if (rdlen >= 7) {
                 int pr = (r[rd] << 8) | r[rd+1], wt = (r[rd+2] << 8) | r[rd+3], po = (r[rd+4] << 8) | r[rd+5];
-                dns_read_name(r, n, rd+6, val, sizeof val); dns_add("SRV   %d %d %d %s", pr, wt, po, val);
+                dns_read_name(r, n, rd+6, val, sizeof val); dns_add(TRN("SRV   %d %d %d %s"), pr, wt, po, val);
             }
             break;
         default:
-            dns_add("type%d (%d B)", type, rdlen);
+            dns_add(TRN("type%d (%d B)"), type, rdlen);
             break;
         }
     }
@@ -989,7 +1068,7 @@ static void job_dns(const nt_job_t *j)
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
     NT_LOCK(); s_gen++; NT_UNLOCK();
-    set_status("%d record(s)", s_dns_cnt);
+    set_status(TRN("%d record(s)"), s_dns_cnt);
 }
 
 /* ================================ traceroute ====================================== */
@@ -1007,14 +1086,14 @@ static void hop_add(uint8_t hop, uint32_t ip, int rtt, bool reached)
 
 static void job_trace(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     NT_LOCK(); s_hop_cnt = 0; s_gen++; NT_UNLOCK();
     char ips[16]; nocsif_nettools_ip_str(j->ip, ips, sizeof ips);
     s_state = NT_SCAN_RUN; s_progress = 0;
-    set_status("tracing %s", ips);
+    set_status(TRN("tracing %s"), ips);
 
     int s = icmp_open();
-    if (s < 0) { s_state = NT_ERR; set_status("icmp unavailable"); return; }
+    if (s < 0) { s_state = NT_ERR; set_status(TRN("icmp unavailable")); return; }
     uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF) | 1;
 
     bool reached = false;
@@ -1130,7 +1209,7 @@ static void discover_ssdp(void)
         char server[80]; ssdp_header(buf, "SERVER:", server, sizeof server);
         if (!server[0]) ssdp_header(buf, "ST:", server, sizeof server);
         char ips[16]; nocsif_nettools_ip_str(src, ips, sizeof ips);
-        disc_add("UPnP  %s  %s", ips, server);
+        disc_add(TRN("UPnP  %s  %s"), ips, server);
     }
     close(s);
 }
@@ -1155,7 +1234,7 @@ static void discover_mdns(void)
                 if (ad->addr.type == ESP_IPADDR_TYPE_V4) { hip = ntohl(ad->addr.u_addr.ip4.addr); break; }
             if (hip) { char ips[16]; nocsif_nettools_ip_str(hip, ips, sizeof ips); snprintf(ipp, sizeof ipp, "%s:%u", ips, r->port); }
             else       snprintf(ipp, sizeof ipp, ":%u", r->port);
-            disc_add("mDNS  %s  %s  %s", types[t].svc,
+            disc_add(TRN("mDNS  %s  %s  %s"), types[t].svc,
                      r->instance_name ? r->instance_name : (r->hostname ? r->hostname : "?"), ipp);
         }
         mdns_query_results_free(res);
@@ -1165,17 +1244,17 @@ static void discover_mdns(void)
 
 static void job_discover(void)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     NT_LOCK(); s_disc_cnt = 0; s_gen++; NT_UNLOCK();
     s_state = NT_SCAN_RUN; s_progress = 0;
-    set_status("SSDP discover…");
+    set_status(TRN("SSDP discover…"));
     discover_ssdp();
     s_progress = 50;
-    if (!s_cancel) { set_status("mDNS discover…"); discover_mdns(); }
+    if (!s_cancel) { set_status(TRN("mDNS discover…")); discover_mdns(); }
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
     NT_LOCK(); s_gen++; NT_UNLOCK();
-    set_status("%d service(s)", s_disc_cnt);
+    set_status(TRN("%d service(s)"), s_disc_cnt);
 }
 
 /* ================================ report lines (shared) =========================== */
@@ -1210,7 +1289,7 @@ static void http_report(const char *resp)
     };
     for (size_t k = 0; k < sizeof keys / sizeof keys[0]; k++) {
         char v[100]; ssdp_header(resp, keys[k], v, sizeof v);
-        if (v[0]) rep_add("%s %s", keys[k], v);
+        if (v[0]) rep_add(TRN("%s %s"), keys[k], v);
     }
 }
 
@@ -1237,15 +1316,15 @@ static void http_plain(const char *host, uint16_t port)
     struct addrinfo hints; memset(&hints, 0, sizeof hints);
     hints.ai_family = AF_INET; hints.ai_socktype = SOCK_STREAM;
     struct addrinfo *ai = NULL;
-    if (getaddrinfo(host, ports, &hints, &ai) != 0 || !ai) { rep_add("resolve failed"); return; }
+    if (getaddrinfo(host, ports, &hints, &ai) != 0 || !ai) { rep_add(TRN("resolve failed")); return; }
     int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
-    if (fd < 0) { freeaddrinfo(ai); rep_add("socket error"); return; }
+    if (fd < 0) { freeaddrinfo(ai); rep_add(TRN("socket error")); return; }
     struct timeval tv = { .tv_sec = 4, .tv_usec = 0 };
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
     int rc = connect(fd, ai->ai_addr, ai->ai_addrlen);
     freeaddrinfo(ai);
-    if (rc != 0) { close(fd); rep_add("connect failed"); return; }
+    if (rc != 0) { close(fd); rep_add(TRN("connect failed")); return; }
 
     char req[256];
     int n = snprintf(req, sizeof req, "HEAD / HTTP/1.1\r\nHost: %s\r\nUser-Agent: NocSif\r\nConnection: keep-alive\r\n\r\n", host);
@@ -1256,7 +1335,7 @@ static void http_plain(const char *host, uint16_t port)
     if (send(fd, req, n, 0) > 0) {
         char b2[1024]; http_read_headers(plain_recv, &fd, b2, sizeof b2);
         char allow[100]; ssdp_header(b2, "Allow:", allow, sizeof allow);
-        if (allow[0]) rep_add("methods %s", allow);
+        if (allow[0]) rep_add(TRN("methods %s"), allow);
     }
     close(fd);
 }
@@ -1270,34 +1349,34 @@ static void http_tls(const char *host, uint16_t port)
     mbedtls_ctr_drbg_init(&ctr); mbedtls_entropy_init(&ent);
 
     do {
-        if (mbedtls_ctr_drbg_seed(&ctr, mbedtls_entropy_func, &ent, (const unsigned char *)"nocsif", 6) != 0) { rep_add("rng init failed"); break; }
-        if (mbedtls_net_connect(&net, host, ports, MBEDTLS_NET_PROTO_TCP) != 0) { rep_add("connect failed"); break; }
-        if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) { rep_add("tls cfg failed"); break; }
+        if (mbedtls_ctr_drbg_seed(&ctr, mbedtls_entropy_func, &ent, (const unsigned char *)"nocsif", 6) != 0) { rep_add(TRN("rng init failed")); break; }
+        if (mbedtls_net_connect(&net, host, ports, MBEDTLS_NET_PROTO_TCP) != 0) { rep_add(TRN("connect failed")); break; }
+        if (mbedtls_ssl_config_defaults(&conf, MBEDTLS_SSL_IS_CLIENT, MBEDTLS_SSL_TRANSPORT_STREAM, MBEDTLS_SSL_PRESET_DEFAULT) != 0) { rep_add(TRN("tls cfg failed")); break; }
         mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_NONE);   /* grab ANY cert, valid or not */
         mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &ctr);
         mbedtls_ssl_conf_read_timeout(&conf, 4000);
-        if (mbedtls_ssl_setup(&ssl, &conf) != 0) { rep_add("tls setup failed"); break; }
+        if (mbedtls_ssl_setup(&ssl, &conf) != 0) { rep_add(TRN("tls setup failed")); break; }
         mbedtls_ssl_set_hostname(&ssl, host);
         mbedtls_ssl_set_bio(&ssl, &net, mbedtls_net_send, mbedtls_net_recv, mbedtls_net_recv_timeout);
 
         int hs;
         while ((hs = mbedtls_ssl_handshake(&ssl)) != 0)
             if (hs != MBEDTLS_ERR_SSL_WANT_READ && hs != MBEDTLS_ERR_SSL_WANT_WRITE) break;
-        if (hs != 0) { rep_add("handshake failed (-0x%04x)", -hs); break; }
+        if (hs != 0) { rep_add(TRN("handshake failed (-0x%04x)"), -hs); break; }
 
-        rep_add("TLS %s", mbedtls_ssl_get_version(&ssl));
+        rep_add(TRN("TLS %s"), mbedtls_ssl_get_version(&ssl));
         const char *cs = mbedtls_ssl_get_ciphersuite(&ssl);
-        if (cs) rep_add("cipher %s", cs);
+        if (cs) rep_add(TRN("cipher %s"), cs);
 
         const mbedtls_x509_crt *crt = mbedtls_ssl_get_peer_cert(&ssl);
         if (crt) {
             char dn[160];
-            if (mbedtls_x509_dn_gets(dn, sizeof dn, &crt->subject) > 0) rep_add("subject %s", dn);
-            if (mbedtls_x509_dn_gets(dn, sizeof dn, &crt->issuer) > 0)  rep_add("issuer %s", dn);
-            rep_add("valid %04d-%02d-%02d .. %04d-%02d-%02d",
+            if (mbedtls_x509_dn_gets(dn, sizeof dn, &crt->subject) > 0) rep_add(TRN("subject %s"), dn);
+            if (mbedtls_x509_dn_gets(dn, sizeof dn, &crt->issuer) > 0)  rep_add(TRN("issuer %s"), dn);
+            rep_add(TRN("valid %04d-%02d-%02d .. %04d-%02d-%02d"),
                     crt->valid_from.year, crt->valid_from.mon, crt->valid_from.day,
                     crt->valid_to.year,   crt->valid_to.mon,   crt->valid_to.day);
-            rep_add("key %s %d-bit", mbedtls_pk_get_name(&crt->pk), (int)mbedtls_pk_get_bitlen(&crt->pk));
+            rep_add(TRN("key %s %d-bit"), mbedtls_pk_get_name(&crt->pk), (int)mbedtls_pk_get_bitlen(&crt->pk));
             const mbedtls_x509_sequence *san = &crt->subject_alt_names;
             int shown = 0;
             for (; san && shown < 5; san = san->next) {
@@ -1305,11 +1384,11 @@ static void http_tls(const char *host, uint16_t port)
                     char s[80]; int l = (int)san->buf.len; if (l > (int)sizeof s - 1) l = sizeof s - 1;
                     memcpy(s, san->buf.p, l); s[l] = '\0';
                     for (int i = 0; i < l; i++) if (s[i] < 32 || s[i] > 126) s[i] = '.';
-                    rep_add("SAN %s", s); shown++;
+                    rep_add(TRN("SAN %s"), s); shown++;
                 }
             }
         } else {
-            rep_add("(no peer certificate)");
+            rep_add(TRN("(no peer certificate)"));
         }
 
         char req[256];
@@ -1326,7 +1405,7 @@ static void http_tls(const char *host, uint16_t port)
 
 static void job_http(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     rep_reset();
     s_state = NT_SCAN_RUN; s_progress = 0;
     set_status(j->banners ? "https %s:%u" : "http %s:%u", j->host, j->port);
@@ -1335,7 +1414,7 @@ static void job_http(const nt_job_t *j)
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
     NT_LOCK(); s_gen++; NT_UNLOCK();
-    set_status("%d line(s)", s_rep_cnt);
+    set_status(TRN("%d line(s)"), s_rep_cnt);
 }
 
 /* ================================ packet crafter (hping-style) ==================== */
@@ -1446,13 +1525,13 @@ static void craft_spoof(uint32_t src, uint32_t dst, int mode, uint16_t port, uin
         rep_add(ok ? "#%d sent  %s -> %s" : "#%d send failed  %s -> %s", i + 1, ss, ds);
         if (i + 1 < count) vTaskDelay(pdMS_TO_TICKS(200));
     }
-    rep_add("spoofed source %s - replies go there, not here", ss);
+    rep_add(TRN("spoofed source %s - replies go there, not here"), ss);
 }
 
 static void craft_icmp(uint32_t ip, uint8_t type, uint8_t code, int count)
 {
     int s = icmp_open();
-    if (s < 0) { rep_add("icmp unavailable"); return; }
+    if (s < 0) { rep_add(TRN("icmp unavailable")); return; }
     uint16_t id = (uint16_t)(esp_timer_get_time() & 0xFFFF) | 1;
     for (int i = 0; i < count && !s_cancel; i++) {
         uint8_t out[8 + NT_ICMP_PAYLOAD]; memset(out, 0, sizeof out);
@@ -1484,7 +1563,7 @@ static void craft_tcp(uint32_t ip, uint16_t port, uint8_t flags, int count)
 {
     uint32_t src_ip = 0; nocsif_nettools_link(&src_ip, NULL, NULL);
     int s = socket(AF_INET, SOCK_RAW, IPPROTO_TCP);
-    if (s < 0) { rep_add("raw TCP unavailable on this build"); return; }
+    if (s < 0) { rep_add(TRN("raw TCP unavailable on this build")); return; }
     int fl = fcntl(s, F_GETFL, 0); fcntl(s, F_SETFL, fl | O_NONBLOCK);
     for (int i = 0; i < count && !s_cancel; i++) {
         uint16_t sport = (uint16_t)(40000 + (esp_timer_get_time() + i * 131) % 20000);
@@ -1527,7 +1606,7 @@ static void craft_tcp(uint32_t ip, uint16_t port, uint8_t flags, int count)
 static void craft_udp(uint32_t ip, uint16_t port, const char *payload, int count)
 {
     int s = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
-    if (s < 0) { rep_add("socket error"); return; }
+    if (s < 0) { rep_add(TRN("socket error")); return; }
     struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
     struct sockaddr_in dst = { 0 }; dst.sin_family = AF_INET; dst.sin_addr.s_addr = htonl(ip); dst.sin_port = htons(port);
@@ -1545,7 +1624,7 @@ static void craft_udp(uint32_t ip, uint16_t port, const char *payload, int count
 
 static void job_craft(const nt_job_t *j)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("no network link"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("no network link")); return; }
     rep_reset();
     s_state = NT_SCAN_RUN; s_progress = 0;
     char ips[16]; nocsif_nettools_ip_str(j->ip, ips, sizeof ips);
@@ -1556,16 +1635,16 @@ static void job_craft(const nt_job_t *j)
     uint32_t link_ip = 0; nocsif_nettools_link(&link_ip, NULL, NULL);
     if (j->src_ip && j->src_ip != link_ip) {
         const char *mn = mode == 1 ? "TCP" : mode == 2 ? "UDP" : "ICMP";
-        set_status("%s %s (spoofed src)", mn, ips);
+        set_status(TRN("%s %s (spoofed src)"), mn, ips);
         craft_spoof(j->src_ip, j->ip, mode, j->port, j->flags, j->host, count);
     }
-    else if (mode == 1) { set_status("TCP %s:%u", ips, j->port); craft_tcp(j->ip, j->port, j->flags, count); }
-    else if (mode == 2) { set_status("UDP %s:%u", ips, j->port); craft_udp(j->ip, j->port, j->host, count); }
-    else                { set_status("ICMP %s", ips);            craft_icmp(j->ip, j->flags ? j->flags : 8, 0, count); }
+    else if (mode == 1) { set_status(TRN("TCP %s:%u"), ips, j->port); craft_tcp(j->ip, j->port, j->flags, count); }
+    else if (mode == 2) { set_status(TRN("UDP %s:%u"), ips, j->port); craft_udp(j->ip, j->port, j->host, count); }
+    else                { set_status(TRN("ICMP %s"), ips);            craft_icmp(j->ip, j->flags ? j->flags : 8, 0, count); }
     s_progress = 100;
     s_state = s_cancel ? NT_CANCELLED : NT_DONE;
     NT_LOCK(); s_gen++; NT_UNLOCK();
-    set_status("%d line(s)", s_rep_cnt);
+    set_status(TRN("%d line(s)"), s_rep_cnt);
 }
 
 /* ================================ netcat (own session task) ======================= */
@@ -1594,6 +1673,61 @@ static void nc_append(const char *data, int len, bool sent)
     if (sent) nc_putc('\n');
     s_nc_rx_gen++;
     NT_UNLOCK();
+}
+
+/* Send all of `p` on the non-blocking session socket. A datagram goes in one piece; TCP may take several. */
+static bool nc_send_all(int fd, const char *p, int n)
+{
+    int64_t end = esp_timer_get_time() + 3000 * 1000;
+    while (n > 0 && !s_nc_stop) {
+        int w = send(fd, p, n, 0);
+        if (w > 0) { p += w; n -= w; continue; }
+        if (w < 0 && errno != EAGAIN && errno != EWOULDBLOCK) return false;
+        if (esp_timer_get_time() >= end) return false;
+        fd_set wf; FD_ZERO(&wf); FD_SET(fd, &wf);
+        struct timeval tv = { .tv_sec = 0, .tv_usec = 100 * 1000 };
+        select(fd + 1, NULL, &wf, NULL, &tv);
+    }
+    return n == 0;
+}
+
+static void nc_script_end(void)
+{
+    NT_LOCK();
+    char *b = s_nc_scr; s_nc_scr = NULL;
+    NT_UNLOCK();
+    free(b);
+}
+
+/* Advance the running script: once the last line's reply has gone quiet, send the next one. `sent` / `rx` =
+ * when we last sent a script line / received anything. */
+static void nc_script_step(int fd, const char *ips, int64_t *sent, int64_t rx)
+{
+    if (s_nc_scr_stop) {
+        snprintf(s_nc_status, sizeof s_nc_status, "script stopped at line %d/%d", s_nc_scr_line, s_nc_scr_lines);
+        nc_script_end();
+        return;
+    }
+    if (s_nc_scr_line > 0) {
+        int64_t now = esp_timer_get_time();
+        bool quiet = (rx > *sent) ? now - rx >= NT_NCS_QUIET * 1000 : now - *sent >= NT_NCS_NOREPLY * 1000;
+        if (!quiet && now - *sent < NT_NCS_LINE_MAX * 1000) return;
+    }
+    if (s_nc_scr_pos >= s_nc_scr_len) {
+        snprintf(s_nc_status, sizeof s_nc_status, "script done, %d line(s)", s_nc_scr_lines);
+        nc_script_end();
+        return;
+    }
+    const char *line = s_nc_scr + s_nc_scr_pos;
+    int len = (int)((const char *)memchr(line, '\n', s_nc_scr_len - s_nc_scr_pos) - line) + 1;
+    s_nc_scr_pos += len; s_nc_scr_line++;
+    snprintf(s_nc_status, sizeof s_nc_status, "%s  line %d/%d", ips, s_nc_scr_line, s_nc_scr_lines);
+    nc_append(line, len - 2, true);                 /* echo without the CRLF, like a typed line */
+    *sent = esp_timer_get_time();
+    if (!nc_send_all(fd, line, len) && !s_nc_stop) {
+        snprintf(s_nc_status, sizeof s_nc_status, "send failed at line %d/%d", s_nc_scr_line, s_nc_scr_lines);
+        nc_script_end();
+    }
 }
 
 static void nc_task(void *arg)
@@ -1629,26 +1763,37 @@ static void nc_task(void *arg)
     s_nc_state = NC_CONNECTED;
     snprintf(s_nc_status, sizeof s_nc_status, "connected %s:%u", ips, s_nc_port);
 
+    int64_t scr_sent = 0, last_rx = 0;
     while (!s_nc_stop) {
         char txbuf[540]; int txn = 0;
         NT_LOCK();
+        bool script = (s_nc_scr != NULL);
         if (s_nc_tx_len > 0) { txn = s_nc_tx_len; if (txn > (int)sizeof txbuf) txn = sizeof txbuf; memcpy(txbuf, s_nc_tx, txn); s_nc_tx_len = 0; }
         NT_UNLOCK();
-        if (txn > 0) send(fd, txbuf, txn, 0);
+        if (txn > 0) nc_send_all(fd, txbuf, txn);
+        if (script) nc_script_step(fd, ips, &scr_sent, last_rx);
 
         fd_set rf; FD_ZERO(&rf); FD_SET(fd, &rf);
-        struct timeval tv = { .tv_sec = 0, .tv_usec = 150 * 1000 };
+        struct timeval tv = { .tv_sec = 0, .tv_usec = (script ? 50 : 150) * 1000 };
         int r = select(fd + 1, &rf, NULL, NULL, &tv);
         if (r > 0 && FD_ISSET(fd, &rf)) {
             char buf[512];
             int n = recv(fd, buf, sizeof buf, 0);
-            if (n > 0) nc_append(buf, n, false);
-            else if (n == 0 && !s_nc_udp) { s_nc_state = NC_CLOSED; snprintf(s_nc_status, sizeof s_nc_status, "peer closed"); break; }
+            if (n > 0) { last_rx = esp_timer_get_time(); nc_append(buf, n, false); }
+            else if (n == 0 && !s_nc_udp) {
+                s_nc_state = NC_CLOSED;
+                if (s_nc_scr && s_nc_scr_pos < s_nc_scr_len)
+                    snprintf(s_nc_status, sizeof s_nc_status, "peer closed at line %d/%d", s_nc_scr_line, s_nc_scr_lines);
+                else
+                    snprintf(s_nc_status, sizeof s_nc_status, s_nc_scr ? "script done, peer closed" : "peer closed");
+                break;
+            }
             else if (n < 0 && errno != EWOULDBLOCK && errno != EAGAIN) break;
         }
     }
     close(fd);
     if (s_nc_state == NC_CONNECTED) { s_nc_state = NC_CLOSED; snprintf(s_nc_status, sizeof s_nc_status, "closed"); }
+    nc_script_end();                       /* after the state change: no new script is accepted now */
     s_nc_task = NULL;
     vTaskDeleteWithCaps(NULL);
 }
@@ -1772,14 +1917,14 @@ static bool post(const nt_job_t *j)
 
 void nocsif_nettools_request_sweep(void)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 1 };
     post(&j);
 }
 
 void nocsif_nettools_request_scan(uint32_t ip, const uint16_t *ports, int nports, bool banners)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     if (!ports || nports <= 0) return;
     if (nports > NOCSIF_NT_PORTS_IN) nports = NOCSIF_NT_PORTS_IN;
     nt_job_t j = { .kind = 2, .ip = ip, .banners = banners, .nports = nports };
@@ -1789,21 +1934,21 @@ void nocsif_nettools_request_scan(uint32_t ip, const uint16_t *ports, int nports
 
 void nocsif_nettools_request_ping(uint32_t ip, int count)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 3, .ip = ip, .count = count };
     post(&j);
 }
 
 void nocsif_nettools_request_deepdive(uint32_t ip)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 5, .ip = ip };
     post(&j);
 }
 
 void nocsif_nettools_request_dns(const char *name, int qtype, uint32_t server)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     if (!name || !name[0]) return;
     nt_job_t j = { .kind = 6, .ip = server, .count = qtype };
     snprintf(j.host, sizeof j.host, "%s", name);
@@ -1812,21 +1957,21 @@ void nocsif_nettools_request_dns(const char *name, int qtype, uint32_t server)
 
 void nocsif_nettools_request_traceroute(uint32_t ip)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 7, .ip = ip };
     post(&j);
 }
 
 void nocsif_nettools_request_discover(void)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 8 };
     post(&j);
 }
 
 void nocsif_nettools_request_http(const char *host, uint16_t port, bool tls)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     if (!host || !host[0]) return;
     nt_job_t j = { .kind = 9, .port = port, .banners = tls };
     snprintf(j.host, sizeof j.host, "%s", host);
@@ -1835,7 +1980,7 @@ void nocsif_nettools_request_http(const char *host, uint16_t port, bool tls)
 
 void nocsif_nettools_request_craft(uint32_t ip, uint32_t src_ip, int mode, uint16_t port, uint8_t tcp_flags, int count, const char *payload)
 {
-    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status("connect to a network first"); return; }
+    if (!nocsif_wifi_connected()) { s_state = NT_ERR_NOLINK; set_status(TRN("connect to a network first")); return; }
     nt_job_t j = { .kind = 10, .ip = ip, .src_ip = src_ip, .nports = mode, .port = port, .flags = tcp_flags, .count = count };
     if (payload) snprintf(j.host, sizeof j.host, "%s", payload);
     post(&j);
@@ -1871,6 +2016,33 @@ void nocsif_nettools_nc_send(const char *text)
     NT_UNLOCK();
     if (ok) nc_append(text, (int)strlen(text), true);
 }
+
+bool nocsif_nettools_nc_run_script(const char *text, size_t len)
+{
+    if (!text || !s_mtx || s_nc_state != NC_CONNECTED || s_nc_scr) return false;
+    if (len >= 3 && memcmp(text, "\xEF\xBB\xBF", 3) == 0) { text += 3; len -= 3; }   /* UTF-8 BOM */
+    if (len == 0 || len > NOCSIF_NT_NC_SCRIPT_MAX) return false;
+    char *b = heap_caps_malloc(len * 2 + 2, MALLOC_CAP_SPIRAM);          /* worst case: only newlines */
+    if (!b) return false;
+    int w = 0, lines = 0;
+    for (size_t i = 0; i < len; i++) {                                   /* LF / CR / CRLF -> CRLF */
+        if (text[i] == '\r' && i + 1 < len && text[i + 1] == '\n') continue;
+        if (text[i] == '\r' || text[i] == '\n') { b[w++] = '\r'; b[w++] = '\n'; lines++; }
+        else b[w++] = text[i];
+    }
+    if (b[w - 1] != '\n') { b[w++] = '\r'; b[w++] = '\n'; lines++; }     /* unterminated last line */
+    NT_LOCK();
+    bool ok = (s_nc_state == NC_CONNECTED && s_nc_task && !s_nc_scr);
+    if (ok) {
+        s_nc_scr_len = w; s_nc_scr_pos = 0; s_nc_scr_line = 0; s_nc_scr_lines = lines;
+        s_nc_scr_stop = false; s_nc_scr = b;
+    }
+    NT_UNLOCK();
+    if (!ok) free(b);
+    return ok;
+}
+void nocsif_nettools_nc_stop_script(void) { s_nc_scr_stop = true; }
+bool nocsif_nettools_nc_script_running(void) { return s_nc_scr != NULL; }
 
 void nocsif_nettools_nc_close(void) { s_nc_stop = true; }
 

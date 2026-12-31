@@ -31,6 +31,7 @@
 #include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "coex.h"             /* nocsif_viewer_dma_room — GPS cycle beside a web-remote viewer */
+#include "i18n.h"
 
 static const char *TAG = "gov";
 
@@ -316,7 +317,7 @@ static void gps_tick(void)
         } else if (s_place_known) {
             strcpy(where, s_had_fix ? "outside known places" : "places known " "\xC2\xB7" " no fix yet");
         } else {
-            strcpy(where, "no places learned yet");
+            strcpy(where, TRN("no places learned yet"));
         }
         if (live_other) {
             snprintf(line, sizeof line, "%s " "\xC2\xB7" " gps live", where);
@@ -453,10 +454,11 @@ static void wifi_tick(void)
         /* The web remote (companion surface on the Travel Router hotspot) streams the mirror to a phone on
          * the SoftAP while the STA is linked: the same single-radio rule applies — a dozing station stalls
          * every frame to the phone — so hold PS_NONE for it too. */
-        if (nocsif_gateway_share_active() || nocsif_wifi_companion_active()) {
+        if (nocsif_gateway_share_active() || nocsif_wifi_companion_active() || nocsif_wifi_ap_active()) {
             set_ps(WIFI_PS_NONE);
-            snprintf(line, sizeof line, nocsif_gateway_share_active() ? "linked " "\xC2\xB7" " sharing"
-                                                                      : "linked " "\xC2\xB7" " web remote");
+            snprintf(line, sizeof line, (nocsif_gateway_share_active() || nocsif_wifi_ap_active())
+                                            ? "linked " "\xC2\xB7" " sharing"
+                                            : "linked " "\xC2\xB7" " web remote");
             set_state(NOCSIF_GOV_WIFI_BUSY, "linked, sharing");
         } else {
             set_ps((holder == NULL && s_ps) ? WIFI_PS_MAX_MODEM : WIFI_PS_MIN_MODEM);
@@ -475,7 +477,7 @@ static void wifi_tick(void)
     /* Up, not linked. The companion mirror serves a phone from the watch's own AP here: no modem sleep at
      * all while it runs — a sleeping radio is the one thing a 40 KB-frame downlink to a power-saving phone
      * cannot survive (2026-09-27: AP→phone delivery died mid-frame while the uplink stayed alive). */
-    set_ps(nocsif_wifi_companion_active() ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
+    set_ps((nocsif_wifi_companion_active() || nocsif_wifi_ap_active()) ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM);
     s_unlinked_s++;
     if (holder) {
         /* Our own re-look (the scan + join kicked below, or by a retry wake) is not user activity: it

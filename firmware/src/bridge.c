@@ -49,6 +49,7 @@
 #include "mic.h"
 #include "gnss.h"
 #include "lora.h"
+#include "meshtastic.h"
 #include "nfc.h"
 #include "keydict.h"                   /* nfc a=keyadd/keyimport: grow the MIFARE Classic key dictionary */
 #include "nfc_fm11rf08s.h"                /* `nfc a=fm11` — Fudan FM11RF08S / FM11RF08 backdoor flow result */
@@ -658,6 +659,10 @@ static void cmd_test(int id, cJSON *root)
     else if (!strcmp(t, "darkside")) { nocsif_nfc_request_darkside();         reply_end(id, "\"msg\":\"NFC darkside started (parity oracle, straight at the card, no dict grind) — hold a MIFARE Classic; verdict in the log\""); }
     else if (!strcmp(t, "lora")) { nocsif_lora_request_hunt_selftest();       reply_end(id, "\"msg\":\"LoRa passive RSSI probe started — verdict in the log\""); }
     else if (!strcmp(t, "lora-reset")) { nocsif_lora_request_recover_selftest(); reply_end(id, "\"msg\":\"LoRa stuck-radio recovery self-test started — verdict in the log\""); }
+    else if (!strcmp(t, "lora-watch")) {
+        if (!nocsif_lora_request_watch_selftest()) reply_err(id, "the LoRa radio is not running: open a LoRa screen first");
+        else reply_end(id, "\"msg\":\"LoRa settling-time measurement started (about 10 s) — result in the log\"");
+    }
     else if (!strcmp(t, "gnss")) { nocsif_gnss_request_selftest();            reply_end(id, "\"msg\":\"GNSS self-test started — verdict in the log\""); }
     /* UL — MIFARE Ultralight / NTAG21x parallel path (nfc_ul). Hold a UL/NTAG tag to the front.
      *   {"c":"test","t":"ul-pwd"[,"brute":1,"start":N,"count":N]}  32-bit PWD_AUTH recovery (dict/brute)
@@ -687,7 +692,7 @@ static void cmd_test(int id, cJSON *root)
                                       (uint32_t)(us < 0 ? 0 : us), (uint32_t)(cyc < 1 ? 1 : cyc));
         reply_end(id, "\"msg\":\"UL tear-off started — hold a UL/NTAG tag; before/after page + verdict in the log\"");
     }
-    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | emurmt | emufifo | emufdt | darkside-solve | autopwn | darkside | capture | solve | magic | magic-gen3 | magic-gen4gdm | magic-super | magic-gen3-lock | ul-pwd | ul-tear | lora | lora-reset | gnss)");
+    else reply_err(id, "unknown test (tone | haptic | nfc | aat | aat2 | nfcreg | fieldmeter | tune | nested | nested-solve | emu | emurmt | emufifo | emufdt | darkside-solve | autopwn | darkside | capture | solve | magic | magic-gen3 | magic-gen4gdm | magic-super | magic-gen3-lock | ul-pwd | ul-tear | lora | lora-reset | lora-watch | gnss)");
 }
 
 /* ---- NFC read-parity surface (bridge-driven key dictionary + recovered-image export) ----------
@@ -1647,6 +1652,7 @@ static void cmd_gw(int id, cJSON *root)
  *                  block histogram (<=64 / <=256 / <=1K / <=2K / <=4K / >4K) and its four largest used blocks
  *   mem a=fails    the newest recorded failures, one "e" line each (pc = caller chain for addr2line)
  *   mem a=blocks   the int-DMA map: the 32 largest used blocks + 16 largest free holes, with addresses
+ *   mem a=psram    the same map for PSRAM (blocks of 4 KB and more) + free / lowest ever / largest free block
  *   mem a=stacks   each known task's stack start (internal / PSRAM) + high-water mark — match to a=blocks
  *   mem ext=N      live: malloc() prefers internal RAM below N bytes (boot: CONFIG_SPIRAM_MALLOC_ALWAYSINTERNAL) */
 static void cmd_mem(int id, cJSON *root)
@@ -1674,14 +1680,16 @@ static void cmd_mem(int id, cJSON *root)
         reply_end(id, extra);
         return;
     }
-    if (!strcmp(a, "blocks")) {
+    const bool psram = !strcmp(a, "psram");
+    if (psram || !strcmp(a, "blocks")) {
         /* The int-DMA MAP: the largest used blocks (who holds the pool) and the free holes, each with its
          * address — `big[4]` with names attached once matched against `mem a=stacks` / the boot log. */
         enum { MB_USED = 32, MB_FREE = 16 };
         nocsif_memdiag_blk_t *b = heap_caps_calloc(MB_USED + MB_FREE, sizeof *b, MALLOC_CAP_SPIRAM);
         if (!b) { reply_err(id, "no memory"); return; }
-        const int nu = nocsif_memdiag_blocks(NOCSIF_DMA_CAPS, true, 256, b, MB_USED);
-        const int nf = nocsif_memdiag_blocks(NOCSIF_DMA_CAPS, false, 32, b + MB_USED, MB_FREE);
+        const uint32_t caps = psram ? MALLOC_CAP_SPIRAM : NOCSIF_DMA_CAPS;
+        const int nu = nocsif_memdiag_blocks(caps, true, psram ? 4096 : 256, b, MB_USED);
+        const int nf = nocsif_memdiag_blocks(caps, false, psram ? 4096 : 32, b + MB_USED, MB_FREE);
         char js[128];
         for (int i = 0; i < nu + nf; i++) {
             const nocsif_memdiag_blk_t *e = (i < nu) ? &b[i] : &b[MB_USED + (i - nu)];
@@ -1690,8 +1698,12 @@ static void cmd_mem(int id, cJSON *root)
             out_line(js);
         }
         heap_caps_free(b);
-        char extra[64];
-        snprintf(extra, sizeof extra, "\"used_n\":%d,\"free_n\":%d", nu, nf);
+        char extra[128];
+        int o = snprintf(extra, sizeof extra, "\"used_n\":%d,\"free_n\":%d", nu, nf);
+        if (psram) snprintf(extra + o, sizeof extra - (size_t)o, ",\"ps_free\":%u,\"ps_min\":%u,\"ps_lg\":%u",
+                            (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                            (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_SPIRAM),
+                            (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM));
         reply_end(id, extra);
         return;
     }
@@ -2315,14 +2327,61 @@ static void cmd_lte(int id, cJSON *root)
     reply_end(id, extra);
 }
 
-/* ---- LoRa Signal Alerts counters (ui.c lora_alert_tick; RAM only, fixed size, never logged) ------------
- *   lal           time per state (listening / each stand-down reason), sweeps + pace, catches vs alerts,
- *                 strongest in-window reading, and the pre-fix rule run in shadow on the same sweeps
- *   lal a=reset   zero the counters (applied at the watch's next 0.5 s tick) */
+/* ---- LoRa Signal Alerts (apps/sigalert.c; counters in RAM only) ------------------------------------------
+ *   lal [w=N]                                        all of it, or one watch in detail
+ *   lal a=en|saver v=0|1                             the switches
+ *   lal a=add lo=KHZ [hi=KHZ] [thr=DBM] [name=..]    a new watch       a=on w=N v=0|1    a=del w=N
+ *   lal a=reset                                      zero the counters
+ *   lal a=settle v=MS                                how long the receiver settles after a hop (RAM only)
+ * A change is made by the UI's next 0.5 s tick; the reply still shows the state before it. */
 static void cmd_lal(int id, cJSON *root)
 {
     char extra[BR_OUT_MAX - 40];
-    nocsif_ui_lal_json(extra, sizeof extra, !strcmp(jstr(root, "a", ""), "reset"));
+    const char *a = jstr(root, "a", "");
+    const int   lo = jint(root, "lo", 0);
+    if (!strcmp(a, "settle")) (void)nocsif_lora_watch_settle_ms(jint(root, "v", 0));
+    else if (a[0] && !nocsif_ui_lal_cmd(a, jint(root, "w", -1), lo, jint(root, "hi", lo), jint(root, "thr", -75), jint(root, "v", 1), jstr(root, "name", ""))) {
+        reply_err(id, "the change before is still waiting"); return;
+    }
+    nocsif_ui_lal_json(extra, sizeof extra, a[0] ? -1 : jint(root, "w", -1));
+    reply_end(id, extra);
+}
+
+/* ---- Meshtastic (apps/mesh.c, meshtastic.c) ---------------------------------------------------------------
+ *   mesh                                             state and counters
+ *   mesh a=set [on=] [preset=0..8] [hops=] [dbm=] [alert=] [pname=.. pkey=.. | words=..]
+ *   mesh a=send text=.. [chan=0|1]                   0 = the public channel (anybody can read it), 1 = the private one
+ *   mesh a=msgs [i=N]                                one message, 0 = the newest */
+static void cmd_mesh(int id, cJSON *root)
+{
+    char extra[BR_OUT_MAX - 40];
+    const char *a = jstr(root, "a", "");
+    if (!strcmp(a, "set")) {
+        const char *pname = jstr(root, "pname", NULL), *words = jstr(root, "words", "");
+        char key[48];
+        snprintf(key, sizeof key, "%s", jstr(root, "pkey", ""));
+        if (words[0]) nocsif_mt_key_from_words(words, key);
+        if (!nocsif_ui_mesh_cmd(jint(root, "on", INT32_MIN), jint(root, "preset", INT32_MIN), jint(root, "hops", INT32_MIN),
+                                jint(root, "dbm", INT32_MIN), jint(root, "alert", INT32_MIN), pname, key)) {
+            reply_err(id, "the change before is still waiting"); return;
+        }
+    } else if (!strcmp(a, "send")) {
+        const uint32_t seq = nocsif_mt_send(jstr(root, "text", ""), jint(root, "chan", 1), esp_timer_get_time());
+        if (!seq) { reply_err(id, "not taken: no text, no such channel, or too many are waiting"); return; }
+        snprintf(extra, sizeof extra, "\"seq\":%u", (unsigned)seq);
+        reply_end(id, extra); return;
+    } else if (!strcmp(a, "msgs")) {
+        nocsif_mt_msg_t m;
+        if (!nocsif_mt_msg_get(jint(root, "i", 0), &m)) { reply_err(id, "no such message"); return; }
+        char who[64], text[NOCSIF_MT_TEXT_MAX * 2 + 2];
+        json_escape(m.who, who, sizeof who);
+        json_escape(m.text, text, sizeof text);
+        snprintf(extra, sizeof extra, "\"seq\":%u,\"from\":\"%08lx\",\"who\":\"%s\",\"chan\":%d,\"state\":\"%s\",\"dbm\":%d,\"hops\":%d,\"ago_s\":%d,\"text\":\"%s\"",
+                 (unsigned)m.seq, (unsigned long)m.from, who, m.chan, nocsif_mt_state_str(m.state), m.rssi, m.hops,
+                 (int)((esp_timer_get_time() - m.us) / 1000000), text);
+        reply_end(id, extra); return;
+    } else if (a[0]) { reply_err(id, "unknown action (set | send | msgs)"); return; }
+    nocsif_ui_mesh_json(extra, sizeof extra);
     reply_end(id, extra);
 }
 
@@ -2421,6 +2480,28 @@ static void cmd_nfc_hardnested(int id, cJSON *root)
 }
 
 /* ---- dispatch --------------------------------------------------------------------------------- */
+/* {"c":"mic"} — recorder / capture status. "ratio":8|16 picks the PDM down-sampling ratio (until reboot);
+ * "rec":"/sd/...wav" [,"ms":4000] [,"raw":1] starts a take that stops itself (raw = no loudness pass). */
+static void cmd_mic(int id, cJSON *root)
+{
+    const int ratio = jint(root, "ratio", 0), ms = jint(root, "ms", 4000);
+    const char *p = jstr(root, "rec", "");
+    if (ratio != 0 && ratio != 8 && ratio != 16) { reply_err(id, "ratio: 8 or 16"); return; }
+    if (p[0] && (!nocsif_sdfs_path_ok(p, false) || ms < 100 || ms > NOCSIF_MIC_REC_MAX_SECS * 1000)) { reply_err(id, "bad path / ms"); return; }
+    if ((ratio || p[0]) && nocsif_mic_recording()) { reply_err(id, "already recording"); return; }
+    if (ratio) nocsif_mic_bench_ratio(ratio);
+    if (p[0]) {
+        nocsif_mic_init();
+        nocsif_mic_bench_record(p, (uint32_t)ms, jint(root, "raw", 0) != 0);
+    }
+    static const char *const k_rec[] = { "idle", "recording", "saving", "done", "error" };
+    char extra[160];
+    snprintf(extra, sizeof extra, "\"rec\":\"%s\",\"secs\":%u,\"err\":%d,\"ratio\":%d,\"dropped\":%u",
+             k_rec[nocsif_mic_record_state()], (unsigned)nocsif_mic_record_secs(), (int)nocsif_mic_rec_error(),
+             nocsif_mic_pdm_ratio(), (unsigned)nocsif_mic_overflows());
+    reply_end(id, extra);
+}
+
 static void handle_line(const char *line)
 {
     if (line[0] != '{') return;                     /* not JSON for us — probably a stray terminal keystroke */
@@ -2466,10 +2547,12 @@ static void handle_line(const char *line)
     else if (!strcmp(c, "wifi"))         cmd_wifi(id, root);
     else if (!strcmp(c, "link"))         cmd_link(id, root);
     else if (!strcmp(c, "home"))         cmd_home(id, root);
+    else if (!strcmp(c, "mic"))          cmd_mic(id, root);
     else if (!strcmp(c, "ble"))          cmd_ble(id);
     else if (!strcmp(c, "tr"))           cmd_tr(id, root);
     else if (!strcmp(c, "lte"))          cmd_lte(id, root);
     else if (!strcmp(c, "lal"))          cmd_lal(id, root);
+    else if (!strcmp(c, "mesh"))         cmd_mesh(id, root);
     else if (!strcmp(c, "reboot"))       { xfer_close_all(); reply_end(id, "\"msg\":\"rebooting\""); vTaskDelay(pdMS_TO_TICKS(300));
                                            if (!on_lvgl(reboot_async, NULL)) reply_err(id, "UI busy"); }
     else if (!strcmp(c, "nfc.hardnested")) cmd_nfc_hardnested(id, root);

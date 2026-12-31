@@ -1,7 +1,7 @@
 /*******************************************************************************
  * Size: 30 px
  * Bpp: 4
- * Opts: --font static/Fraunces-Disp144.ttf --size 30 --bpp 4 --format lvgl --no-compress -r 0x20 -r 0x41-0x5A --lv-font-name nocsif_serif_30 -o out/nocsif_serif_30.c
+ * Opts: --size 30 --bpp 4 --format lvgl --no-compress --font .fontwork/Fraunces-Disp144.ttf -r 0x41-0x5A -r 0x20 --lv-font-name nocsif_serif_30 -o nocsif_serif_30.c
  ******************************************************************************/
 
 #include "lvgl.h"

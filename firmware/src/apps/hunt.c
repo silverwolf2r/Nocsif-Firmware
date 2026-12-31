@@ -13,6 +13,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "apps/apps.h"
 #include "apps/hunt_lte.h"
 #include "apps/lte_ui.h"
@@ -28,6 +29,7 @@
 #include "lora.h"
 #include "gnss.h"
 #include "ble.h"
+#include "ble_labels.h"
 #include "imu.h"
 #include "audio.h"
 #include "lvgl.h"
@@ -305,7 +307,7 @@ static hunt_t *s_h;   /* NULL while Signal Hunt is closed */
 
 static bool hunt_is_ble(void) { return !s_h->wifi && !s_h->lora && !s_h->lte; }
 static bool hunt_lte_tgt(bool phone) { return s_h->lte && s_h->le.on && s_h->le.phone == phone; }
-static const char *hunt_radio_name(void) { return s_h->lte ? "LTE" : s_h->lora ? "LoRa" : s_h->wifi ? "WiFi" : "BLE"; }
+static const char *hunt_radio_name(void) { return s_h->lte ? TR("LTE") : s_h->lora ? TR("LoRa") : s_h->wifi ? TR("WiFi") : TR("BLE"); }
 
 static int hunt_binbuf_median(const hunt_binbuf_t *b)   /* b->n >= 1 */
 {
@@ -769,45 +771,45 @@ static void hunt_lora_target_reset(void)
 /* Sub-GHz profile of a frequency f (MHz) whose survey-measured width is span_khz (0 = unknown). */
 static hunt_profile_t hunt_profile_lora(float f, float span)
 {
-    hunt_profile_t p = { HUNT_SHADOW_WEAK, HUNT_KIND_HANDHELD, 0.5f, 1.0f, true, "sub-GHz", 0, false };
+    hunt_profile_t p = { HUNT_SHADOW_WEAK, HUNT_KIND_HANDHELD, 0.5f, 1.0f, true, TRN("sub-GHz"), 0, false };
     float lambda = 300.0f / (f > 1.0f ? f : 1.0f);              /* metres */
     p.spacing_m = lambda > 0.5f ? lambda : 0.5f;
     p.bursty = true;              /* sub-GHz is look-measured (see the LoRa looks block) */
     /* US band plan (+ the EU 868 LoRa / SRD sub-bands). First match wins. */
     static const struct { float lo, hi; uint8_t kind; const char *band; } k_bands[] = {
-        { 162.40f, 162.56f, HUNT_KIND_TOWER,    "weather radio" },
-        { 150.0f,  174.0f,  HUNT_KIND_HANDHELD, "VHF land-mobile" },
-        { 174.0f,  216.0f,  HUNT_KIND_TOWER,    "VHF TV" },
-        { 216.0f,  225.0f,  HUNT_KIND_HANDHELD, "VHF 220" },
-        { 300.0f,  320.0f,  HUNT_KIND_ISM,      "remotes / TPMS" },
-        { 389.5f,  390.5f,  HUNT_KIND_ISM,      "remotes 390" },
-        { 225.0f,  380.0f,  HUNT_KIND_AERO,     "aviation" },
-        { 380.0f,  400.0f,  HUNT_KIND_HANDHELD, "UHF trunked" },
-        { 406.0f,  406.1f,  HUNT_KIND_BEACON,   "406 beacon" },
-        { 400.0f,  406.0f,  HUNT_KIND_HANDHELD, "radiosonde" },
-        { 433.05f, 434.79f, HUNT_KIND_ISM,      "433 ISM" },
-        { 406.1f,  450.0f,  HUNT_KIND_HANDHELD, "UHF / 70 cm" },
-        { 450.0f,  470.0f,  HUNT_KIND_HANDHELD, "UHF land-mobile" },
-        { 470.0f,  608.0f,  HUNT_KIND_TOWER,    "UHF TV" },
-        { 608.0f,  617.0f,  HUNT_KIND_LOCAL,    "telemetry / mics" },
-        { 617.0f,  652.0f,  HUNT_KIND_TOWER,    "600 cell down" },
-        { 652.0f,  663.0f,  HUNT_KIND_LOCAL,    "wireless mics" },
-        { 663.0f,  716.0f,  HUNT_KIND_PHONE,    "cell uplink" },
-        { 716.0f,  777.0f,  HUNT_KIND_TOWER,    "700 cell down" },
-        { 777.0f,  798.0f,  HUNT_KIND_PHONE,    "cell uplink" },
-        { 798.0f,  824.0f,  HUNT_KIND_HANDHELD, "800 trunked" },
-        { 824.0f,  849.0f,  HUNT_KIND_PHONE,    "850 cell uplink" },
-        { 849.0f,  851.0f,  HUNT_KIND_AERO,     "air-ground" },
-        { 867.0f,  868.6f,  HUNT_KIND_ISM,      "868 ISM" },
-        { 869.4f,  869.65f, HUNT_KIND_ISM,      "868 ISM" },
-        { 851.0f,  869.0f,  HUNT_KIND_TOWER,    "800 trunked base" },
-        { 869.0f,  894.0f,  HUNT_KIND_TOWER,    "850 cell down" },
-        { 894.0f,  896.0f,  HUNT_KIND_AERO,     "air-ground" },
-        { 896.0f,  901.0f,  HUNT_KIND_PHONE,    "900 broadband up" },
-        { 901.0f,  902.0f,  HUNT_KIND_HANDHELD, "narrowband PCS" },
-        { 902.0f,  928.0f,  HUNT_KIND_ISM,      "915 ISM" },
-        { 928.0f,  935.0f,  HUNT_KIND_TOWER,    "paging" },
-        { 935.0f,  960.1f,  HUNT_KIND_TOWER,    "900 down / links" },
+        { 162.40f, 162.56f, HUNT_KIND_TOWER,    TRN("weather radio") },
+        { 150.0f,  174.0f,  HUNT_KIND_HANDHELD, TRN("VHF land-mobile") },
+        { 174.0f,  216.0f,  HUNT_KIND_TOWER,    TRN("VHF TV") },
+        { 216.0f,  225.0f,  HUNT_KIND_HANDHELD, TRN("VHF 220") },
+        { 300.0f,  320.0f,  HUNT_KIND_ISM,      TRN("remotes / TPMS") },
+        { 389.5f,  390.5f,  HUNT_KIND_ISM,      TRN("remotes 390") },
+        { 225.0f,  380.0f,  HUNT_KIND_AERO,     TRN("aviation") },
+        { 380.0f,  400.0f,  HUNT_KIND_HANDHELD, TRN("UHF trunked") },
+        { 406.0f,  406.1f,  HUNT_KIND_BEACON,   TRN("406 beacon") },
+        { 400.0f,  406.0f,  HUNT_KIND_HANDHELD, TRN("radiosonde") },
+        { 433.05f, 434.79f, HUNT_KIND_ISM,      TRN("433 ISM") },
+        { 406.1f,  450.0f,  HUNT_KIND_HANDHELD, TRN("UHF / 70 cm") },
+        { 450.0f,  470.0f,  HUNT_KIND_HANDHELD, TRN("UHF land-mobile") },
+        { 470.0f,  608.0f,  HUNT_KIND_TOWER,    TRN("UHF TV") },
+        { 608.0f,  617.0f,  HUNT_KIND_LOCAL,    TRN("telemetry / mics") },
+        { 617.0f,  652.0f,  HUNT_KIND_TOWER,    TRN("600 cell down") },
+        { 652.0f,  663.0f,  HUNT_KIND_LOCAL,    TRN("wireless mics") },
+        { 663.0f,  716.0f,  HUNT_KIND_PHONE,    TRN("cell uplink") },
+        { 716.0f,  777.0f,  HUNT_KIND_TOWER,    TRN("700 cell down") },
+        { 777.0f,  798.0f,  HUNT_KIND_PHONE,    TRN("cell uplink") },
+        { 798.0f,  824.0f,  HUNT_KIND_HANDHELD, TRN("800 trunked") },
+        { 824.0f,  849.0f,  HUNT_KIND_PHONE,    TRN("850 cell uplink") },
+        { 849.0f,  851.0f,  HUNT_KIND_AERO,     TRN("air-ground") },
+        { 867.0f,  868.6f,  HUNT_KIND_ISM,      TRN("868 ISM") },
+        { 869.4f,  869.65f, HUNT_KIND_ISM,      TRN("868 ISM") },
+        { 851.0f,  869.0f,  HUNT_KIND_TOWER,    TRN("800 trunked base") },
+        { 869.0f,  894.0f,  HUNT_KIND_TOWER,    TRN("850 cell down") },
+        { 894.0f,  896.0f,  HUNT_KIND_AERO,     TRN("air-ground") },
+        { 896.0f,  901.0f,  HUNT_KIND_PHONE,    TRN("900 broadband up") },
+        { 901.0f,  902.0f,  HUNT_KIND_HANDHELD, TRN("narrowband PCS") },
+        { 902.0f,  928.0f,  HUNT_KIND_ISM,      TRN("915 ISM") },
+        { 928.0f,  935.0f,  HUNT_KIND_TOWER,    TRN("paging") },
+        { 935.0f,  960.1f,  HUNT_KIND_TOWER,    TRN("900 down / links") },
     };
     for (unsigned i = 0; i < sizeof k_bands / sizeof k_bands[0]; i++)
         if (f >= k_bands[i].lo && f < k_bands[i].hi) { p.kind = (hunt_kind_t)k_bands[i].kind; p.band = k_bands[i].band; break; }
@@ -815,9 +817,9 @@ static hunt_profile_t hunt_profile_lora(float f, float span)
      * signal <= 1 MHz wide inside a broadcast / cell band is not the tower (TV / LTE are 5-20 MHz) - it is local
      * equipment (a mic, telemetry); a >= 3 MHz one in a land-mobile band is broadband, i.e. a fixed site. */
     if (span > 0.0f && span <= 1000.0f && (p.kind == HUNT_KIND_TOWER || p.kind == HUNT_KIND_PHONE))
-        { p.kind = HUNT_KIND_LOCAL; p.band = "narrow, local"; }
+        { p.kind = HUNT_KIND_LOCAL; p.band = TR("narrow, local"); }
     else if (span >= 3000.0f && (p.kind == HUNT_KIND_HANDHELD || p.kind == HUNT_KIND_LOCAL))
-        { p.kind = HUNT_KIND_TOWER; p.band = "wideband site"; }
+        { p.kind = HUNT_KIND_TOWER; p.band = TR("wideband site"); }
     /* Spin weight (needle blend vs the walking gradient) from the sims: body shadow ~10 dB at 915 (a spin beats a
      * walk), ~6 dB at 433 (on par - better with the watch held to the chest), ~3 dB at VHF (chest hold or walk). A
      * tower's spin is local multipath, not its bearing: 0. A shared handset channel: weak. */
@@ -1376,21 +1378,21 @@ static float hunt_fade_of(bool heard, uint32_t age_ms)
 static const char *hunt_lora_coach(const hunt_profile_t *p, int seen_cnt, bool calibrated)
 {
     switch (p->kind) {
-    case HUNT_KIND_AERO:  return "aviation band " NOCSIF_DOT " mostly aircraft";
-    case HUNT_KIND_TOWER: return s_h->grad_have ? NULL : "fixed site, km away " NOCSIF_DOT " drive, watch %";
-    case HUNT_KIND_PHONE: return (s_h->walking || s_h->track) ? NULL : "shared phone channel " NOCSIF_DOT " walk, watch %";
+    case HUNT_KIND_AERO:  return TR("aviation band " NOCSIF_DOT " mostly aircraft");
+    case HUNT_KIND_TOWER: return s_h->grad_have ? NULL : TR("fixed site, km away " NOCSIF_DOT " drive, watch %");
+    case HUNT_KIND_PHONE: return (s_h->walking || s_h->track) ? NULL : TR("shared phone channel " NOCSIF_DOT " walk, watch %");
     default: break;
     }
     if (s_h->track || s_h->walking || (s_h->grad_have && s_h->grad_1d)) return NULL;
     if (seen_cnt < HUNT_CALIB_BINS) {
-        if (p->kind == HUNT_KIND_BEACON) return "a burst a minute " NOCSIF_DOT " turn very slowly";
+        if (p->kind == HUNT_KIND_BEACON) return TR("a burst a minute " NOCSIF_DOT " turn very slowly");
         bool slow = s_h->burst_gap_ms >= 2000;
-        if (p->chest) return slow ? "watch to chest " NOCSIF_DOT " turn slowly, ~40 s"
-                                  : "watch to your chest " NOCSIF_DOT " turn slowly";
-        return slow ? "bursty " NOCSIF_DOT " turn slowly, ~30 s a turn" : NULL;
+        if (p->chest) return slow ? TR("watch to chest " NOCSIF_DOT " turn slowly, ~40 s")
+                                  : TR("watch to your chest " NOCSIF_DOT " turn slowly");
+        return slow ? TR("bursty " NOCSIF_DOT " turn slowly, ~30 s a turn") : NULL;
     }
     /* mapped, but no real lobe (first harmonic < 3 dB: fading alone fits ~2) - walk and let the % lead */
-    if (calibrated && s_h->fit_amp >= 0.0f && s_h->fit_amp < 3.0f) return "no clear direction " NOCSIF_DOT " walk, watch %";
+    if (calibrated && s_h->fit_amp >= 0.0f && s_h->fit_amp < 3.0f) return TR("no clear direction " NOCSIF_DOT " walk, watch %");
     return NULL;
 }
 
@@ -1506,32 +1508,32 @@ static void hunt_dial_paint(int prox, bool heard, uint32_t age_ms)
         nocsif_imu_state_t ist = nocsif_imu_state();
         hunt_profile_t prof = hunt_profile();
         const char *lc = s_h->lora ? hunt_lora_coach(&prof, seen_cnt, calibrated) : NULL;
-        const char *bt = (ist == NOCSIF_IMU_BOOTING) ? "motion sensor starting\xE2\x80\xA6"
-                       : (ist != NOCSIF_IMU_ONLINE)   ? "motion sensor offline"
-                       : s_h->quiet                   ? "go back to where it was strongest"
+        const char *bt = (ist == NOCSIF_IMU_BOOTING) ? TR("motion sensor starting\xE2\x80\xA6")
+                       : (ist != NOCSIF_IMU_ONLINE)   ? TR("motion sensor offline")
+                       : s_h->quiet                   ? TR("go back to where it was strongest")
                        : (s_h->lora && !s_h->sig_ok)  ? (nocsif_lora_hunting()
-                                                          ? "listening " NOCSIF_DOT " no transmission yet"
-                                                          : "LoRa engine unavailable " NOCSIF_DOT " retrying")
+                                                          ? TR("listening " NOCSIF_DOT " no transmission yet")
+                                                          : TR("LoRa engine unavailable " NOCSIF_DOT " retrying"))
                        : (s_h->lte && !heard)         ? hunt_lte_waits(&s_h->le, true)
-                       : !have_hd                     ? "heading settling\xE2\x80\xA6"
-                       : (s_h->wifi && !heard && s_h->wh_kind != WH_AP) ? "waiting for the device to transmit"   /* clients send only when active (P4); no U+2026: not in the fonts */
-                       : (!s_h->lora && !heard)       ? "waiting for the signal\xE2\x80\xA6"   /* BLE/WiFi: honest when no packet yet (P4) */
-                       : (fade > 0.0f)                ? "signal quiet " NOCSIF_DOT " last bearing shown"   /* hold-and-fade: spinning adds nothing now */
+                       : !have_hd                     ? TR("heading settling\xE2\x80\xA6")
+                       : (s_h->wifi && !heard && s_h->wh_kind != WH_AP) ? TR("waiting for the device to transmit")   /* clients send only when active (P4); no U+2026: not in the fonts */
+                       : (!s_h->lora && !heard)       ? TR("waiting for the signal\xE2\x80\xA6")   /* BLE/WiFi: honest when no packet yet (P4) */
+                       : (fade > 0.0f)                ? TR("signal quiet " NOCSIF_DOT " last bearing shown")   /* hold-and-fade: spinning adds nothing now */
                        /* coaching: the cheapest next thing that resolves the bearing, at THIS frequency */
                        : lc                           ? lc                   /* LoRa: per signal class (hunt_lora_coach) */
-                       : s_h->track                   ? "zig-zag to resolve"
-                       : (s_h->grad_have && s_h->grad_1d) ? "turn once to resolve"
-                       : s_h->walking                 ? "walking " NOCSIF_DOT " map refreshing"
+                       : s_h->track                   ? TR("zig-zag to resolve")
+                       : (s_h->grad_have && s_h->grad_1d) ? TR("turn once to resolve")
+                       : s_h->walking                 ? TR("walking " NOCSIF_DOT " map refreshing")
                        /* a quiet WiFi client / probe (>= 0.5 s between packets) lands too few readings in a brisk
                         * 8 s turn to fill 12 sectors; a slow turn fixes it (sim: 61% -> 82% within 30 deg) */
                        : (s_h->wifi && s_h->wh_kind != WH_AP && s_h->wh_gap_ms >= 500 && seen_cnt < HUNT_CALIB_BINS)
-                                                      ? "quiet device " NOCSIF_DOT " turn slowly, ~20 s a turn"
+                                                      ? TR("quiet device " NOCSIF_DOT " turn slowly, ~20 s a turn")
                        : (hunt_lte_tgt(true) && s_h->le.gap_ms >= 500 && seen_cnt < HUNT_CALIB_BINS)
-                                                      ? "it sends now and then " NOCSIF_DOT " turn slowly"
-                       : seen_cnt == 0                ? (prof.shadow == HUNT_SHADOW_STRONG ? "spin once to set the bearing"
-                                                         : prof.shadow == HUNT_SHADOW_WEAK ? "spin once, then walk"
-                                                         : "walk or drive " NOCSIF_DOT " spinning won't help here")
-                       :                                 "walk a little, or keep turning";
+                                                      ? TR("it sends now and then " NOCSIF_DOT " turn slowly")
+                       : seen_cnt == 0                ? (prof.shadow == HUNT_SHADOW_STRONG ? TR("spin once to set the bearing")
+                                                         : prof.shadow == HUNT_SHADOW_WEAK ? TR("spin once, then walk")
+                                                         : TR("walk or drive " NOCSIF_DOT " spinning won't help here"))
+                       :                                 TR("walk a little, or keep turning");
         nocsif_app_label_set(s_h->bearing, bt);
     }
 }
@@ -1570,7 +1572,7 @@ static void wifi_hunt_pin(uint8_t kind, int idx)
         nocsif_wifi_mon_sta_t st;
         if (idx >= nocsif_wifi_mon_sta_count() || !nocsif_wifi_mon_sta_get(idx, &st)) return;
         memcpy(s_h->wh_bssid, st.mac, 6);
-        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s %02X:%02X:%02X", st.vendor[0] ? st.vendor : "Client",
+        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s %02X:%02X:%02X", st.vendor[0] ? st.vendor : TR("Client"),
                  st.mac[3], st.mac[4], st.mac[5]);
         ch = st.channel;
         /* Lock to its AP's HOME channel (from the beacon's DS-parameter IE) when that AP is known. st.channel
@@ -1587,14 +1589,14 @@ static void wifi_hunt_pin(uint8_t kind, int idx)
         nocsif_wifi_mon_probe_t pr;
         if (idx >= nocsif_wifi_mon_probe_count() || !nocsif_wifi_mon_probe_get(idx, &pr)) return;
         memcpy(s_h->wh_bssid, pr.mac, 6);
-        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s %02X:%02X:%02X", pr.vendor[0] ? pr.vendor : "Probe",
+        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s %02X:%02X:%02X", pr.vendor[0] ? pr.vendor : TR("Probe"),
                  pr.mac[3], pr.mac[4], pr.mac[5]);
         ch = pr.channel;
     } else {
         nocsif_wifi_mon_ap_t ap;
         if (idx >= nocsif_wifi_mon_ap_count() || !nocsif_wifi_mon_ap_get(idx, &ap)) return;
         memcpy(s_h->wh_bssid, ap.bssid, 6);
-        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s", ap.ssid[0] ? ap.ssid : "(hidden)");
+        snprintf(s_h->wh_name, sizeof s_h->wh_name, "%s", ap.ssid[0] ? ap.ssid : TR("(hidden)"));
         ch = ap.channel;
     }
     s_h->wh_kind   = kind;
@@ -1623,7 +1625,7 @@ static void hunt_freeze_set(bool on)
 {
     s_h->frozen = on;
     if (s_h->freeze_lbl) {
-        lv_label_set_text(s_h->freeze_lbl, on ? "on" : "off");
+        lv_label_set_text(s_h->freeze_lbl, on ? TR("on") : TR("off"));
         lv_obj_set_style_text_color(s_h->freeze_lbl, on ? nocsif_accent() : NOCSIF_STEEL, 0);
     }
 }
@@ -1673,7 +1675,7 @@ static void ble_hunt_row_cb(lv_event_t *e)
     nocsif_ble_dev_t d;
     if (idx < nocsif_ble_dev_count() && nocsif_ble_dev_get(idx, &d)) {
         char addr[20];
-        const char *label = d.name;
+        const char *label = TR(nocsif_ble_dev_display(&d));
         if (!label[0]) {
             snprintf(addr, sizeof addr, "%02x:%02x:%02x:%02x:%02x:%02x",
                      d.addr[5], d.addr[4], d.addr[3], d.addr[2], d.addr[1], d.addr[0]);
@@ -1717,13 +1719,13 @@ static void ble_hunt_row_longpress_cb(lv_event_t *e)
         uint8_t mac[6]; char nm[40] = "";
         if (kind == WH_AP) {
             nocsif_wifi_mon_ap_t ap; if (!nocsif_wifi_mon_ap_get(idx, &ap)) return;
-            memcpy(mac, ap.bssid, 6); snprintf(nm, sizeof nm, "%s", ap.ssid[0] ? ap.ssid : "(hidden)");
+            memcpy(mac, ap.bssid, 6); snprintf(nm, sizeof nm, "%s", ap.ssid[0] ? ap.ssid : TR("(hidden)"));
         } else if (kind == WH_STA) {
             nocsif_wifi_mon_sta_t st; if (!nocsif_wifi_mon_sta_get(idx, &st)) return;
-            memcpy(mac, st.mac, 6); snprintf(nm, sizeof nm, "%s", st.vendor[0] ? st.vendor : "Client");
+            memcpy(mac, st.mac, 6); snprintf(nm, sizeof nm, "%s", st.vendor[0] ? st.vendor : TR("Client"));
         } else {
             nocsif_wifi_mon_probe_t pr; if (!nocsif_wifi_mon_probe_get(idx, &pr)) return;
-            memcpy(mac, pr.mac, 6); snprintf(nm, sizeof nm, "%s", pr.vendor[0] ? pr.vendor : "Probe");
+            memcpy(mac, pr.mac, 6); snprintf(nm, sizeof nm, "%s", pr.vendor[0] ? pr.vendor : TR("Probe"));
         }
         nocsif_app_wifi_devinfo_open(kind, mac, nm);
         return;
@@ -1837,7 +1839,7 @@ static void ble_hunt_audio_cb(lv_event_t *e)
     s_h->audio_on = !s_h->audio_on;
     nocsif_settings_set_i32("hunt_audio", s_h->audio_on ? 1 : 0);
     if (s_h->audio_lbl) {
-        lv_label_set_text(s_h->audio_lbl, s_h->audio_on ? "audio on" : "audio off");
+        lv_label_set_text(s_h->audio_lbl, s_h->audio_on ? TR("audio on") : TR("audio off"));
         lv_obj_set_style_text_color(s_h->audio_lbl, s_h->audio_on ? nocsif_accent() : NOCSIF_STEEL, 0);
     }
     s_h->beep_phase = 0.0f;
@@ -1926,22 +1928,22 @@ static void wifi_hunt_row_fill(live_row_t *r, uint8_t kind, int idx)
     if (kind == WH_AP) {
         nocsif_wifi_mon_ap_t ap;
         if (!nocsif_wifi_mon_ap_get(idx, &ap)) { lv_obj_add_flag(r->row, LV_OBJ_FLAG_HIDDEN); return; }
-        snprintf(nm, sizeof nm, "%s", ap.ssid[0] ? ap.ssid : "(hidden)");
-        snprintf(mt, sizeof mt, "AP " NOCSIF_DOT " ch %d " NOCSIF_DOT " %s%s%s", ap.channel,
-                 nocsif_wifi_sec_str(ap.security), ap.vendor[0] ? " " NOCSIF_DOT " " : "", ap.vendor);
+        snprintf(nm, sizeof nm, "%s", ap.ssid[0] ? ap.ssid : TR("(hidden)"));
+        snprintf(mt, sizeof mt, TR("AP " NOCSIF_DOT " ch %d " NOCSIF_DOT " %s%s%s"), ap.channel,
+                 TR(nocsif_wifi_sec_str(ap.security)), ap.vendor[0] ? " " NOCSIF_DOT " " : "", ap.vendor);
         rssi = ap.rssi;
     } else if (kind == WH_STA) {
         nocsif_wifi_mon_sta_t st;
         if (!nocsif_wifi_mon_sta_get(idx, &st)) { lv_obj_add_flag(r->row, LV_OBJ_FLAG_HIDDEN); return; }
-        snprintf(nm, sizeof nm, "%s %02X:%02X", st.vendor[0] ? st.vendor : "Client", st.mac[4], st.mac[5]);
-        if (st.ssid[0]) snprintf(mt, sizeof mt, "Client " NOCSIF_DOT " on %s " NOCSIF_DOT " ch %d", st.ssid, st.channel);
-        else            snprintf(mt, sizeof mt, "Client " NOCSIF_DOT " ch %d", st.channel);
+        snprintf(nm, sizeof nm, "%s %02X:%02X", st.vendor[0] ? st.vendor : TR("Client"), st.mac[4], st.mac[5]);
+        if (st.ssid[0]) snprintf(mt, sizeof mt, TR("Client " NOCSIF_DOT " on %s " NOCSIF_DOT " ch %d"), st.ssid, st.channel);
+        else            snprintf(mt, sizeof mt, TR("Client " NOCSIF_DOT " ch %d"), st.channel);
         rssi = st.rssi;
     } else {
         nocsif_wifi_mon_probe_t pr;
         if (!nocsif_wifi_mon_probe_get(idx, &pr)) { lv_obj_add_flag(r->row, LV_OBJ_FLAG_HIDDEN); return; }
-        snprintf(nm, sizeof nm, "%s %02X:%02X", pr.vendor[0] ? pr.vendor : "Probe", pr.mac[4], pr.mac[5]);
-        snprintf(mt, sizeof mt, "Probe " NOCSIF_DOT " wants %s", pr.ssid[0] ? pr.ssid : "(broadcast)");
+        snprintf(nm, sizeof nm, "%s %02X:%02X", pr.vendor[0] ? pr.vendor : TR("Probe"), pr.mac[4], pr.mac[5]);
+        snprintf(mt, sizeof mt, TR("Probe " NOCSIF_DOT " wants %s"), pr.ssid[0] ? pr.ssid : TR("(broadcast)"));
         rssi = pr.rssi;
     }
     nocsif_app_label_set(r->name, nm);
@@ -1981,11 +1983,11 @@ static void hunt_order_build(int n, const nocsif_lora_survey_t *sv)
 static const char *hunt_target_str(void)
 {
     if (s_h->lora) {
-        snprintf(s_h->tgt_str, sizeof s_h->tgt_str, "%.2f MHz", (double)s_h->lora_mhz);
+        snprintf(s_h->tgt_str, sizeof s_h->tgt_str, TR("%.2f MHz"), (double)s_h->lora_mhz);
         return s_h->tgt_str;
     }
     if (s_h->lte)  return s_h->le.name;
-    if (s_h->wifi) return s_h->wh_active ? s_h->wh_name : "no target";
+    if (s_h->wifi) return s_h->wh_active ? s_h->wh_name : TR("no target");
     return nocsif_ble_hunt_target_str();
 }
 
@@ -2047,7 +2049,7 @@ static void hunt_lora_row_fill(live_row_t *r, float mhz, const char *sub, int rs
 {
     if (!r->row) return;
     char nm[24];
-    snprintf(nm, sizeof nm, "%.2f MHz", (double)mhz);
+    snprintf(nm, sizeof nm, TR("%.2f MHz"), (double)mhz);
     lv_label_set_text(r->name, nm);
     lv_label_set_text(r->meta, sub);
     nocsif_app_live_row_bars(r, (int8_t)rssi);
@@ -2311,13 +2313,13 @@ static void ble_hunt_fast_tick(lv_timer_t *t)
     if (s_h->note) {
         if (s_h->hd_have) {
             char nb[56];
-            snprintf(nb, sizeof nb, "heading %d\xC2\xB0 " NOCSIF_DOT " relative, no compass",
+            snprintf(nb, sizeof nb, TR("heading %d\xC2\xB0 " NOCSIF_DOT " relative, no compass"),
                      (int)lroundf(s_h->hd_smooth));
             nocsif_app_label_set(s_h->note, nb);
         } else if (nocsif_imu_online()) {
-            nocsif_app_label_set(s_h->note, "heading " NOCSIF_DOT " settling\xE2\x80\xA6 (rotate to test)");
+            nocsif_app_label_set(s_h->note, TR("heading " NOCSIF_DOT " settling\xE2\x80\xA6 (rotate to test)"));
         } else {
-            nocsif_app_label_set(s_h->note, "heading " NOCSIF_DOT " motion sensor offline");
+            nocsif_app_label_set(s_h->note, TR("heading " NOCSIF_DOT " motion sensor offline"));
         }
     }
 
@@ -2546,18 +2548,18 @@ static void ble_hunt_tick(lv_timer_t *t)
         char buf[64];
         if (s_h->lora && !nocsif_lora_hunting()) {         /* §4.14: honest — the engine is not running */
             nocsif_app_label_set(s_h->pct, "");         /* the big font has digits only: a dash would be an empty box */
-            static const char *const unavail[] = { "LoRa engine", "unavailable" };
+            const char *const unavail[] = { TR("LoRa engine"), TR("unavailable") };
             hunt_join_fit(buf, sizeof buf, s_h->dbm, pcol_w, " ", unavail, 2);
             nocsif_app_label_set(s_h->dbm, buf);
-            nocsif_app_label_set(s_h->seen, "retrying the radio worker\xE2\x80\xA6");
+            nocsif_app_label_set(s_h->seen, TR("retrying the radio worker\xE2\x80\xA6"));
         } else if (!v.heard) {
             nocsif_app_label_set(s_h->pct, "");
             lv_obj_set_style_text_color(s_h->pct, NOCSIF_WHITE, 0);
-            nocsif_app_label_set(s_h->dbm, "acquiring\xE2\x80\xA6");
+            nocsif_app_label_set(s_h->dbm, TR("acquiring\xE2\x80\xA6"));
             nocsif_app_label_set(s_h->seen, s_h->lte ? hunt_lte_waits(&s_h->le, false)
-                                    : s_h->lora ? "reading the channel " NOCSIF_DOT " keep still"
-                                    : s_h->wifi  ? "no frames yet " NOCSIF_DOT " it may transmit in bursts"
-                                                 : "no adverts yet " NOCSIF_DOT " keep still");
+                                    : s_h->lora ? TR("reading the channel " NOCSIF_DOT " keep still")
+                                    : s_h->wifi  ? TR("no frames yet " NOCSIF_DOT " it may transmit in bursts")
+                                                 : TR("no adverts yet " NOCSIF_DOT " keep still"));
         } else {
             int pct = hunt_pct(v.smoothed);
             snprintf(buf, sizeof buf, "%d", pct);
@@ -2567,14 +2569,14 @@ static void ble_hunt_tick(lv_timer_t *t)
             lv_obj_set_style_text_color(s_h->pct, held ? NOCSIF_STEEL : NOCSIF_WHITE, 0);
             if (s_h->lora) {   /* one line where it fits beside the frequency, else broken between the parts */
                 char s0[16], s1[16], s2[20];
-                snprintf(s0, sizeof s0, "%d dBm", v.smoothed);
-                snprintf(s1, sizeof s1, "peak %d", v.peak);
-                snprintf(s2, sizeof s2, "floor %d", s_h->lora_floor);
+                snprintf(s0, sizeof s0, TR("%d dBm"), v.smoothed);
+                snprintf(s1, sizeof s1, TR("peak %d"), v.peak);
+                snprintf(s2, sizeof s2, TR("floor %d"), s_h->lora_floor);
                 const char *const seg[] = { s0, s1, s2 };
                 hunt_join_fit(buf, sizeof buf, s_h->dbm, pcol_w, " " NOCSIF_DOT " ", seg, 3);
             }
             else if (s_h->lte) hunt_lte_level(&s_h->le, buf, sizeof buf);
-            else           snprintf(buf, sizeof buf, "%d dBm " NOCSIF_DOT " peak %d", v.smoothed, v.peak);
+            else           snprintf(buf, sizeof buf, TR("%d dBm " NOCSIF_DOT " peak %d"), v.smoothed, v.peak);
             /* distance hint from the advertised TX power (log-distance, n = 2.5): rough, but it reads */
             if (hunt_is_ble() && s_h->fp.valid && s_h->fp.tx_pwr_ok) {
                 float dm = powf(10.0f, ((float)s_h->fp.tx_pwr - (float)v.smoothed) / 25.0f);
@@ -2605,47 +2607,47 @@ static void ble_hunt_tick(lv_timer_t *t)
             /* meta line (under the name): live/stale + the trend (or the frame count while steady) + walking,
              * plus the states that matter most: a quiet bursty emitter (where was it), a lost target (bearing
              * kept), a rotated address (still tracking), a moving target. */
-            const char *tr = s_h->trend_dir > 0 ? "closing" : s_h->trend_dir < 0 ? "receding" : NULL;
+            const char *tr = s_h->trend_dir > 0 ? TR("closing") : s_h->trend_dir < 0 ? TR("receding") : NULL;
             uint32_t nowms = lv_tick_get();
             if (s_h->quiet && s_h->burst_last.valid) {
                 float bb, bd; hunt_burst_bearing(&bb, &bd);
-                snprintf(buf, sizeof buf, "last burst %us ago " NOCSIF_DOT " %d dBm " NOCSIF_DOT " %d m back",
+                snprintf(buf, sizeof buf, TR("last burst %us ago " NOCSIF_DOT " %d dBm " NOCSIF_DOT " %d m back"),
                          (unsigned)((nowms - s_h->burst_last.t) / 1000), s_h->burst_last.rssi, (int)bd);
             }
             else if (s_h->lora && !s_h->sig_ok)
-                                 snprintf(buf, sizeof buf, "no energy on the channel " NOCSIF_DOT " needs a transmitter");
-            else if (s_h->lost)  snprintf(buf, sizeof buf, "lost %us ago " NOCSIF_DOT " last bearing kept", (unsigned)(v.age_ms / 1000));
-            else if (held)       snprintf(buf, sizeof buf, "last heard %us ago " NOCSIF_DOT " bearing held",
+                                 snprintf(buf, sizeof buf, TR("no energy on the channel " NOCSIF_DOT " needs a transmitter"));
+            else if (s_h->lost)  snprintf(buf, sizeof buf, TR("lost %us ago " NOCSIF_DOT " last bearing kept"), (unsigned)(v.age_ms / 1000));
+            else if (held)       snprintf(buf, sizeof buf, TR("last heard %us ago " NOCSIF_DOT " bearing held"),
                                           (unsigned)(v.age_ms / 1000));
             /* LoRa between bursts (level held): burst-to-burst warmer / colder - the walking hint for an emitter
              * that is silent most of the time (each burst's mean vs the one before) */
             else if (s_h->lora && v.age_ms >= 1500) {
                 unsigned ago = (unsigned)(v.age_ms / 1000);
                 if (s_h->lh && s_h->lh->bdelta_ok && s_h->lh->bdelta >= 3)
-                    snprintf(buf, sizeof buf, "burst %us ago " NOCSIF_DOT " warmer +%d dB", ago, s_h->lh->bdelta);
+                    snprintf(buf, sizeof buf, TR("burst %us ago " NOCSIF_DOT " warmer +%d dB"), ago, s_h->lh->bdelta);
                 else if (s_h->lh && s_h->lh->bdelta_ok && s_h->lh->bdelta <= -3)
-                    snprintf(buf, sizeof buf, "burst %us ago " NOCSIF_DOT " colder %d dB", ago, s_h->lh->bdelta);
+                    snprintf(buf, sizeof buf, TR("burst %us ago " NOCSIF_DOT " colder %d dB"), ago, s_h->lh->bdelta);
                 else if (s_h->lh && s_h->lh->bdelta_ok)
-                    snprintf(buf, sizeof buf, "burst %us ago " NOCSIF_DOT " about the same", ago);
+                    snprintf(buf, sizeof buf, TR("burst %us ago " NOCSIF_DOT " about the same"), ago);
                 else
-                    snprintf(buf, sizeof buf, "burst %us ago " NOCSIF_DOT " waiting for the next", ago);
+                    snprintf(buf, sizeof buf, TR("burst %us ago " NOCSIF_DOT " waiting for the next"), ago);
             }
             else if (s_h->repin_ms && nowms - s_h->repin_ms < 5000)
-                                 snprintf(buf, sizeof buf, "address changed " NOCSIF_DOT " still tracking");
-            else if (s_h->near)  snprintf(buf, sizeof buf, "close " NOCSIF_DOT " trust the %% over the arrow now");
-            else if (s_h->tgt_moving) snprintf(buf, sizeof buf, "target moving " NOCSIF_DOT " %s", tr ? tr : "steady");
-            else if (s_h->walking) snprintf(buf, sizeof buf, "walking " NOCSIF_DOT " %s", tr ? tr : "map refreshing");
+                                 snprintf(buf, sizeof buf, TR("address changed " NOCSIF_DOT " still tracking"));
+            else if (s_h->near)  snprintf(buf, sizeof buf, TR("close " NOCSIF_DOT " trust the %% over the arrow now"));
+            else if (s_h->tgt_moving) snprintf(buf, sizeof buf, TR("target moving " NOCSIF_DOT " %s"), tr ? tr : TR("steady"));
+            else if (s_h->walking) snprintf(buf, sizeof buf, TR("walking " NOCSIF_DOT " %s"), tr ? tr : TR("map refreshing"));
             /* A router (AP), once the spin has set a bearing. Through walls the strongest arrival is the way IN —
              * a doorway, a hall — not a straight line, so: follow it, and spin again at each doorway. A spin with
              * no real body-shadow lobe (first-harmonic < 3 dB: a line-of-sight lobe is ~8-10 dB, fading noise
              * alone fits ~1-2 dB) has no direction worth following here — walk and let the % lead. */
             else if (s_h->wifi && s_h->wh_kind == WH_AP && s_h->calibrated) {
                 if (s_h->fit_amp >= 0.0f && s_h->fit_amp < 3.0f)
-                                   snprintf(buf, sizeof buf, "no clear direction " NOCSIF_DOT " walk, watch the %%");
-                else               snprintf(buf, sizeof buf, "follow it " NOCSIF_DOT " re-spin at each doorway");
+                                   snprintf(buf, sizeof buf, TR("no clear direction " NOCSIF_DOT " walk, watch the %%"));
+                else               snprintf(buf, sizeof buf, TR("follow it " NOCSIF_DOT " re-spin at each doorway"));
             }
-            else if (tr)           snprintf(buf, sizeof buf, "live " NOCSIF_DOT " %s", tr);
-            else                   snprintf(buf, sizeof buf, "live " NOCSIF_DOT " %u %s", v.frames, s_h->lte ? "readings" : "frames");
+            else if (tr)           snprintf(buf, sizeof buf, TR("live " NOCSIF_DOT " %s"), tr);
+            else                   snprintf(buf, sizeof buf, TR("live " NOCSIF_DOT " %u %s"), v.frames, s_h->lte ? TR("readings") : TR("frames"));
             nocsif_app_label_set(s_h->seen, buf);
         }
         return;
@@ -2664,7 +2666,7 @@ static void ble_hunt_tick(lv_timer_t *t)
     if (s_h->range_row) {
         if (s_h->lora) {
             lv_obj_clear_flag(s_h->range_row, LV_OBJ_FLAG_HIDDEN);
-            if (s_h->range_lbl) { char rb[40]; snprintf(rb, sizeof rb, "%.0f\xE2\x80\x93%.0f MHz",
+            if (s_h->range_lbl) { char rb[40]; snprintf(rb, sizeof rb, TR("%.0f\xE2\x80\x93%.0f MHz"),
                                   (double)nocsif_lora_survey_lo_mhz(), (double)nocsif_lora_survey_hi_mhz());
                                   nocsif_app_label_set(s_h->range_lbl, rb); }
         } else {
@@ -2713,35 +2715,35 @@ static void ble_hunt_tick(lv_timer_t *t)
         n = nsig;                           /* §4.14: survey-detected signals ONLY (the 915 preset row is gone) */
         if (n > HUNT_PICK) n = HUNT_PICK;
         if (nsig <= 0) {
-            snprintf(buf, sizeof buf, "scanning %.0f\xE2\x80\x93%.0f MHz " NOCSIF_DOT " waiting for signals",
+            snprintf(buf, sizeof buf, TR("scanning %.0f\xE2\x80\x93%.0f MHz " NOCSIF_DOT " waiting for signals"),
                      (double)nocsif_lora_survey_lo_mhz(), (double)nocsif_lora_survey_hi_mhz());
             msg = buf;
         } else {
-            snprintf(buf, sizeof buf, "%d signal%s " NOCSIF_DOT " tap one to hunt it", nsig, nsig == 1 ? "" : "s");
+            snprintf(buf, sizeof buf, TR("%d signal%s " NOCSIF_DOT " tap one to hunt it"), nsig, nsig == 1 ? "" : "s");
             msg = buf;
         }
     } else if (s_h->wifi) {
         active = nocsif_wifi_parse_active();
         n      = s_h->frozen ? s_h->order_n : wifi_hunt_build_unified();   /* unified AP + client + probe list;
                                                                              * also builds the order (held when frozen) */
-        if (nocsif_reliability_safe_mode())    msg = "WiFi disabled (safe mode)";
-        else if (!active)                      msg = "starting monitor\xE2\x80\xA6";
-        else if (n <= 0)                       msg = "scanning " NOCSIF_DOT " tap a signal to hunt it";
-        else { snprintf(buf, sizeof buf, "%d signal%s " NOCSIF_DOT " tap one to hunt", n, n == 1 ? "" : "s");
+        if (nocsif_reliability_safe_mode())    msg = TR("WiFi disabled (safe mode)");
+        else if (!active)                      msg = TR("starting monitor\xE2\x80\xA6");
+        else if (n <= 0)                       msg = TR("scanning " NOCSIF_DOT " tap a signal to hunt it");
+        else { snprintf(buf, sizeof buf, TR("%d signal%s " NOCSIF_DOT " tap one to hunt"), n, n == 1 ? "" : "s");
                msg = buf; }
     } else {
         active = nocsif_ble_scan_active();
         n      = nocsif_ble_dev_count();
-        if (nocsif_reliability_safe_mode())    msg = "BLE disabled (safe mode)";
+        if (nocsif_reliability_safe_mode())    msg = TR("BLE disabled (safe mode)");
         else if (!nocsif_ble_available() && !nocsif_ble_starting())
-                                               msg = "switching to BLE\xE2\x80\xA6";
-        else if (nocsif_ble_starting())        msg = "starting " NOCSIF_DOT " releasing WiFi\xE2\x80\xA6";
-        else if (!active)                      msg = "stopped " NOCSIF_DOT " tap a device to pin & hunt";
-        else if (n <= 0)                       msg = "scanning " NOCSIF_DOT " tap a device to hunt it";
-        else { snprintf(buf, sizeof buf, "%d device%s " NOCSIF_DOT " tap one to hunt", n, n == 1 ? "" : "s");
+                                               msg = TR("switching to BLE\xE2\x80\xA6");
+        else if (nocsif_ble_starting())        msg = TR("starting " NOCSIF_DOT " releasing WiFi\xE2\x80\xA6");
+        else if (!active)                      msg = TR("stopped " NOCSIF_DOT " tap a device to pin & hunt");
+        else if (n <= 0)                       msg = TR("scanning " NOCSIF_DOT " tap a device to hunt it");
+        else { snprintf(buf, sizeof buf, TR("%d device%s " NOCSIF_DOT " tap one to hunt"), n, n == 1 ? "" : "s");
                msg = buf; }
     }
-    if (s_h->frozen) { msg = "list frozen " NOCSIF_DOT " tap one to hunt"; n = s_h->order_n; }
+    if (s_h->frozen) { msg = TR("list frozen " NOCSIF_DOT " tap one to hunt"); n = s_h->order_n; }
     nocsif_app_label_set(s_h->status, msg);
     lv_obj_set_style_text_color(s_h->status, active ? NOCSIF_VIOLET : NOCSIF_STEEL, 0);
 
@@ -2770,17 +2772,17 @@ static void ble_hunt_tick(lv_timer_t *t)
                      * bins whatever the range. */
                     float sk = hunt_lora_span_khz(sg);
                     hunt_profile_t sp = hunt_profile_lora(nocsif_lora_survey_freq_mhz(sg->bin), sk);
-                    if (sk >= 1000.0f)  snprintf(sub, sizeof sub, "%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %.1f MHz",
-                                                 sg->peak_rssi, sp.band, (double)(sk / 1000.0f));
-                    else if (sk > 0.0f) snprintf(sub, sizeof sub, "%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %d kHz",
-                                                 sg->peak_rssi, sp.band, (int)lroundf(sk));
-                    else                snprintf(sub, sizeof sub, "%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %lu hits",
-                                                 sg->peak_rssi, sp.band, (unsigned long)sg->hits);
+                    if (sk >= 1000.0f)  snprintf(sub, sizeof sub, TR("%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %.1f MHz"),
+                                                 sg->peak_rssi, TR(sp.band), (double)(sk / 1000.0f));
+                    else if (sk > 0.0f) snprintf(sub, sizeof sub, TR("%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %d kHz"),
+                                                 sg->peak_rssi, TR(sp.band), (int)lroundf(sk));
+                    else                snprintf(sub, sizeof sub, TR("%d dBm " NOCSIF_DOT " %s " NOCSIF_DOT " %lu hits"),
+                                                 sg->peak_rssi, TR(sp.band), (unsigned long)sg->hits);
                     /* a breadcrumb from an earlier hunt of this frequency: where + when it was last heard */
                     hunt_freq_rec_t *rec = hunt_freq_rec_find(nocsif_lora_survey_freq_mhz(sg->bin), false, 0);
                     if (rec && rec->best.valid) {
                         float dx = rec->best.x - s_h->px, dy = rec->best.y - s_h->py;
-                        snprintf(sub, sizeof sub, "%d dBm " NOCSIF_DOT " heard %us ago " NOCSIF_DOT " %d m away",
+                        snprintf(sub, sizeof sub, TR("%d dBm " NOCSIF_DOT " heard %us ago " NOCSIF_DOT " %d m away"),
                                  rec->best.rssi, (unsigned)((lv_tick_get() - rec->last_ms) / 1000),
                                  (int)sqrtf(dx * dx + dy * dy));
                     }
@@ -2796,7 +2798,7 @@ static void ble_hunt_tick(lv_timer_t *t)
                     nocsif_app_ble_row_fill(&s_h->rows[i], &d); filled = true;
                     if (hunt_lobe_ahead(d.addr)) {            /* its lobe peaks where you face: "ahead" */
                         char mt[96];
-                        snprintf(mt, sizeof mt, "ahead " NOCSIF_DOT " %s", lv_label_get_text(s_h->rows[i].meta));
+                        snprintf(mt, sizeof mt, TR("ahead " NOCSIF_DOT " %s"), lv_label_get_text(s_h->rows[i].meta));
                         nocsif_app_label_set(s_h->rows[i].meta, mt);
                         lv_obj_set_style_text_color(s_h->rows[i].name, nocsif_accent(), 0);
                     }
@@ -2810,7 +2812,7 @@ static void ble_hunt_tick(lv_timer_t *t)
     }
     if (s_h->more && s_h->more_lbl) {
         if (n > HUNT_PICK) {
-            snprintf(buf, sizeof buf, "page %d/%d " NOCSIF_DOT " tap for next %d",
+            snprintf(buf, sizeof buf, TR("page %d/%d " NOCSIF_DOT " tap for next %d"),
                      s_h->page + 1, pages, HUNT_PICK);
             nocsif_app_label_set(s_h->more_lbl, buf);
             lv_obj_clear_flag(s_h->more, LV_OBJ_FLAG_HIDDEN);
@@ -2902,7 +2904,7 @@ static lv_obj_t *hunt_enter(void *arg)
     s_h->decay_dbs = HUNT_DECAY_STILL_DBS; s_h->ttl_ms = HUNT_BIN_TTL_STILL_MS; s_h->pos_min_m = 0.5f;
     s_h->grad_win_ms = HUNT_GRAD_WIN_MS; s_h->rssi_min = HUNT_RSSI_MIN; s_h->lora_floor = HUNT_LORA_FLOOR_DFLT;
     s_h->lora_bw = 125.0f; s_h->fit_amp = -1.0f;
-    if (!nocsif_ltemode_active()) nocsif_ble_init();
+    if (!nocsif_ltemode_active()) { nocsif_ble_init(); nocsif_ble_labels_load(); }
     /* LoRa worker is created ON DEMAND by hunt_lora_bringup() when the Radio toggle enters LoRa mode —
      * eager creation here failed ("failed to create lora worker task") whenever WiFi held the RAM. */
     s_h->page = 0;
@@ -2991,7 +2993,7 @@ static lv_obj_t *hunt_enter(void *arg)
     hunt_scale_reset();
 
     lv_obj_t *content;
-    lv_obj_t *scr = nocsif_screen_scaffold("Signal Hunt", NULL, &content);
+    lv_obj_t *scr = nocsif_screen_scaffold(TR("Signal Hunt"), NULL, &content);
     s_h->scr = scr;                                  /* top-of-stack guard reference for the ticks */
     nocsif_nav_set_back_hook(scr, hunt_back_hook);   /* §4.14: back while hunting -> the pick list first */
     lv_obj_set_style_pad_hor(content, 26, 0);   /* corner-safe inset */
@@ -3016,26 +3018,26 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_clear_flag(s_h->pick, LV_OBJ_FLAG_SCROLLABLE);
 
     /* radio mode toggle (hunt_mode_next) at the top of the pick list */
-    lv_obj_t *moderow = nocsif_app_action_row(s_h->pick, "Radio", NOCSIF_VIOLET,
+    lv_obj_t *moderow = nocsif_app_action_row(s_h->pick, TR("Radio"), NOCSIF_VIOLET,
                                       hunt_radio_name(),
                                       &s_h->mode_lbl, ble_hunt_mode_cb, NULL);
     lv_obj_set_width(moderow, lv_pct(100));
 
     /* hold the list still while you pick (see hunt_freeze_set) */
     s_h->frozen = false;
-    lv_obj_t *frow = nocsif_app_action_row(s_h->pick, "Freeze list", NOCSIF_VIOLET, "off", &s_h->freeze_lbl,
+    lv_obj_t *frow = nocsif_app_action_row(s_h->pick, TR("Freeze list"), NOCSIF_VIOLET, TR("off"), &s_h->freeze_lbl,
                                    ble_hunt_freeze_cb, NULL);
     lv_obj_set_width(frow, lv_pct(100));
     if (s_h->freeze_lbl) lv_obj_set_style_text_color(s_h->freeze_lbl, NOCSIF_STEEL, 0);
 
     /* LoRa-only: retune the survey window without leaving Signal Hunt (shown/hidden in the pick tick). */
-    s_h->range_row = nocsif_app_action_row(s_h->pick, "Range", NOCSIF_VIOLET, "", &s_h->range_lbl, nocsif_app_lora_range_open_cb, NULL);
+    s_h->range_row = nocsif_app_action_row(s_h->pick, TR("Range"), NOCSIF_VIOLET, "", &s_h->range_lbl, nocsif_app_lora_range_open_cb, NULL);
     lv_obj_set_width(s_h->range_row, lv_pct(100));
     lv_obj_add_flag(s_h->range_row, LV_OBJ_FLAG_HIDDEN);
     /* LTE-only, likewise */
     if (nocsif_ltemode_active())
-        s_h->lte_rows[0] = nocsif_app_action_row(s_h->pick, "Where you are", NOCSIF_VIOLET, lte_where_name(), &s_h->where_lbl, hunt_where_cb, NULL);
-    s_h->lte_rows[1] = nocsif_app_action_row(s_h->pick, nocsif_ltemode_active() ? "Find Towers" : "LTE Mode", NOCSIF_VIOLET, NULL, NULL, hunt_find_cb, NULL);
+        s_h->lte_rows[0] = nocsif_app_action_row(s_h->pick, TR("Where you are"), NOCSIF_VIOLET, lte_where_name(), &s_h->where_lbl, hunt_where_cb, NULL);
+    s_h->lte_rows[1] = nocsif_app_action_row(s_h->pick, nocsif_ltemode_active() ? TR("Find Towers") : TR("LTE Mode"), NOCSIF_VIOLET, NULL, NULL, hunt_find_cb, NULL);
     for (int i = 0; i < 2; i++) if (s_h->lte_rows[i]) {
         lv_obj_set_width(s_h->lte_rows[i], lv_pct(100));
         lv_obj_add_flag(s_h->lte_rows[i], LV_OBJ_FLAG_HIDDEN);
@@ -3046,7 +3048,7 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_set_width(s_h->status, lv_pct(100));
     nocsif_label_font_scaled(s_h->status, &nocsif_mono_12);
     lv_obj_set_style_text_color(s_h->status, NOCSIF_STEEL, 0);
-    lv_label_set_text(s_h->status, "pick a device to hunt");
+    lv_label_set_text(s_h->status, TR("pick a device to hunt"));
     lv_obj_set_style_pad_bottom(s_h->status, 8, 0);
 
     lv_obj_t *list = lv_obj_create(s_h->pick);
@@ -3121,7 +3123,7 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_set_width(s_h->target, lv_pct(100));
     lv_obj_add_style(s_h->target, &nocsif_style_title, 0);
     lv_obj_set_style_text_color(s_h->target, NOCSIF_WHITE, 0);
-    lv_label_set_text(s_h->target, "target");
+    lv_label_set_text(s_h->target, TR("target"));
     /* Tap the target name (BLE mode) → open its device-detail panel. */
     lv_obj_add_flag(s_h->target, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_h->target, ble_hunt_name_cb, LV_EVENT_CLICKED, NULL);
@@ -3161,7 +3163,7 @@ static lv_obj_t *hunt_enter(void *arg)
     nocsif_label_font_scaled(s_h->dbm, &nocsif_mono_11);
     lv_obj_set_style_text_color(s_h->dbm, NOCSIF_ASH, 0);
     lv_obj_set_style_text_align(s_h->dbm, LV_TEXT_ALIGN_RIGHT, 0);   /* LoRa may break it in two (hunt_join_fit) */
-    lv_label_set_text(s_h->dbm, "acquiring\xE2\x80\xA6");
+    lv_label_set_text(s_h->dbm, TR("acquiring\xE2\x80\xA6"));
     s_h->trend = NULL;                                  /* retired — brightness replaces warmer/colder */
 
     /* --- the compass (the hero) — transparent; it floats on the screen's flat dark bg --- */
@@ -3253,7 +3255,7 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_set_width(s_h->bearing, HUNT_HINT_W);
     lv_label_set_long_mode(s_h->bearing, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(s_h->bearing, LV_TEXT_ALIGN_CENTER, 0);
-    lv_label_set_text(s_h->bearing, "spin to set the bearing");
+    lv_label_set_text(s_h->bearing, TR("spin to set the bearing"));
 
     /* --- bottom controls: audio · reset sweep · pick target --- */
     lv_obj_t *ctrls = lv_obj_create(s_h->meter);
@@ -3267,11 +3269,11 @@ static lv_obj_t *hunt_enter(void *arg)
     lv_obj_clear_flag(ctrls, LV_OBJ_FLAG_SCROLLABLE);
     /* Honest audio toggle: "audio n/a" (STEEL, non-actionable) when the I2S TX never claimed its DMA. */
     bool audio_ok = nocsif_audio_tx_ready();
-    nocsif_app_ctrl_btn(ctrls, audio_ok ? (s_h->audio_on ? "audio on" : "audio off") : "audio n/a",
+    nocsif_app_ctrl_btn(ctrls, audio_ok ? (s_h->audio_on ? TR("audio on") : TR("audio off")) : TR("audio n/a"),
                   ble_hunt_audio_cb, &s_h->audio_lbl);
     if (audio_ok && s_h->audio_on && s_h->audio_lbl) lv_obj_set_style_text_color(s_h->audio_lbl, nocsif_accent(), 0);
-    nocsif_app_ctrl_btn(ctrls, "reset sweep", ble_hunt_sweep_reset_cb, NULL);
-    nocsif_app_ctrl_btn(ctrls, "pick target", ble_hunt_unpin_cb, NULL);
+    nocsif_app_ctrl_btn(ctrls, TR("reset sweep"), ble_hunt_sweep_reset_cb, NULL);
+    nocsif_app_ctrl_btn(ctrls, TR("pick target"), ble_hunt_unpin_cb, NULL);
     s_h->note = NULL;                                   /* heading readout retired — the compass shows it */
 
     nocsif_imu_set_heading(true);   /* F2: bring the relative-heading (GAMERV) sensor up while hunting */

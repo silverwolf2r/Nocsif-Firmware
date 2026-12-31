@@ -1,11 +1,13 @@
 /*
  * UI theme shared styles, implementation (UI-shell P1). See ui_theme.h.
  *
- * Builds the reusable lv_style_t set from the section-2 color tokens and section-3
- * fonts. Kept minimal in P1 — just what the sampler and P3's header/rows need — and
- * grows as later phases add more components. Callers off the LVGL task must hold the
- * LVGL port lock, since style init only touches file-scope structs directly; applying
- * a style to a widget is the caller's job and that's where the lock actually matters. */
+ * Initialises the reusable lv_style_t set keyed to the §2 tokens + §3 fonts.
+ * Kept deliberately small in P1 (the styles the sampler + P3's header/rows need);
+ * grows as later phases add components. Must run under the LVGL port lock if the
+ * caller is off the LVGL task, though style init itself only touches file-scope
+ * structs — the styles are applied to widgets by the caller, which holds the lock.
+ */
+#include "i18n.h"
 #include "ui_theme.h"
 #include "settings.h"        /* for accent + type-scale persistence in NVS (section 4.1 theme) */
 #include <stdbool.h>
@@ -35,7 +37,7 @@ static const uint32_t s_accent_rgb[NOCSIF_ACCENT_N] = {
     0x4F8A80,  /* teal, a cool-toned option */
     0xB8824A,  /* amber, a warm-toned option */
 };
-static const char *const s_accent_names[NOCSIF_ACCENT_N] = { "violet", "gold", "steel", "teal", "amber" };
+static const char *const s_accent_names[NOCSIF_ACCENT_N] = { TRN("violet"), TRN("gold"), TRN("steel"), TRN("teal"), TRN("amber") };
 
 static uint32_t   s_accent_cur = 0x655578u;  /* the active accent as 0xRRGGBB; defaults to violet */
 static lv_color_t s_accent_cache;            /* the same accent, pre-converted to lv_color_t for the fast-path getter */
@@ -52,7 +54,7 @@ lv_color_t nocsif_accent(void)
 }
 uint32_t nocsif_accent_rgb(void) { return s_accent_cur; }
 lv_color_t nocsif_accent_color(int idx) { return lv_color_hex(s_accent_rgb[theme_clampi(idx, 0, NOCSIF_ACCENT_N - 1)]); }
-const char *nocsif_accent_name(int idx) { return s_accent_names[theme_clampi(idx, 0, NOCSIF_ACCENT_N - 1)]; }
+const char *nocsif_accent_name(int idx) { return TR(s_accent_names[theme_clampi(idx, 0, NOCSIF_ACCENT_N - 1)]); }
 
 /* The dark fill painted behind an accent-colored border — used by primary-action pills,
  * the alarm toggle's off state, the secondary tools button, and the edit-mode remove
@@ -95,8 +97,8 @@ static const lv_font_t *const s_ts_name[NOCSIF_TYPESCALE_N]  = { &nocsif_mono_14
 static const lv_font_t *const s_ts_cap[NOCSIF_TYPESCALE_N]   = { &nocsif_mono_11,  &nocsif_mono_12,  &nocsif_mono_13,  &nocsif_mono_14,  &nocsif_mono_15   };
 static const lv_font_t *const s_ts_tag[NOCSIF_TYPESCALE_N]   = { &nocsif_mono_11,  &nocsif_mono_13,  &nocsif_mono_15,  &nocsif_mono_16,  &nocsif_mono_18   };
 static const lv_font_t *const s_ts_tagsm[NOCSIF_TYPESCALE_N] = { &nocsif_mono_11,  &nocsif_mono_11,  &nocsif_mono_13,  &nocsif_mono_14,  &nocsif_mono_15   };
-static const char *const s_ts_names[NOCSIF_TYPESCALE_N]      = { "compact", "default", "large", "x-large", "xxl" };
-static int s_ts_i = 1;   /* start at the default step */
+static const char *const s_ts_names[NOCSIF_TYPESCALE_N]      = { TRN("compact"), TRN("default"), TRN("large"), TRN("x-large"), TRN("xxl") };
+static int s_ts_i = 1;   /* default */
 
 /* Font-scale sweep — four more tiers, each anchored so its DEFAULT (index 1) entry is the exact cut the
  * hardcoded call sites already used (14/16/18/20): nothing moves at the shipped "Default" setting, every
@@ -158,7 +160,7 @@ void nocsif_label_font_scaled(lv_obj_t *label, const lv_font_t *font)
     else if (font == &nocsif_serif_26) lv_obj_add_style(label, &nocsif_style_title, 0);  /* shares the title ladder */
     else                              lv_obj_set_style_text_font(label, font, 0);
 }
-const char *nocsif_typescale_name(int idx) { return s_ts_names[theme_clampi(idx, 0, NOCSIF_TYPESCALE_N - 1)]; }
+const char *nocsif_typescale_name(int idx) { return TR(s_ts_names[theme_clampi(idx, 0, NOCSIF_TYPESCALE_N - 1)]); }
 int nocsif_typescale_idx(void) { return s_ts_i; }
 void nocsif_typescale_set(int idx)
 {

@@ -28,6 +28,7 @@
 
 #include "wifi.h"
 #include "settings.h"
+#include "i18n.h"              /* translated weekday names for the forecast day labels */
 #include "ltemode.h"        /* nocsif_radios_off(): safe mode, or LTE Mode has the radio */
 #include "reliability.h"
 #include "flash_safe.h"               /* NOCSIF_WX_STACK_PSRAM (RAM-BUDGET 4a) */
@@ -143,13 +144,12 @@ static void fail_fetch(nocsif_weather_state_t st)
 /* Sakamoto's algorithm — weekday of a proleptic-Gregorian date (m in 1..12). */
 static const char *wday3(int y, int m, int d)
 {
-    static const char *n[] = { "Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat" };
-    static const int   t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
+    static const int t[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
     if (m < 1 || m > 12) return "";
     if (m < 3) y -= 1;
     int w = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
     if (w < 0) w += 7;
-    return n[w];
+    return nocsif_wday_short(w);   /* active language; English when untranslated. w: 0=Sun */
 }
 
 const char *nocsif_weather_code_text(int c)

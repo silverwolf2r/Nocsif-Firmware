@@ -21,6 +21,7 @@
 
 #include "i2c_scan.h"          /* nocsif_i2c_bus() */
 #include "settings.h"          /* persisted 12-/24-hour display preference ("clk_12h") */
+#include "i18n.h"              /* translated weekday/month names for the active language */
 #include "driver/i2c_master.h"
 #include "esp_log.h"
 
@@ -175,7 +176,6 @@ static bool build_time(struct tm *out)
 static void refresh_strings(void)
 {
     if (s_valid) {
-        char wd[8] = { 0 }, mo[8] = { 0 };
         if (s_use_12h) {
             /* 12-hour: hour folded to 1-12, no leading zero (conventional digital-watch look). The hero
              * clock (nocsif_num_48) is digits + ':' only, so s_clock stays bare and AM/PM is carried
@@ -191,10 +191,11 @@ static void refresh_strings(void)
             snprintf(s_clock_ap, sizeof s_clock_ap, "%s", s_clock);
             s_meridiem[0] = '\0';
         }
-        strftime(wd, sizeof wd, "%a", &s_tm);                    /* Mon */
-        strftime(mo, sizeof mo, "%b", &s_tm);                    /* Aug */
+        /* Weekday/month in the active language (TRC lookup; English when untranslated).
+         * tm_wday is 0=Sunday and tm_mon is 0=January, matching the helpers. */
         snprintf(s_date, sizeof s_date, "%s " RTC_DOT " %s %d %d",
-                 wd, mo, s_tm.tm_mday, s_tm.tm_year + 1900);
+                 nocsif_wday_short(s_tm.tm_wday), nocsif_mon_short(s_tm.tm_mon),
+                 s_tm.tm_mday, s_tm.tm_year + 1900);
     } else {
         strcpy(s_clock, "--:--");
         strcpy(s_clock_ap, "--:--");

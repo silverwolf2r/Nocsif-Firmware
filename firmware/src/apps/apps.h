@@ -39,6 +39,29 @@ bool nocsif_hunt_lora_fg(void);     /* hunting on LoRa with the hunt on top: the
 extern const nocsif_app_desc_t nocsif_app_lora_survey;   /* lora.survey  — Band Survey       */
 bool nocsif_band_survey_fg(void);   /* Band Survey is the top screen: the LoRa watches stand down */
 
+/* The LoRa radio in the background (ui.c lora_bg_tick): why it is not to be had right now. */
+typedef enum { NOCSIF_HOLD_NONE, NOCSIF_HOLD_BOOT, NOCSIF_HOLD_TRMODE, NOCSIF_HOLD_USB_MSC, NOCSIF_HOLD_DOWNLOAD, NOCSIF_HOLD_SAFE,
+               NOCSIF_HOLD_FG, NOCSIF_HOLD_CELL, NOCSIF_HOLD_N } nocsif_lora_hold_t;
+const char *nocsif_lora_hold_text(nocsif_lora_hold_t h);
+bool nocsif_app_lora_bg_ready(void);        /* the worker is up, or was started; false: no room for it now */
+void nocsif_app_open_signal_alert_cfg(lv_event_t *e);   /* "Alert settings" for their alert types */
+void nocsif_app_open_mesh_alert_cfg(lv_event_t *e);
+
+/* apps/sigalert.c — Signal Alerts: watches on several frequencies in the background */
+extern const nocsif_app_desc_t nocsif_app_lora_alert;    /* lora.alert — Signal Alerts */
+bool nocsif_sigalert_on(void);
+void nocsif_sigalert_set(bool on);          /* on turns Meshtastic off */
+bool nocsif_sigalert_sampling(void);        /* it has the radio */
+/* Every ~0.5 s. true: tell about a catch; title and body hold it, lo/hi the MHz window for Band Survey. */
+bool nocsif_sigalert_tick(nocsif_lora_hold_t hold, char *title, size_t nt, char *body, size_t nb, float *lo, float *hi);
+
+/* apps/mesh.c — Meshtastic: text messages, received in the background */
+extern const nocsif_app_desc_t nocsif_app_lora_mesh;     /* lora.mesh — Meshtastic */
+bool nocsif_mesh_on(void);
+void nocsif_mesh_set(bool on);              /* on turns Signal Alerts off */
+bool nocsif_mesh_fg(void);                  /* its list is on the lit screen: no alert for a new text */
+bool nocsif_mesh_tick(nocsif_lora_hold_t hold, char *title, size_t nt, char *body, size_t nb);   /* as above */
+
 /* apps/cellmon.c — Cell-Band Monitor + steadiness probe. The per-window learned baseline is a static model
  * there (not app state): ui.c's background cell watch reads it with the screen closed. */
 extern const nocsif_app_desc_t nocsif_app_cellmon;       /* lora.cellmon — Cell-Band Monitor */

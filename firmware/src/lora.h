@@ -184,11 +184,6 @@ bool nocsif_lora_surveying(void);
 /* Clears the max-hold + detections + hit counts and keeps surveying (re-arm the survey). */
 void nocsif_lora_survey_reset(void);
 
-/* Idle pause between survey sweeps: base_ms plus a random 0..jitter_ms each sweep (default 200 + 0, the
- * foreground Band Survey pace). The background Signal-Alerts watch sets a short jittered pause while it owns
- * the survey and restores 200 + 0 when it releases it. Takes effect from the next sweep. LVGL-safe. */
-void nocsif_lora_survey_set_pause_ms(int base_ms, int jitter_ms);
-
 /* Copy out the latest survey snapshot. Returns false until the first sweep completes. Spinlock-guarded
  * — no hardware access, LVGL-safe. */
 bool nocsif_lora_survey_snapshot(nocsif_lora_survey_t *out);
@@ -216,6 +211,52 @@ void  nocsif_lora_survey_set_range(float lo_mhz, float hi_mhz);   /* clamped to 
 float nocsif_lora_survey_lo_mhz(void);      /* bin 0 centre (default 902.25) */
 float nocsif_lora_survey_hi_mhz(void);      /* bin 51 centre (default 927.75) */
 float nocsif_lora_survey_bin_khz(void);     /* current per-bin spacing, kHz (>500 → coarse/undersampled) */
+
+/* ---- Background frequency watches (Signal Alerts) --------------------------------- *
+ * One radio, up to NOCSIF_LORA_WATCHES windows, each one frequency or a range. The worker takes turns: a few
+ * frequencies of one window, then the next window, so a single frequency is looked at often even beside a wide
+ * range. Each look retunes, waits for the receiver to settle and reads the signal strength once: a transmission
+ * is caught if it is on the air at that moment. With only one frequency to watch it stays parked on it and
+ * reads every 5 ms. The caller drains the strongest reading of every frequency since its last call and decides
+ * what is an alert. Passive. It never takes the radio from another mode: a start is ignored while one runs, and
+ * any other command that needs the radio ends the watch (the caller starts it again afterwards). */
+#define NOCSIF_LORA_WATCHES     8
+#define NOCSIF_LORA_WATCH_BINS  52           /* frequencies per window; more than 26 MHz is sampled with gaps */
+#define NOCSIF_LORA_WATCH_NONE  INT16_MIN    /* no reading */
+typedef struct { float lo, hi; } nocsif_lora_win_t;   /* MHz; up to 0.25 MHz wide = one frequency */
+typedef struct {
+    int      bins;                               /* frequencies in the window */
+    float    mhz0, step_mhz;                     /* the first one, and the spacing */
+    int      bw_khz;                             /* receiver bandwidth at each */
+    int16_t  cur_x2[NOCSIF_LORA_WATCH_BINS];     /* latest reading, dBm x2 */
+    int16_t  max_x2[NOCSIF_LORA_WATCH_BINS];     /* strongest since the last drain, dBm x2 */
+    uint32_t passes;                             /* times the whole window was gone through */
+    uint32_t pass_ms;                            /* the last pass took this long: how often each frequency is looked at */
+    uint32_t unread;                             /* looks without a reading (bus busy) */
+} nocsif_lora_watch_read_t;
+/* Watch these windows from now on (replaces the ones before). Returns the plan's number, 0 = not possible now. */
+uint32_t nocsif_lora_watch_start(const nocsif_lora_win_t *win, int n);
+void     nocsif_lora_watch_stop(void);
+uint32_t nocsif_lora_watching(void);             /* the plan being watched, 0 = none */
+bool     nocsif_lora_watch_drain(int w, nocsif_lora_watch_read_t *out);   /* false: nothing read yet */
+int      nocsif_lora_watch_settle_ms(int ms);    /* bench: set the settling time (1..20; 0 = just ask). Returns it */
+bool     nocsif_lora_request_watch_selftest(void);   /* bench: how fast a reading is valid after a hop. Passive, log. false = the radio is not running */
+
+/* ---- Meshtastic (meshtastic.h has the protocol, the channels and the message list) -- *
+ * Continuous receive on the configured channel; queued texts go out when the channel is free (channel activity
+ * detection, then a random back-off). Same rule as the watches: it never takes the radio from another mode, and
+ * another mode's command ends it. start also applies a changed setup. */
+bool nocsif_lora_mesh_start(void);
+void nocsif_lora_mesh_stop(void);
+bool nocsif_lora_meshing(void);
+typedef struct {
+    uint32_t rx_irq;                             /* packets the chip reported, good or damaged */
+    uint32_t cad_free, cad_busy;                 /* checks before sending: channel free / somebody was sending */
+    uint32_t cad_noise;                          /* ... busy for so long without a packet that it was noise: sent */
+    uint32_t tx_ms;                              /* time on the air so far */
+    int      noise_dbm;                          /* signal strength between packets, averaged (0 = none yet) */
+} nocsif_lora_mesh_radio_t;
+void nocsif_lora_mesh_radio(nocsif_lora_mesh_radio_t *out);
 
 /* ---- Survey omit list (§LoRa signal-hunt expansion) ------------------------------- *
  * The MAC-less analogue of the BLE/WiFi omit lists: a detected signal whose peak frequency falls within an

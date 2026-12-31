@@ -63,6 +63,7 @@
 #include "sdcard.h"         /* nocsif_sdcard_lock/unlock (PCAP -> /sd) */
 #include "sdfs.h"           /* §4.8a P4 / §4.15: shared /sd jail + claim + listing rules */
 #include "display.h"        /* nocsif_display_is_asleep — a remote press wakes a dark panel */
+#include "ring_guard.h"     /* free a capture ring safely after a stop */
 #include "ui.h"             /* §4.8a mirror — nocsif_ui_mirror_take (dirty rects + the full-res frame the encoder reads) */
 #include "usb_gadget.h"     /* nocsif_usb_gadget_claim_sd (own /sd for PCAP) */
 #include "power.h"          /* nocsif_power_batt_pct (§4.8a companion /api/ping) */
@@ -128,7 +129,6 @@ typedef enum {
     CMD_HS_ON, CMD_HS_OFF,                                        /* M5-P4·1 EAPOL capture */
     CMD_MGMTTX_ON, CMD_MGMTTX_OFF, CMD_MGMTTX_TARGET,             /* M5-P5·1 management-frame TX */
     CMD_WEP_ON, CMD_WEP_OFF,                                     /* #4 WEP key recovery (target in mac/arg/arg2) */
-    CMD_BEACON_ON, CMD_BEACON_OFF,                              /* M5-P5·2 beacon TX */
     CMD_EXPORT_HC,                                              /* M5 hc22000 export */
     CMD_AP_ON, CMD_AP_OFF,                                      /* M5-P5·3 software AP */
     CMD_PORTAL_ON, CMD_PORTAL_OFF, CMD_PORTAL_RELOAD,           /* M5-P5·4 captive portal */
@@ -366,21 +366,32 @@ static volatile uint32_t  s_wep_replays;             /* ARP frames re-injected t
 static esp_timer_handle_t s_wep_replay_timer;
 static void               do_wep_off(void);          /* fwd (used by monitor_teardown)                 */
 
-/* Beacon TX state (M5-P5·2, active — authorized testing). Advertises a user-managed list of SSIDs
- * (add via keyboard, delete/rename/enable per entry; persisted to NVS) by transmitting beacon frames
- * on an esp_timer while the radio holds a channel. Reuses the P5·1 raw-TX override. The list is
- * written by the LVGL task and read by the esp_timer TX loop, so it is guarded by s_bcn_mux. */
-#define BCN_MAX 32                                      /* max SSIDs in the beacon list       */
+/* Transmitted-SSID list state (M5-P5·2 → folded into the Software AP). The Software AP transmits a
+ * user-managed list of SSIDs (add via keyboard, delete/rename/enable per entry; persisted to NVS).
+ * ONE enabled entry is the PRIMARY — the real joinable SoftAP, whose SSID is s_ap_ssid; it beacons
+ * itself and can serve the captive portal + be shared. Every OTHER enabled entry is a decoy, emitted
+ * as a raw beacon frame on WIFI_IF_AP by an esp_timer while the AP holds its channel (advertisement
+ * only — a single radio cannot make them joinable). The list is written by the LVGL task and read by
+ * the esp_timer TX loop, so it is guarded by s_bcn_mux. */
+#define BCN_MAX 32                                      /* max SSIDs in the transmit list     */
+#define BCN_TX_PER_TICK 2                               /* decoys injected per 100 ms tick (round-robin):
+                                                         * caps the per-tick TX burst so the ESP TX queue
+                                                         * keeps headroom for the AP's auth/assoc responses
+                                                         * during a client join. Bursting the whole list at
+                                                         * once overflowed the queue (~54% frames dropped)
+                                                         * and starved assoc → "failed to join". */
 typedef struct { char ssid[WIFI_SSID_MAX]; bool en; } bcn_entry_t;
-static void               do_beacon_off(void);          /* forward declaration, used by monitor_teardown */
+static void               decoys_stop(void);            /* fwd (used by ap_teardown)          */
 static bcn_entry_t        s_bcn[BCN_MAX];
 static int                s_bcn_cnt;
 static volatile uint32_t  s_bcn_gen;                    /* bumps on any list change, triggering a UI rebuild */
 static bool               s_bcn_loaded;                 /* whether the NVS-saved list has been loaded yet */
 static portMUX_TYPE       s_bcn_mux = portMUX_INITIALIZER_UNLOCKED;
 static volatile bool      s_bcn_active;
-static volatile uint32_t  s_bcn_frames;                 /* beacon frames transmitted */
-static volatile uint32_t  s_bcn_rate;                   /* frames per second, over a roughly 1s window */
+static volatile uint32_t  s_bcn_frames;                 /* beacon frames transmitted          */
+static volatile uint32_t  s_bcn_drops;                  /* esp_wifi_80211_tx failures (queue full) */
+static int                s_bcn_cursor;                 /* round-robin position into the decoy list */
+static volatile uint32_t  s_bcn_rate;                   /* frames/sec (~1 s window)           */
 static uint32_t           s_bcn_rate_base;
 static int64_t            s_bcn_rate_t0;
 static esp_timer_handle_t s_bcn_timer;
@@ -395,6 +406,11 @@ static esp_timer_handle_t s_bcn_timer;
  * STA entry points call do_ap_off. */
 #define AP_CLI_MAX   10                                 /* the number of client rows tracked and published */
 #define AP_SSID_DEF  "NocSif-AP"
+/* SoftAP attach (hostap_attach, run inside esp_wifi_set_mode) draws INTERNAL RAM and panics on a
+ * failed alloc — defer the AP when the internal/DMA pool is this tight (thresholds proven in
+ * gateway.c, which raises the same SoftAP). */
+#define AP_MIN_INT_FREE     6144
+#define AP_MIN_INT_LARGEST  2048
 typedef struct { uint8_t mac[6]; char ip[16]; int8_t rssi; } ap_cli_t;
 static volatile bool      s_ap_active;
 static char               s_ap_ssid[WIFI_SSID_MAX] = AP_SSID_DEF;
@@ -418,12 +434,14 @@ static volatile uint32_t  s_ap_cli_gen;                 /* bumps on a membership
  * Layered on the open software AP; cannot outlive it (ap_teardown stops it). */
 #define PORTAL_LOG_MAX   10                             /* recent interactions kept for the UI  */
 #define PORTAL_LOG_LINE  80
-#define PORTAL_PAGE_MAX  8192                           /* the maximum landing-page bytes read from /sd */
-#define PORTAL_DIR       "/sd/nocsif/wifi/portals"      /* the landing-page library available on the card */
-#define PT_SEL_MAX       64                             /* buffer for the selected page's filename */
-static void               portal_stop(void);            /* forward declaration, used by ap_teardown */
-static char               s_portal_page_sel[PT_SEL_MAX];/* the chosen page's filename; "" means built-in */
-static bool               s_portal_sel_loaded;          /* whether the selection has been primed from NVS */
+#define PORTAL_PAGE_MAX  8192                           /* max landing-page bytes read from /sd */
+#define PORTAL_DIR       "/sd/nocsif/wifi/portals"      /* landing-page library on the card     */
+#define PT_SEL_MAX       64                             /* selected page filename buffer        */
+static void               portal_stop(void);            /* fwd (used by ap_teardown)            */
+static void               ap_napt(bool on);             /* fwd (NAPT re-apply on STA got-IP)    */
+static void               ap_dns_offer(bool self);      /* fwd (DHCP DNS: portal self vs share) */
+static char               s_portal_page_sel[PT_SEL_MAX];/* chosen page filename ("" = built-in) */
+static bool               s_portal_sel_loaded;          /* selection primed from NVS            */
 static volatile bool      s_portal_active;
 static httpd_handle_t     s_httpd;
 static int                s_dns_sock = -1;
@@ -498,6 +516,7 @@ static nocsif_companion_touch_fn_t s_comp_touch_fn;      /* interactive: WS upli
 #define MIR_SUSPECT_US     (3 * 1000 * 1000)              /* ... and after this long, ask the Wi-Fi link check to test the router now */
 #define MIR_RESET_US       (5 * 1000 * 1000)              /* no pipeline progress for this long → reset the pipeline */
 #define MIR_STATE_US       (500 * 1000)                   /* live-state JSON cadence per client                      */
+#define MIR_BUF_IDLE_US    (10 * 1000 * 1000)             /* no viewer for this long → the encoder's PSRAM goes back  */
 #define MIR_TICK_MS        50                             /* the task's own wake cadence while clients are connected */
 #define MIR_Q_MAX          85                             /* adaptive JPEG quality range (step 15)                   */
 #define MIR_Q_MIN          55
@@ -664,11 +683,12 @@ typedef struct {
     uint8_t  data[CAP_SNAP];
 } cap_slot_t;
 
-static cap_slot_t       *s_ring;                 /* in PSRAM, CAP_SLOTS entries, allocated lazily */
-static volatile uint32_t s_ring_head;            /* the consumer index, owned by the parser */
-static volatile uint32_t s_ring_tail;            /* the producer index, owned by the rx callback */
-static volatile uint32_t s_ring_drop;            /* frames dropped because the ring was full */
-static volatile bool     s_parse_active;         /* frames the rx callback copied in and the parser decoded */
+static cap_slot_t       *s_ring;                 /* PSRAM, CAP_SLOTS entries (only while parsing) */
+static nocsif_ring_mark_t s_ring_rx_in, s_ring_parse_in;   /* rx cb / parser is inside s_ring (ring_guard.h) */
+static volatile uint32_t s_ring_head;            /* consumer index (parser)              */
+static volatile uint32_t s_ring_tail;            /* producer index (rx cb)               */
+static volatile uint32_t s_ring_drop;            /* frames dropped (ring full)           */
+static volatile bool     s_parse_active;         /* rx cb copies + parser decodes        */
 static TaskHandle_t      s_parse_task;
 
 static void parse_wep(const cap_slot_t *s, const uint8_t *d);   /* #4 WEP data-frame consumer */
@@ -790,13 +810,14 @@ typedef struct {
     uint8_t  data[PCAP_SNAP];
 } pcap_slot_t;
 
-static pcap_slot_t      *s_pcap_ring;             /* in PSRAM, PCAP_SLOTS entries, allocated lazily */
-static volatile uint32_t s_pcap_head;             /* the consumer index, owned by the writer task */
-static volatile uint32_t s_pcap_tail;             /* the producer index, owned by the rx callback */
-static volatile uint32_t s_pcap_drop;             /* frames dropped because the ring was full */
-static volatile bool     s_pcap_active;           /* frames the rx callback copied in and the writer drained */
-static volatile bool     s_pcap_want;             /* the requested on/off state; the writer owns closing the file */
-static volatile bool     s_pcap_idle = true;      /* whether the writer is parked with no open file, meaning it's safe to delete */
+static pcap_slot_t      *s_pcap_ring;             /* PSRAM, PCAP_SLOTS entries (only while a session is armed) */
+static nocsif_ring_mark_t s_pcap_rx_in;           /* rx cb is inside s_pcap_ring (ring_guard.h) */
+static volatile uint32_t s_pcap_head;             /* consumer index (writer task)         */
+static volatile uint32_t s_pcap_tail;             /* producer index (rx cb)               */
+static volatile uint32_t s_pcap_drop;             /* frames dropped (ring full)           */
+static volatile bool     s_pcap_active;           /* rx cb copies + writer drains         */
+static volatile bool     s_pcap_want;             /* requested on/off (writer owns close) */
+static volatile bool     s_pcap_idle = true;      /* writer parked (no open file) -> safe to delete */
 static TaskHandle_t      s_pcap_task;
 static volatile uint32_t s_pcap_frames;           /* frames written this session */
 static volatile uint32_t s_pcap_bytes;            /* bytes written, including headers */
@@ -1784,6 +1805,10 @@ static void do_got_ip(const esp_netif_ip_info_t *info)
     refresh_strings();
     s_join_state = NOCSIF_WIFI_JOIN_CONNECTED;   /* last: "Done" only once the address + detail line are readable */
     nocsif_signin_link_up();                /* is there a sign-in page in the way? (arms a timer; cheap) */
+    if (s_ap_active) {                       /* APSTA: the AP is up — (re)apply sharing to this fresh uplink */
+        ap_dns_offer(s_portal_active);
+        ap_napt(true);
+    }
 }
 
 /* IP_EVENT_STA_GOT_IP runs on the esp_event default-loop task ("sys_evt"), whose stack is
@@ -2552,16 +2577,14 @@ NOCSIF_HOT static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t typ
         }
     }
 
-    /* Copy-out for the passive parser (M5-P3): management frames carry AP
-     * and probe-request identity, so they get the full early-IE snaplen; data
-     * frames only need to map a client to its AP, so a short snaplen keeps
-     * the ring lightweight against the bulk of the traffic. This does a
-     * bounded memcpy into the SPSC PSRAM ring, dropping (and counting) frames
-     * when it's full so the radio is never blocked. The tail index is
-     * release-stored so the filled slot is visible to the parser before the
-     * publish. (PCAP export uses its own, separate all-frames ring.) */
-    if (s_parse_active && s_ring && p && (type == WIFI_PKT_MGMT || type == WIFI_PKT_DATA)) {
-        uint32_t tail = s_ring_tail;                                    /* the sole producer */
+    /* Copy-out for the passive parser (M5-P3): management frames carry AP + probe-request
+     * identity (full early-IE snaplen); data frames map a client to its AP (only the MAC header
+     * is needed, so a short snaplen keeps the ring light against the bulk of the traffic). A
+     * bounded memcpy into the SPSC PSRAM ring; drop (counted) when full so the radio is never
+     * blocked. Release-store the tail so the filled slot is visible to the parser before the
+     * publish. (PCAP export runs its own separate all-frames ring.) */
+    if (p && (type == WIFI_PKT_MGMT || type == WIFI_PKT_DATA) && nocsif_ring_enter(&s_ring_rx_in, &s_parse_active)) {
+        uint32_t tail = s_ring_tail;                                    /* sole producer */
         uint32_t head = __atomic_load_n(&s_ring_head, __ATOMIC_ACQUIRE);
         if ((tail - head) >= CAP_SLOTS) {
             s_ring_drop++;                                              /* the ring is full */
@@ -2586,16 +2609,15 @@ NOCSIF_HOT static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t typ
             memcpy(slot->data, p->payload, cap);
             __atomic_store_n(&s_ring_tail, tail + 1, __ATOMIC_RELEASE);
         }
+        nocsif_ring_leave(&s_ring_rx_in);
     }
 
-    /* Copy-out for PCAP (M5-P3.3): all frame types, with a larger snaplen,
-     * into the separate PCAP ring. Uses the same O(1) drop-on-full discipline;
-     * the big-stack writer task does the actual SD I/O, never this callback.
-     * An EAPOL-filtered session (M5-P4.1) keeps only the key-exchange and
-     * naming frames. */
-    if (s_pcap_active && s_pcap_ring && p &&
-        pcap_frame_wanted(p->payload, p->rx_ctrl.sig_len, type)) {
-        uint32_t tail = s_pcap_tail;                                    /* the sole producer */
+    /* Copy-out for PCAP (M5-P3·3): ALL frame types, larger snaplen, into the separate PCAP ring.
+     * Same O(1) drop-on-full discipline; the big-stack writer task does the SD I/O, never here. An
+     * EAPOL-filtered session (M5-P4·1) keeps only the key-exchange + naming frames. */
+    if (p && s_pcap_active && pcap_frame_wanted(p->payload, p->rx_ctrl.sig_len, type) &&
+        nocsif_ring_enter(&s_pcap_rx_in, &s_pcap_active)) {
+        uint32_t tail = s_pcap_tail;                                    /* sole producer */
         uint32_t head = __atomic_load_n(&s_pcap_head, __ATOMIC_ACQUIRE);
         if ((tail - head) >= PCAP_SLOTS) {
             s_pcap_drop++;                                              /* the ring is full */
@@ -2611,6 +2633,7 @@ NOCSIF_HOT static void on_promiscuous(void *buf, wifi_promiscuous_pkt_type_t typ
             memcpy(slot->data, p->payload, cap);
             __atomic_store_n(&s_pcap_tail, tail + 1, __ATOMIC_RELEASE);
         }
+        nocsif_ring_leave(&s_pcap_rx_in);
     }
 }
 
@@ -2710,14 +2733,27 @@ static void enter_promiscuous(void)
     refresh_strings();
 }
 
-/* Stops capture but does not restore the STA link; shared by monitor-off and radio-disable. */
+/* Give the parser ring back (~70 KB PSRAM). Wifi worker only, like do_parse_on, with s_parse_active already
+ * cleared. The parser task stays resident and idles; the identity tables stay for the screens that read them. */
+static void parse_ring_free(void)
+{
+    if (s_ring == NULL) return;
+    if (!nocsif_ring_wait_out(&s_ring_rx_in, 200) || !nocsif_ring_wait_out(&s_ring_parse_in, 1000)) {
+        ESP_LOGW(TAG, "parser: ring still in use — kept for the next session");
+        return;
+    }
+    heap_caps_free(s_ring);
+    s_ring = NULL;
+}
+
+/* Stop capture but DO NOT restore the STA link (shared by monitor-off and radio-disable). */
 static void monitor_teardown(void)
 {
     s_pending_monitor = false;
-    s_parse_active = false;                           /* no capture -> stop parsing (ring/task kept) */
+    s_parse_active = false;                           /* no capture -> stop parsing (task kept) */
+    parse_ring_free();
     do_mgmt_tx_off();                                 /* no capture -> stop any management-frame TX  */
     do_wep_off();                                     /* no capture -> stop WEP recovery (worker+replay) */
-    do_beacon_off();                                  /* no capture -> stop any beacon TX            */
     pcap_stop_and_free();                             /* no capture -> stop PCAP + free the writer task */
     if (!s_mon_active) {
         return;
@@ -3273,14 +3309,15 @@ static void wifi_parse_task(void *arg)
 {
     (void)arg;
     for (;;) {
-        if (!s_parse_active || s_ring == NULL) {
+        if (!nocsif_ring_enter(&s_ring_parse_in, &s_parse_active)) {
             vTaskDelay(pdMS_TO_TICKS(100));
             continue;
         }
         uint32_t head = s_ring_head;                       /* the sole consumer */
         uint32_t tail = __atomic_load_n(&s_ring_tail, __ATOMIC_ACQUIRE);
         if (head == tail) {
-            vTaskDelay(pdMS_TO_TICKS(20));                  /* an idle poll */
+            nocsif_ring_leave(&s_ring_parse_in);
+            vTaskDelay(pdMS_TO_TICKS(20));                  /* idle poll */
             continue;
         }
         while (head != tail) {
@@ -3288,6 +3325,7 @@ static void wifi_parse_task(void *arg)
             head++;
         }
         __atomic_store_n(&s_ring_head, head, __ATOMIC_RELEASE);
+        nocsif_ring_leave(&s_ring_parse_in);
     }
 }
 
@@ -3427,6 +3465,7 @@ static void do_parse_off(void)
         return;
     }
     s_parse_active = false;
+    parse_ring_free();
     ESP_LOGI(TAG, "parser off (%d APs seen, %u frames dropped)",
              s_mon_ap_cnt, (unsigned)s_ring_drop);
 }
@@ -3830,6 +3869,11 @@ static void pcap_stop_and_free(void)
         }
         vTaskDeleteWithCaps(s_pcap_task);               /* pairs with xTaskCreateWithCaps: frees the PSRAM stack and TCB */
         s_pcap_task = NULL;
+    }
+    s_pcap_active = false;                              /* again: the writer sets it when its file opens */
+    if (s_pcap_ring && nocsif_ring_wait_out(&s_pcap_rx_in, 200)) {   /* the consumer is gone, the producer is out */
+        heap_caps_free(s_pcap_ring);                    /* ~53 KB PSRAM */
+        s_pcap_ring = NULL;
     }
     if (s_pcap_state == PCAP_REC || s_pcap_state == PCAP_STREAM || s_pcap_state == PCAP_NOHOST) {
         s_pcap_state = PCAP_OFF;
@@ -4336,10 +4380,11 @@ static void do_wep_off(void)
              (unsigned)s_wep_unique, (unsigned)s_wep_replays, (unsigned)s_wep_data_frames);
 }
 
-/* ---- beacon TX (M5-P5·2, active — authorized testing) ------------------------------- *
- * Advertises N decoy networks by transmitting beacon frames, each with a distinct
- * locally-administered BSSID and a generated "NocSif-NN" SSID (deliberately our own name — it does
- * not impersonate a real network). Reuses the P5·1 raw-TX override. */
+/* ---- decoy beacon TX (M5-P5·2 → Software AP, active — authorized testing) ----------- *
+ * While the Software AP is up on the PRIMARY SSID, every OTHER enabled list entry is advertised as a
+ * decoy by injecting a raw beacon frame on WIFI_IF_AP, each with its own locally-administered BSSID.
+ * Decoys are advertisement-only (a single radio cannot make them joinable — see the feasibility note);
+ * the primary is the only joinable AP and beacons itself. Reuses the P5·1 raw-TX override. */
 
 /* A deterministic, unique locally-administered BSSID per decoy index (02:4E:6F:63:hi:lo). */
 static void beacon_bssid(uint8_t out[6], int idx)
@@ -4529,7 +4574,7 @@ void nocsif_wifi_beacon_add_decoys(int n)
     }
 }
 
-/* the count of currently enabled entries — the ones that will actually transmit */
+/* Count of currently-enabled entries (primary + decoys = everything that transmits). */
 static int beacon_enabled_count(void)
 {
     int c = 0;
@@ -4539,33 +4584,94 @@ static int beacon_enabled_count(void)
     return c;
 }
 
-/* Emit one beacon for each ENABLED SSID (esp_timer task, off the LVGL task). Snapshots the enabled
- * entries under the lock into a scratch (esp_timer task is single-threaded), then transmits
- * off-lock — never holding the spinlock across esp_wifi_80211_tx. The scratch is PSRAM (wifi_tables_alloc;
- * a CPU copy only — the frame itself is built in the internal stack buffer f[]). */
+/* The PRIMARY is the real joinable AP, whose SSID is s_ap_ssid. Copy it out under its own lock. */
+static void beacon_primary_ssid(char *out, size_t len)
+{
+    if (!out || !len) return;
+    portENTER_CRITICAL(&s_sap_mux);
+    snprintf(out, len, "%s", s_ap_ssid);
+    portEXIT_CRITICAL(&s_sap_mux);
+}
+
+/* Index of the list entry that is the primary (its SSID == the AP SSID), or -1 if none matches. */
+int nocsif_wifi_beacon_primary_index(void)
+{
+    beacon_ensure_loaded();
+    char pri[WIFI_SSID_MAX];
+    beacon_primary_ssid(pri, sizeof pri);
+    int idx = -1;
+    portENTER_CRITICAL(&s_bcn_mux);
+    for (int i = 0; i < s_bcn_cnt; i++) {
+        if (strcmp(s_bcn[i].ssid, pri) == 0) { idx = i; break; }
+    }
+    portEXIT_CRITICAL(&s_bcn_mux);
+    return idx;
+}
+
+/* Make list entry `idx` the primary (the real joinable AP): point the AP SSID at that entry's name.
+ * A running AP re-applies the SSID live (nocsif_wifi_ap_set_ssid posts CMD_AP_ON). */
+void nocsif_wifi_beacon_set_primary(int idx)
+{
+    beacon_ensure_loaded();
+    char ssid[WIFI_SSID_MAX] = "";
+    portENTER_CRITICAL(&s_bcn_mux);
+    if (idx >= 0 && idx < s_bcn_cnt) { snprintf(ssid, sizeof ssid, "%s", s_bcn[idx].ssid); }
+    portEXIT_CRITICAL(&s_bcn_mux);
+    if (ssid[0]) { nocsif_wifi_ap_set_ssid(ssid); s_bcn_gen++; }
+}
+
+/* Decoy frames transmitted this session + the ~1 s rate (for the Software AP screen stats). */
+uint32_t nocsif_wifi_beacon_frames(void) { return s_bcn_frames; }
+uint32_t nocsif_wifi_beacon_rate(void)   { return s_bcn_rate; }
+uint32_t nocsif_wifi_beacon_drops(void)  { return s_bcn_drops; }
+
+/* Public count of enabled entries (primary + decoys) — the share gate allows share only when <= 1. */
+int nocsif_wifi_beacon_enabled_count(void) { beacon_ensure_loaded(); return beacon_enabled_count(); }
+
+/* Emit one beacon for each ENABLED, NON-PRIMARY SSID (esp_timer task, off the LVGL task). Snapshots
+ * the decoy entries under the lock into a scratch (esp_timer task is single-threaded), then transmits
+ * off-lock on WIFI_IF_AP — never holding the spinlock across esp_wifi_80211_tx. The scratch is PSRAM
+ * (wifi_tables_alloc; a CPU copy only — the frame itself is built in the internal stack buffer f[]). */
 static bcn_entry_t *s_bcn_snap;                 /* PSRAM [BCN_MAX] */
 static void beacon_tx_fire(void)
 {
-    if (!s_bcn_active || !s_mon_active || s_bcn_snap == NULL) {
+    if (!s_bcn_active || !s_ap_active || s_bcn_snap == NULL) {
         return;
     }
+    char pri[WIFI_SSID_MAX];
+    beacon_primary_ssid(pri, sizeof pri);               /* takes/releases s_sap_mux before s_bcn_mux */
     int m = 0;
     portENTER_CRITICAL(&s_bcn_mux);
     for (int i = 0; i < s_bcn_cnt; i++) {
-        if (s_bcn[i].en) { s_bcn_snap[m++] = s_bcn[i]; }
+        if (s_bcn[i].en && strcmp(s_bcn[i].ssid, pri) != 0) { s_bcn_snap[m++] = s_bcn[i]; }
     }
     portEXIT_CRITICAL(&s_bcn_mux);
 
-    uint8_t f[80];
-    int ch = (s_mon_chan >= 1 && s_mon_chan <= 13) ? s_mon_chan : 1;
-    for (int i = 0; i < m; i++) {
+    if (m <= 0) {
+        return;
+    }
+    /* Round-robin: emit only a small batch of decoys per tick (not the whole list). Bursting all m
+     * frames back-to-back overflowed the shared ESP TX queue — ~54% dropped with NO_MEM — and that
+     * same full queue starved the AP's own auth/assoc responses during a client join. A capped batch
+     * keeps queue headroom so joins succeed; each decoy still beacons ~2.5/s (visible in scans). */
+    uint8_t f[96];                                      /* max frame = 83 B (32-char SSID); round up */
+    int ch = (s_ap_channel >= 1 && s_ap_channel <= 13) ? s_ap_channel : 1;
+    if (s_bcn_cursor >= m) {
+        s_bcn_cursor = 0;                               /* list shrank since the last tick */
+    }
+    int per = (m < BCN_TX_PER_TICK) ? m : BCN_TX_PER_TICK;
+    for (int k = 0; k < per; k++) {
+        int i = (s_bcn_cursor + k) % m;
         uint8_t bssid[6];
-        beacon_bssid(bssid, i);
+        beacon_bssid(bssid, i + 1);                     /* +1: keep decoy BSSIDs off the AP's own index */
         int len = beacon_build(f, bssid, s_bcn_snap[i].ssid, (uint8_t)ch);
-        if (esp_wifi_80211_tx(WIFI_IF_STA, f, len, false) == ESP_OK) {
+        if (esp_wifi_80211_tx(WIFI_IF_AP, f, len, false) == ESP_OK) {
             s_bcn_frames++;
+        } else {
+            s_bcn_drops++;                              /* queue full — would also starve assoc */
         }
     }
+    s_bcn_cursor = (s_bcn_cursor + per) % m;            /* advance for the next tick */
 }
 
 static void beacon_tx_tick(void *arg)
@@ -4584,43 +4690,33 @@ static void beacon_tx_tick(void *arg)
     }
 }
 
-static void do_beacon_on(void)
+/* Start the decoy-beacon timer — called from do_ap_on once the AP is up. Idempotent; the tick emits
+ * one beacon per enabled non-primary entry every 100 ms (fires nothing when there are no decoys). */
+static void decoys_start(void)
 {
     if (s_bcn_active) {
         return;
     }
-    if (nocsif_radios_off()) {
+    if (nocsif_radios_off() || !s_ap_active) {
         return;
     }
-    if (beacon_enabled_count() <= 0) {                  /* nothing to advertise */
-        ESP_LOGW(TAG, "beacon: no enabled SSIDs; not starting");
-        return;
-    }
-    if (!s_mon_active && !s_pending_monitor) {          /* the radio must be up on a channel */
-        do_monitor_on();
-    }
-    if (!s_mon_active && !s_pending_monitor) {
-        ESP_LOGW(TAG, "beacon: monitor did not start");
-        return;
-    }
-    do_mon_chan(s_mon_chan);                            /* holds a channel so the decoys appear stable */
     s_bcn_frames = 0;
     s_bcn_rate = 0;
     s_bcn_rate_base = 0;
     s_bcn_rate_t0 = esp_timer_get_time();
     if (s_bcn_timer == NULL) {
-        const esp_timer_create_args_t a = { .callback = beacon_tx_tick, .name = "wifibeacon" };
+        const esp_timer_create_args_t a = { .callback = beacon_tx_tick, .name = "wifidecoy" };
         if (esp_timer_create(&a, &s_bcn_timer) != ESP_OK) {
-            ESP_LOGE(TAG, "beacon: timer create failed");
+            ESP_LOGE(TAG, "decoys: timer create failed");
             return;
         }
     }
     s_bcn_active = true;
-    esp_timer_start_periodic(s_bcn_timer, 100000);      /* 100ms, so each SSID gets beaconed roughly 10x/s */
-    ESP_LOGW(TAG, "beacon-tx ON (%d SSIDs, ch %d)", beacon_enabled_count(), s_mon_chan);
+    esp_timer_start_periodic(s_bcn_timer, 100000);      /* 100 ms → each decoy beaconed ~10x/s */
+    ESP_LOGW(TAG, "decoy TX ON (ch %d)", s_ap_channel);
 }
 
-static void do_beacon_off(void)
+static void decoys_stop(void)
 {
     if (!s_bcn_active) {
         return;
@@ -4629,7 +4725,7 @@ static void do_beacon_off(void)
     if (s_bcn_timer) {
         esp_timer_stop(s_bcn_timer);
     }
-    ESP_LOGI(TAG, "beacon-tx OFF (%u frames)", (unsigned)s_bcn_frames);
+    ESP_LOGI(TAG, "decoy TX OFF (%u frames)", (unsigned)s_bcn_frames);
 }
 
 /* ---- software access point (M5-P5.3, active — authorized testing) ---- */
@@ -4668,6 +4764,15 @@ static void apply_ap_config(void)
     snprintf((char *)wc.ap.ssid, sizeof wc.ap.ssid, "%s", ssid);
     wc.ap.ssid_len       = (uint8_t)strlen((char *)wc.ap.ssid);
     wc.ap.channel        = (uint8_t)((s_ap_channel >= 1 && s_ap_channel <= 13) ? s_ap_channel : 1);
+    /* APSTA single radio: the AP can only be on ONE channel, and that is the STA's while it is linked.
+     * Follow the uplink (ignore the user's channel pref) so the association succeeds; the raw decoy
+     * beacons ride this same channel. When the STA is unlinked, keep the configured channel. */
+    if (nocsif_wifi_connected()) {
+        uint8_t pri = 0; wifi_second_chan_t sec;
+        if (esp_wifi_get_channel(&pri, &sec) == ESP_OK && pri >= 1 && pri <= 13) {
+            wc.ap.channel = pri;
+        }
+    }
     wc.ap.authmode       = WIFI_AUTH_OPEN;            /* open AP (software AP · captive portal), as shipped */
     wc.ap.ssid_hidden    = s_ap_hidden ? 1 : 0;
     wc.ap.max_connection = (uint8_t)((s_ap_maxconn >= 1 && s_ap_maxconn <= AP_CLI_MAX) ? s_ap_maxconn : 4);
@@ -4726,15 +4831,72 @@ static void ap_tick(void *arg)
     }
 }
 
-/* Drops the AP to a stopped radio in STA mode, without restarting it.
- * Shared by the Stop path — do_ap_off, which then restarts STA and
- * rejoins — and by the STA entry points, which start their own STA flow
- * afterward. */
+/* Choose the DNS the SoftAP's DHCP hands joined clients. Portal mode points them at the watch itself
+ * (192.168.4.1) so the captive-portal :53 redirector answers; share mode points them at the STA's
+ * upstream resolver so NAPT forwards real lookups and the phone gets working internet instead of
+ * "connected, no internet". The DHCP option can only change while dhcps is stopped. */
+static void ap_dns_offer(bool self)
+{
+    if (s_ap_netif == NULL) {
+        return;
+    }
+    esp_netif_dns_info_t dns = { 0 };
+    dns.ip.type = ESP_IPADDR_TYPE_V4;
+    if (self) {
+        esp_netif_ip_info_t ipi;
+        if (esp_netif_get_ip_info(s_ap_netif, &ipi) != ESP_OK) {
+            return;
+        }
+        dns.ip.u_addr.ip4.addr = ipi.ip.addr;                      /* the AP's own IP (192.168.4.1) */
+    } else if (s_netif == NULL
+               || esp_netif_get_dns_info(s_netif, ESP_NETIF_DNS_MAIN, &dns) != ESP_OK
+               || dns.ip.u_addr.ip4.addr == 0) {
+        dns.ip.type = ESP_IPADDR_TYPE_V4;
+        dns.ip.u_addr.ip4.addr = 0x01010101;                       /* fallback 1.1.1.1 (byte-symmetric) */
+    }
+    esp_netif_dhcps_stop(s_ap_netif);
+    esp_netif_set_dns_info(s_ap_netif, ESP_NETIF_DNS_MAIN, &dns);
+    uint8_t offer_dns = 2;                                          /* OFFER_DNS (dhcps_offer_t)         */
+    esp_netif_dhcps_option(s_ap_netif, ESP_NETIF_OP_SET, ESP_NETIF_DOMAIN_NAME_SERVER,
+                           &offer_dns, sizeof offer_dns);
+    esp_netif_dhcps_start(s_ap_netif);
+}
+
+/* Layer NAPT (internet sharing) over the already-raised AP: forward the AP subnet out through the STA
+ * uplink. Needs a live uplink, so this is also re-applied from the got-IP handler when the STA links
+ * or relinks while the AP is up. Safe to call when NAPT isn't built in — logs and no-ops. */
+static void ap_napt(bool on)
+{
+#if defined(CONFIG_LWIP_IPV4_NAPT)
+    if (on) {
+        if (s_ap_netif == NULL || !nocsif_wifi_connected()) {
+            return;
+        }
+        esp_err_t ne = esp_netif_napt_enable(s_ap_netif);
+        if (ne != ESP_OK) {
+            ESP_LOGE(TAG, "software AP napt_enable: %s (LWIP_IP_FORWARD / IPV4_NAPT?)", esp_err_to_name(ne));
+        } else {
+            ESP_LOGW(TAG, "software AP share ON: %s -> %s",
+                     s_ap_ip[0] ? s_ap_ip : "AP", nocsif_wifi_ip_str());
+        }
+    } else if (s_ap_netif) {
+        esp_netif_napt_disable(s_ap_netif);
+    }
+#else
+    if (on) {
+        ESP_LOGE(TAG, "NAPT not built: set CONFIG_LWIP_IP_FORWARD=y + CONFIG_LWIP_IPV4_NAPT=y");
+    }
+#endif
+}
+
+/* Drop the AP (APSTA -> STA), keeping the live STA uplink. Shared by the Stop path (do_ap_off) and the
+ * STA entry points. The station is NOT stopped — AP-only used to, and the link never came back cleanly. */
 static void ap_teardown(void)
 {
     if (!s_ap_active) {
         return;
     }
+    decoys_stop();                                    /* decoys ride on the AP channel — drop them first */
     companion_stop();                                 /* §4.8a: the companion surface rides on the AP too */
     portal_stop();                                    /* the portal rides on the AP — drop it first */
     if (s_ap_timer) {
@@ -4745,10 +4907,9 @@ static void ap_teardown(void)
     s_ap_cli_i = 0;
     s_ap_cli_gen++;
     s_ap_ip[0] = '\0';
-    esp_wifi_stop();                                  /* AP_STOP */
-    s_sta_started = false;
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_STA));
-    publish_current_mac();                            /* puts the station MAC back into the readout */
+    ap_napt(false);                                  /* stop forwarding before the AP drops */
+    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_STA));  /* drop the AP, KEEP the live STA link */
+    publish_current_mac();                            /* STA MAC back in the readout */
     ESP_LOGI(TAG, "software AP OFF");
 }
 
@@ -4785,16 +4946,13 @@ static void do_ap_on(void)
         return;
     }
 
-    /* with only one radio: suspends capture plus the STA link, remembering it so Stop can restore it later */
+    /* Single radio, but keep the STA uplink LIVE: run station + AP together (APSTA). AP-only stopped
+     * the STA and then FAILED the association handshake (phones logged "unsuccessful auth/assoc"); the
+     * proven joinable path (gateway.c) instead rides the running STA and shares its internet over NAPT.
+     * We do the same so the real AP is joinable AND shares the watch's connection. The AP and the raw
+     * monitor are still mutually exclusive, so drop capture first; the STA link is left untouched. */
     s_ap_prev_connected = s_connected;
     monitor_teardown();
-    s_want_connect = false;                           /* the disconnect handler must not retry after this */
-    if (s_connected || s_sta_started) {
-        esp_wifi_disconnect();
-    }
-    s_connected = false;
-    s_join_state = NOCSIF_WIFI_JOIN_IDLE;
-    clear_netinfo();
 
     if (s_ap_netif == NULL) {
         s_ap_netif = ap_netif_acquire();                   /* reuse the singleton AP netif if one exists */
@@ -4806,21 +4964,45 @@ static void do_ap_on(void)
         }
     }
 
-    if (s_sta_started) {
-        esp_wifi_stop();                              /* a clean mode switch; the STA_STOP event follows */
-        s_sta_started = false;
+    /* hostap_attach (inside esp_wifi_set_mode) draws INTERNAL RAM and panics on a failed alloc — defer
+     * if the internal/DMA pool is tight, exactly as the gateway does before raising its SoftAP. */
+    {
+        const size_t int_free    = heap_caps_get_free_size(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        const size_t int_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA);
+        if (int_free < AP_MIN_INT_FREE || int_largest < AP_MIN_INT_LARGEST) {
+            ESP_LOGW(TAG, "software AP deferred: internal RAM %u B free / %u B largest (needs %u / %u)",
+                     (unsigned)int_free, (unsigned)int_largest,
+                     (unsigned)AP_MIN_INT_FREE, (unsigned)AP_MIN_INT_LARGEST);
+            publish_status("wait");
+            publish_detail("Low memory — tap Start again.");
+            return;
+        }
     }
-    ESP_ERROR_CHECK_WITHOUT_ABORT(esp_wifi_set_mode(WIFI_MODE_AP));
-    apply_ap_config();
 
-    esp_err_t e = esp_wifi_start();
+    /* Ride the running STA: add the AP by switching to APSTA WITHOUT stopping the radio (keeps the link
+     * up). If the radio isn't up yet (AP started with no uplink), start it so the AP exists and the STA
+     * can (re)join the saved network for the shared uplink. */
+    esp_err_t e = esp_wifi_set_mode(WIFI_MODE_APSTA);
     if (e != ESP_OK) {
-        ESP_LOGE(TAG, "esp_wifi_start (AP): %s", esp_err_to_name(e));
+        ESP_LOGE(TAG, "esp_wifi_set_mode (APSTA): %s", esp_err_to_name(e));
         publish_status("err");
         publish_detail("AP failed to start.");
-        esp_wifi_set_mode(WIFI_MODE_STA);             /* leave a sane mode behind on any exit path */
+        esp_wifi_set_mode(WIFI_MODE_STA);
         return;
     }
+    if (!s_sta_started) {
+        e = esp_wifi_start();
+        if (e != ESP_OK) {
+            ESP_LOGE(TAG, "esp_wifi_start (APSTA): %s", esp_err_to_name(e));
+            publish_status("err");
+            publish_detail("AP failed to start.");
+            esp_wifi_set_mode(WIFI_MODE_STA);
+            return;
+        }
+        s_sta_started = true;
+        s_want_connect = true;                        /* join the saved network for the shared uplink */
+    }
+    apply_ap_config();                                /* SSID/hidden + channel matched to the STA */
 
     uint8_t apmac[6];                                 /* the AP's own MAC and gateway IP, for the readout */
     if (esp_wifi_get_mac(WIFI_IF_AP, apmac) == ESP_OK) {
@@ -4833,7 +5015,13 @@ static void do_ap_on(void)
         snprintf(s_ap_ip, sizeof s_ap_ip, IPSTR, IP2STR(&ipinfo.ip));
     }
 
-    s_ap_cli_cnt[0] = s_ap_cli_cnt[1] = 0;            /* starts with an empty client list */
+    /* Internet sharing + reachable DNS for joined clients. Portal mode runs its own :53 redirector and
+     * wants clients pointed at the watch, so hand DNS by mode; NAPT forwards the AP subnet out through
+     * the uplink (re-applied from got-IP if the STA links later). */
+    ap_dns_offer(s_portal_active);
+    ap_napt(true);
+
+    s_ap_cli_cnt[0] = s_ap_cli_cnt[1] = 0;            /* start with an empty client list */
     s_ap_cli_i = 0;
     s_ap_cli_gen++;
     if (s_ap_timer == NULL) {
@@ -4846,10 +5034,14 @@ static void do_ap_on(void)
 
     s_ap_active = true;
     s_enabled = true;
+    uint8_t ap_ch = (uint8_t)((s_ap_channel >= 1 && s_ap_channel <= 13) ? s_ap_channel : 1);
+    { uint8_t pri = 0; wifi_second_chan_t sec;        /* APSTA: the AP rides the STA's channel when linked */
+      if (nocsif_wifi_connected() && esp_wifi_get_channel(&pri, &sec) == ESP_OK && pri >= 1 && pri <= 13) ap_ch = pri; }
     ESP_LOGW(TAG, "software AP ON: \"%s\" ch %d %s (max %d) ip %s; int-dma free=%u",
-             s_ap_ssid, s_ap_channel, s_ap_hidden ? "hidden" : "visible",
+             s_ap_ssid, ap_ch, s_ap_hidden ? "hidden" : "visible",
              s_ap_maxconn, s_ap_ip[0] ? s_ap_ip : "?",
              (unsigned)nocsif_int_dma_free());
+    decoys_start();                                   /* advertise the enabled non-primary list entries */
     refresh_strings();
 }
 
@@ -4858,18 +5050,23 @@ static void do_ap_off(void)
     if (!s_ap_active) {
         return;
     }
-    bool rejoin = s_ap_prev_connected && s_ssid[0] && s_autojoin;
-    ap_teardown();                                    /* the radio is now stopped, in STA mode */
-    s_want_connect = rejoin;
-    if (rejoin) {
-        s_retry = 0;
-        s_auth_fail = false;
-        s_join_state = NOCSIF_WIFI_JOIN_JOINING;
-        apply_config();
-    }
-    ensure_started();                                 /* STA_START fires, and try_connect() runs if a link is still wanted */
-    if (s_sta_started && rejoin) {
-        try_connect();
+    bool was_linked = s_connected;                    /* APSTA kept the STA up through the AP */
+    ap_teardown();                                    /* drops the AP (APSTA -> STA), link still live */
+    if (was_linked) {
+        s_want_connect = true;                        /* keep the uplink — no reconnect needed */
+    } else {
+        bool rejoin = s_ap_prev_connected && s_ssid[0] && s_autojoin;
+        s_want_connect = rejoin;
+        if (rejoin) {
+            s_retry = 0;
+            s_auth_fail = false;
+            s_join_state = NOCSIF_WIFI_JOIN_JOINING;
+            apply_config();
+        }
+        ensure_started();                             /* STA_START -> try_connect() if wanted */
+        if (s_sta_started && rejoin) {
+            try_connect();
+        }
     }
     refresh_strings();
 }
@@ -6000,7 +6197,7 @@ static void mir_telemetry(int64_t t0, uint32_t bytes, uint32_t area, int parts, 
     }
 }
 
-/* Lazily allocate frame buffer bi's PSRAM (kept for the session). */
+/* Lazily allocate frame buffer bi's PSRAM (kept while there is a viewer: mir_bufs_free). */
 static bool mir_buf_alloc(mir_buf_t *m)
 {
     if (!m->base) {
@@ -6008,6 +6205,30 @@ static bool mir_buf_alloc(mir_buf_t *m)
         m->data = m->base ? (uint8_t *)(((uintptr_t)m->base + 15) & ~(uintptr_t)15) : NULL;
     }
     return m->data != NULL;
+}
+
+/* Give the encoder's PSRAM back: both frame buffers (262 KB) and, after a JPEG session, its input snapshot (up to
+ * 426 KB) + stripe. Caller holds s_mir_lock and no viewer is connected, so no send cursor points into a frame (only
+ * the mirror task sets those). A joiner starts from a keyframe, which allocates again. */
+static void mir_bufs_free(void)
+{
+    if (!s_mb) return;
+    uint8_t *old[MIR_BUFS];
+    bool any = s_jraw_base != NULL || s_jblk_base != NULL;
+    taskENTER_CRITICAL(&s_ws_mux);
+    for (int b = 0; b < MIR_BUFS; b++) {
+        old[b] = s_mb[b].base;
+        s_mb[b].base = s_mb[b].data = NULL;
+        s_mb[b].len = 0; s_mb[b].seq = 0; s_mb[b].from = 0;
+        if (old[b]) any = true;
+    }
+    taskEXIT_CRITICAL(&s_ws_mux);
+    if (!any) return;
+    if (s_enc) { jpeg_enc_close(s_enc); s_enc = NULL; }
+    for (int b = 0; b < MIR_BUFS; b++) heap_caps_free(old[b]);
+    heap_caps_free(s_jraw_base); s_jraw_base = s_jraw = NULL; s_jraw_cap = 0;
+    heap_caps_free(s_jblk_base); s_jblk_base = s_jblk = NULL; s_jblk_cap = 0;
+    ESP_LOGI(TAG, "mirror: encoder buffers released (psram free %u)", (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM));
 }
 
 /* ---- NQ: lossless RGB565 tile frames (the default codec since 2026-10-12) ------------------------------- *
@@ -6455,11 +6676,15 @@ static void mir_round(void)
     int64_t now = esp_timer_get_time();
     for (int i = 0; i < COMP_WS_MAX; i++) s_txb_left[i] = s_mir_txb;   /* this round's write budget per client */
     mir_pump_all();
-    if (nocsif_wifi_companion_ws_clients() == 0) {            /* nobody watching: idle (frames kept; a joiner gets a keyframe) */
+    static int64_t s_noview_us;                            /* when the last viewer was gone (0 = there is one) */
+    if (nocsif_wifi_companion_ws_clients() == 0) {            /* nobody watching: idle (a joiner gets a keyframe) */
         s_mir_pending = false;
         s_mir_progress_us = now;
+        if (s_noview_us == 0) s_noview_us = now;
+        else if (now - s_noview_us > MIR_BUF_IDLE_US) mir_bufs_free();
         return;
     }
+    s_noview_us = 0;
     if (s_mir_pending && now - s_mir_progress_us > MIR_RESET_US) mir_reset("no progress");
     mir_start_idle();
     mir_pump_all();
@@ -6530,6 +6755,7 @@ static void mir_round(void)
             mir_start_idle();
             mir_pump_all();
         }
+        nocsif_ui_mirror_release();                        /* the frame is encoded: ui.c may free it once nobody watches */
     }
     now = esp_timer_get_time();
     mir_state_frames(now);
@@ -6742,15 +6968,17 @@ static bool mir_start(void)
 static void mir_stop(void)
 {
     s_mir_enabled = false;
-    if (s_mir_lock) xSemaphoreTake(s_mir_lock, pdMS_TO_TICKS(1500));
+    const bool locked = s_mir_lock && xSemaphoreTake(s_mir_lock, pdMS_TO_TICKS(1500)) == pdTRUE;
     taskENTER_CRITICAL(&s_ws_mux);
     memset(s_ws_fds, 0, sizeof s_ws_fds);
     if (s_ws_tx) {
         for (int i = 0; i < COMP_WS_MAX; i++) { uint32_t g = s_ws_tx[i].gen + 1; memset(&s_ws_tx[i], 0, sizeof s_ws_tx[i]); s_ws_tx[i].gen = g; s_ws_tx[i].buf = -1; }
     }
     taskEXIT_CRITICAL(&s_ws_mux);
+    if (!locked) return;                              /* a round is still running (or never started): it owns the encoder */
+    mir_bufs_free();
     if (s_enc) { jpeg_enc_close(s_enc); s_enc = NULL; }
-    if (s_mir_lock) xSemaphoreGive(s_mir_lock);
+    xSemaphoreGive(s_mir_lock);
 }
 
 static void companion_mdns_up(void)
@@ -7250,6 +7478,7 @@ static void do_portal_on(void)
     }
 
     s_portal_active = true;
+    ap_dns_offer(true);                                  /* captive portal: point clients at the watch's :53 */
     ESP_LOGW(TAG, "captive portal ON (dns=%s http=80 sd=%s); int-dma free=%u",
              s_dns_task ? "up" : "off", s_portal_sd_ok ? "yes" : "no",
              (unsigned)nocsif_int_dma_free());
@@ -7259,6 +7488,9 @@ static void do_portal_on(void)
 static void do_portal_off(void)
 {
     portal_stop();
+    if (s_ap_active) {
+        ap_dns_offer(false);                             /* portal off: hand clients the sharing resolver again */
+    }
     refresh_strings();
 }
 
@@ -7860,8 +8092,6 @@ static void wifi_task(void *arg)
         case CMD_MGMTTX_TARGET: do_mgmt_tx_target(c.mac, (int)c.arg, c.ssid); break;
         case CMD_WEP_ON:        do_wep_on(c.mac, (int)c.arg, (int)c.arg2, c.ssid); break;
         case CMD_WEP_OFF:       do_wep_off(); do_monitor_off(); break;   /* stop + restore the STA link */
-        case CMD_BEACON_ON:     do_beacon_on(); break;
-        case CMD_BEACON_OFF:    do_beacon_off(); break;
         case CMD_EXPORT_HC:     do_export_hc(); break;
         /* §4.8a: the software AP + portal are mutually exclusive with the companion surface (which owns
          * port 80) — fully cycle companion off first, then clear its SSID override. */
@@ -8192,11 +8422,10 @@ const char *nocsif_wifi_mgmt_tx_tag_str(void)
     return s_tx_have_target ? "armed" : "off";
 }
 
-/* ---- beacon TX requests and state (M5-P5.2, active; the list API is defined alongside the beacon TX code) ---- */
-void nocsif_wifi_request_beacon(bool on)           { post(on ? CMD_BEACON_ON : CMD_BEACON_OFF, NULL, NULL); }
+/* ---- transmit-list state (M5-P5·2 → Software AP; list + primary API defined with the decoy TX code).
+ * "Decoys active" = the injection timer is running (it runs while the AP is up). Frame count + rate
+ * getters live with the decoy TX code above. --------------------------------------------------- */
 bool nocsif_wifi_beacon_active(void)               { return s_bcn_active; }
-uint32_t nocsif_wifi_beacon_frames(void)           { return s_bcn_frames; }
-uint32_t nocsif_wifi_beacon_rate(void)             { return s_bcn_rate; }
 
 const char *nocsif_wifi_beacon_tag_str(void)
 {

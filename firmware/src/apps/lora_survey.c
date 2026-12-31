@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "i18n.h"
 #include "apps/apps.h"
 #include "ui.h"
 #include "ui_theme.h"
@@ -100,7 +101,7 @@ static void lora_survey_tick(lv_timer_t *t)
     if (!s_bs->dragging) {
         float win_lo = nocsif_lora_survey_lo_mhz(), win_hi = nocsif_lora_survey_hi_mhz();
         if (s_bs->range_lbl) {
-            char rb[40]; snprintf(rb, sizeof rb, "%.0f\xE2\x80\x93%.0f MHz", (double)win_lo, (double)win_hi);
+            char rb[40]; snprintf(rb, sizeof rb, TR("%.0f\xE2\x80\x93%.0f MHz"), (double)win_lo, (double)win_hi);
             if (strcmp(lv_label_get_text(s_bs->range_lbl), rb) != 0) lv_label_set_text(s_bs->range_lbl, rb);
         }
         float st[3] = { win_lo, (win_lo + win_hi) / 2.0f, win_hi };
@@ -114,9 +115,9 @@ static void lora_survey_tick(lv_timer_t *t)
     bool have = nocsif_lora_survey_snapshot(&s);
     char buf[96];
 
-    if (have) snprintf(buf, sizeof buf, "%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " %d signal%s",
+    if (have) snprintf(buf, sizeof buf, TR("%lu sweeps " NOCSIF_DOT " floor %d dBm " NOCSIF_DOT " %d signal%s"),
                        (unsigned long)s.sweeps, s.floor, s.nsig, s.nsig == 1 ? "" : "s");
-    else      snprintf(buf, sizeof buf, "surveying the band\xE2\x80\xA6");
+    else      snprintf(buf, sizeof buf, TR("surveying the band\xE2\x80\xA6"));
     if (strcmp(lv_label_get_text(s_bs->status), buf) != 0) lv_label_set_text(s_bs->status, buf);
 
     /* Max-hold spectrum: bar height = peak (the envelope of energy ever seen); colour marks live
@@ -150,11 +151,11 @@ static void lora_survey_tick(lv_timer_t *t)
         if (i < n) {
             lv_obj_clear_flag(r->row, LV_OBJ_FLAG_HIDDEN);
             char name[24];
-            snprintf(name, sizeof name, "%.2f MHz", (double)nocsif_lora_survey_freq_mhz(s.sig[i].bin));
+            snprintf(name, sizeof name, TR("%.2f MHz"), (double)nocsif_lora_survey_freq_mhz(s.sig[i].bin));
             if (strcmp(lv_label_get_text(r->name), name) != 0) lv_label_set_text(r->name, name);
             char meta[72];
             double wide = s.sig[i].span_bins * 0.5;
-            snprintf(meta, sizeof meta, "%d dBm " NOCSIF_DOT " %.1f MHz " NOCSIF_DOT " %lu hits",
+            snprintf(meta, sizeof meta, TR("%d dBm " NOCSIF_DOT " %.1f MHz " NOCSIF_DOT " %lu hits"),
                      s.sig[i].peak_rssi, wide, (unsigned long)s.sig[i].hits);
             if (strcmp(lv_label_get_text(r->meta), meta) != 0) lv_label_set_text(r->meta, meta);
             nocsif_app_live_row_bars(r, (int8_t)s.sig[i].peak_rssi);
@@ -212,7 +213,7 @@ static void bs_drag_cb(lv_event_t *e)
         if (lo < NOCSIF_LORA_RANGE_MIN_MHZ) { lo = NOCSIF_LORA_RANGE_MIN_MHZ; hi = lo + span; }
         if (hi > NOCSIF_LORA_RANGE_MAX_MHZ) { hi = NOCSIF_LORA_RANGE_MAX_MHZ; lo = hi - span; }
         s_bs->drag_lo = lo; s_bs->drag_hi = hi;
-        if (s_bs->range_lbl) { char rb[40]; snprintf(rb, sizeof rb, "%.1f\xE2\x80\x93%.1f MHz", (double)lo, (double)hi);
+        if (s_bs->range_lbl) { char rb[40]; snprintf(rb, sizeof rb, TR("%.1f\xE2\x80\x93%.1f MHz"), (double)lo, (double)hi);
                               lv_label_set_text(s_bs->range_lbl, rb); }
         float st[3] = { lo, (lo + hi) / 2.0f, hi };
         for (int i = 0; i < 3; i++) if (s_bs->scale[i]) {
@@ -236,7 +237,7 @@ static lv_obj_t *survey_enter(void *arg)
 
     lv_obj_t *content;
     lv_obj_t *scr = nocsif_screen_scaffold(
-        "Band Survey", "sx1262 " NOCSIF_DOT " 902\xE2\x80\x93""928 MHz " NOCSIF_DOT " 500 kHz bins", &content);
+        TR("Band Survey"), TR("sx1262 " NOCSIF_DOT " 902\xE2\x80\x93""928 MHz " NOCSIF_DOT " 500 kHz bins"), &content);
     s_bs->scr = scr;                  /* top-of-stack guard reference for the tick */
     lv_obj_set_style_pad_hor(content, 26, 0);
     lv_obj_clear_flag(content, LV_OBJ_FLAG_SCROLL_ELASTIC | LV_OBJ_FLAG_SCROLL_MOMENTUM);
@@ -244,13 +245,13 @@ static lv_obj_t *survey_enter(void *arg)
     s_bs->status = lv_label_create(content);
     lv_obj_add_style(s_bs->status, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(s_bs->status, NOCSIF_STEEL, 0);
-    lv_label_set_text(s_bs->status, "starting\xE2\x80\xA6");
+    lv_label_set_text(s_bs->status, TR("starting\xE2\x80\xA6"));
     lv_obj_set_style_pad_bottom(s_bs->status, 6, 0);
 
     /* Range row — the current survey window; tap to change band / zoom (presets + custom center/span). */
-    { char rb[40]; snprintf(rb, sizeof rb, "%.0f\xE2\x80\x93%.0f MHz",
+    { char rb[40]; snprintf(rb, sizeof rb, TR("%.0f\xE2\x80\x93%.0f MHz"),
                             (double)nocsif_lora_survey_lo_mhz(), (double)nocsif_lora_survey_hi_mhz());
-      lv_obj_t *rr = nocsif_app_action_row(content, "Range", NOCSIF_VIOLET, rb, &s_bs->range_lbl, nocsif_app_lora_range_open_cb, NULL);
+      lv_obj_t *rr = nocsif_app_action_row(content, TR("Range"), NOCSIF_VIOLET, rb, &s_bs->range_lbl, nocsif_app_lora_range_open_cb, NULL);
       lv_obj_set_width(rr, lv_pct(100));
       lv_obj_set_style_pad_bottom(rr, 6, 0); }
 
@@ -306,13 +307,13 @@ static lv_obj_t *survey_enter(void *arg)
     }
 
     lv_obj_t *drag_hint = lv_label_create(content);   /* discoverability: the band pans on a hold-drag */
-    lv_label_set_text(drag_hint, "hold + drag the band to retune");
+    lv_label_set_text(drag_hint, TR("hold + drag the band to retune"));
     lv_obj_add_style(drag_hint, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(drag_hint, NOCSIF_ASH, 0);
     lv_obj_set_style_pad_top(drag_hint, 4, 0);
 
     lv_obj_t *cap = lv_label_create(content);
-    lv_label_set_text(cap, "detected signals " NOCSIF_DOT " tap to hunt");
+    lv_label_set_text(cap, TR("detected signals " NOCSIF_DOT " tap to hunt"));
     lv_obj_add_style(cap, &nocsif_style_font_caption, 0);
     lv_obj_set_style_text_color(cap, NOCSIF_STEEL, 0);
     lv_obj_set_style_pad_top(cap, 12, 0);
@@ -334,7 +335,7 @@ static lv_obj_t *survey_enter(void *arg)
         lv_obj_add_event_cb(s_bs->rows[i].row, lora_survey_detail_cb, LV_EVENT_LONG_PRESSED, (void *)(intptr_t)i);
     }
 
-    nocsif_app_lora_pill(content, "Reset survey", lora_survey_reset_cb);
+    nocsif_app_lora_pill(content, TR("Reset survey"), lora_survey_reset_cb);
 
     nocsif_lora_set_survey(true);   /* auto-start; stopped on exit */
 

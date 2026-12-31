@@ -63,11 +63,29 @@ static volatile int                 s_progress;                   /* 0..100 */
 static const char * volatile        s_status   = "";              /* always a string literal */
 static volatile bool                s_sd_present;
 static volatile uint32_t            s_sd_size;
-static char                         s_sd_ver[32];                 /* written by the worker, read by the UI */
+static char                         s_sd_ver[32];                 /* worker-written, UI-read */
 
-/* Aligned, DMA-capable buffer so the card read streams straight into it without the SPI
- * driver needing to allocate a bounce buffer. Worker-task use only. */
-static uint8_t                      s_buf[OTA_CHUNK] __attribute__((aligned(64)));  /* worker-only */
+/* The install's staging chunk, allocated for the install only (ota_chunk_alloc): as .bss it took 4 KB out of the
+ * contiguous internal-DMA pool of every boot (docs/RAM-BUDGET.md row 2d).
+ * 64-byte aligned + DMA-capable internal RAM so the SD read DMAs STRAIGHT into it with no bounce:
+ * spi_master only allocates an internal-DMA bounce buffer when the target is not DMA-capable OR not
+ * aligned, and under int-DMA fragmentation that alloc can fault. Aligning it means FatFs's direct
+ * multi-sector DATA read needs no bounce. NOTE: WiFi is no longer yielded for the read (the yield
+ * machinery was deleted with the resident-BLE-controller model, RAM-BUDGET.md remake #5), so this
+ * aligned staging buffer is the sole guarantee the streaming read stays bounce-free. Only the small FAT
+ * directory reads inside fopen use FatFs's own window buffer; verify an OTA install with WiFi ASSOCIATED
+ * on-device (RAM-BUDGET.md conflict C6).
+ * No internal block left → PSRAM: slower (IDF writes flash from PSRAM in 32-byte pieces), but an update must
+ * never be refused for 4 KB. */
+static uint8_t *ota_chunk_alloc(void)
+{
+    uint8_t *b = heap_caps_aligned_alloc(64, OTA_CHUNK, MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (!b) {
+        ESP_LOGW(TAG, "OTA: no internal staging chunk — using PSRAM (slower)");
+        b = heap_caps_aligned_alloc(64, OTA_CHUNK, MALLOC_CAP_SPIRAM);
+    }
+    return b;
+}
 
 /* ---- GitHub download worker state (worker writes, UI reads plain) --------------------------- */
 typedef enum { WEB_NONE = 0, WEB_CHECK, WEB_DOWNLOAD, WEB_SCAN } web_req_t;
@@ -193,15 +211,20 @@ static void do_install(void)
     bool             have_handle   = false;
     esp_ota_handle_t h             = 0;
     FILE            *f             = NULL;
+    uint8_t         *buf           = NULL;
     const char      *err           = NULL;
     long             sz            = 0;
     size_t           written       = 0;
     esp_err_t        e             = ESP_OK;
 
-    /* Pause the UI-liveness watchdog for the duration of the flash write below: erasing/writing
-     * flash disables the cache the LVGL pet-timer runs from, so it can't pet even though nothing
-     * is actually wrong — left running, the watchdog would panic mid-install. Every exit path
-     * below re-arms it (except success, which reboots anyway). */
+    /* The streaming read below DMAs each chunk straight into the aligned buf (bounce-free); WiFi is no
+     * longer yielded for it (the yield machinery was deleted with the resident-BLE model). See the ota_chunk_alloc
+     * note re: verifying an install with WiFi associated on-device.
+     *
+     * Pause the UI-liveness watchdog for the duration: the flash erase/write below repeatedly disables
+     * the cache the LVGL task's pet-timer runs from, so it cannot pet even though nothing is wrong —
+     * the watchdog would otherwise panic mid-install (the other crash root cause). Resumed on every
+     * exit below (on success we reboot anyway). */
     nocsif_reliability_ui_liveness_suspend(true);
     wdt_suspended = true;
 
@@ -209,6 +232,8 @@ static void do_install(void)
     sd_held = true;
 
     const char *used = NULL;
+    buf = ota_chunk_alloc();
+    if (!buf) { err = "low memory"; goto fail; }
     f = sd_open_image(&used);
     if (!f) { err = "no firmware.bin on card"; goto fail; }
     ESP_LOGI(TAG, "OTA: installing %s", used);
@@ -233,9 +258,9 @@ static void do_install(void)
     ESP_LOGW(TAG, "OTA: writing %ld bytes to %s (sequential erase-on-write)", sz, tgt->label);
     s_status = "writing\xE2\x80\xA6";
     for (;;) {
-        size_t got = fread(s_buf, 1, sizeof s_buf, f);
-        if (got == 0) break;                       /* end of file (a short read is caught below) */
-        e = esp_ota_write(h, s_buf, got);          /* erases then writes this sector */
+        size_t got = fread(buf, 1, OTA_CHUNK, f);
+        if (got == 0) break;                       /* EOF (or read error — caught by the size check) */
+        e = esp_ota_write(h, buf, got);            /* erases this sector then writes it */
         if (e != ESP_OK) { ESP_LOGE(TAG, "esp_ota_write: %s", esp_err_to_name(e));
                            err = "flash write failed"; goto fail; }
         written += got;
@@ -273,6 +298,7 @@ fail:
     s_status = err ? err : "install failed";
 fail_kept_status:
     if (f)            fclose(f);
+    heap_caps_free(buf);
     if (have_handle)  esp_ota_abort(h);
     if (sd_held)      sd_drop();
     if (wdt_suspended) nocsif_reliability_ui_liveness_suspend(false);   /* always re-arm on the way out */

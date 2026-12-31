@@ -1,4 +1,5 @@
 /* hunt_lte.h */
+#include "i18n.h"
 #include "apps/hunt_lte.h"
 
 #include <math.h>
@@ -54,10 +55,10 @@ const cellscan_cell_t *hunt_lte_tower(const hunt_lte_t *h, int number)
 static void phone_name(const struct phone_seen *p, char *s, size_t n)
 {
     const int32_t khz = p->carrier ? (p->at.from + p->at.to) / 2 : p->khz;      /* on a carrier its own place says nothing */
-    snprintf(s, n, "%s %ld.%ld MHz", p->carrier ? "phones on" : "phone at", (long)(khz / 1000), (long)(khz % 1000 / 100));
+    snprintf(s, n, TR("%s %ld.%ld MHz"), p->carrier ? TR("phones on") : TR("phone at"), (long)(khz / 1000), (long)(khz % 1000 / 100));
 }
 
-static const char *near_word(int score) { return score < 15 ? "far away" : score < 35 ? "somewhere near" : score < 60 ? "close" : score < 85 ? "very close" : "right here"; }
+static const char *near_word(int score) { return score < 15 ? TR("far away") : score < 35 ? TR("somewhere near") : score < 60 ? TR("close") : score < 85 ? TR("very close") : TR("right here"); }
 
 void hunt_lte_row(const hunt_lte_t *h, int number, live_row_t *r)
 {
@@ -67,11 +68,11 @@ void hunt_lte_row(const hunt_lte_t *h, int number, live_row_t *r)
         const struct phone_seen *p = &h->seen[number];
         const unsigned s = age_of(p->ms) / 1000;
         const int score = p->score, bars = score < 8 ? 0 : score < 25 ? 1 : score < 45 ? 2 : score < 65 ? 3 : 4;
-        char t[64], ago[16] = "now";
-        if (s >= 2) snprintf(ago, sizeof ago, "%u s ago", s);
+        char t[96], ago[24];
+        snprintf(ago, sizeof ago, s >= 2 ? TR("%u s ago") : TR("now"), s);
         phone_name(p, t, sizeof t);
         nocsif_app_label_set(r->name, t);
-        snprintf(t, sizeof t, "%s " NOCSIF_DOT " %s%s", near_word(score), ago, p->carrier ? " " NOCSIF_DOT " a tower's carrier" : "");
+        snprintf(t, sizeof t, "%s " NOCSIF_DOT " %s%s", near_word(score), ago, p->carrier ? TR(" " NOCSIF_DOT " a tower's carrier") : "");
         nocsif_app_label_set(r->meta, t);
         lte_row_bars(r, s < 10 ? bars : 0);
     } else return;
@@ -84,8 +85,8 @@ const char *hunt_lte_status(const hunt_lte_t *h, bool *active)
     const int towers = (int)h->box.ncells;
     *active = false;
     if (!nocsif_ltemode_active()) {
-        if (h->armed && lv_tick_elaps(h->armed_ms) < ARMED_MS) return h->why ? h->why : "tap again: it restarts, then open Signal Hunt";
-        return towers ? "towers of the last search " NOCSIF_DOT " tap one to hunt it in LTE Mode" : "no towers yet " NOCSIF_DOT " enter LTE Mode to find some";
+        if (h->armed && lv_tick_elaps(h->armed_ms) < ARMED_MS) return h->why ? h->why : TR("tap again: it restarts, then open Signal Hunt");
+        return towers ? TR("towers of the last search " NOCSIF_DOT " tap one to hunt it in LTE Mode") : TR("no towers yet " NOCSIF_DOT " enter LTE Mode to find some");
     }
     struct nomodem_now n;
     nomodem_now(&n);
@@ -94,11 +95,11 @@ const char *hunt_lte_status(const hunt_lte_t *h, bool *active)
     int send = 0;
     for (int i = 0; i < h->nseen; i++) send += age_of(h->seen[i].ms) < 10000;
     if (n.job == NOMODEM_SCAN) {
-        if (n.part >= 0) snprintf(s, sizeof s, "tower search: %d%% " NOCSIF_DOT " tap one to hunt it", n.part / 10);
-        else             snprintf(s, sizeof s, "tower search " NOCSIF_DOT " tap one to hunt it");
-    } else if (!h->begun || (n.job == NOMODEM_PHONES && !n.ready)) snprintf(s, sizeof s, "getting ready to hear phones");
-    else if (send) snprintf(s, sizeof s, "%d place%s where phones send " NOCSIF_DOT " tap one to hunt", send, send == 1 ? "" : "s");
-    else           snprintf(s, sizeof s, "listening for phones%s", towers ? " " NOCSIF_DOT " or tap a tower" : "");
+        if (n.part >= 0) snprintf(s, sizeof s, TR("tower search: %d%% " NOCSIF_DOT " tap one to hunt it"), n.part / 10);
+        else             snprintf(s, sizeof s, TR("tower search " NOCSIF_DOT " tap one to hunt it"));
+    } else if (!h->begun || (n.job == NOMODEM_PHONES && !n.ready)) snprintf(s, sizeof s, TR("getting ready to hear phones"));
+    else if (send) snprintf(s, sizeof s, TR("%d place%s where phones send " NOCSIF_DOT " tap one to hunt"), send, send == 1 ? "" : "s");
+    else           snprintf(s, sizeof s, TR("listening for phones%s"), towers ? TR(" " NOCSIF_DOT " or tap a tower") : "");
     return s;
 }
 
@@ -193,18 +194,18 @@ const char *hunt_lte_waits(const hunt_lte_t *h, bool dial)
 {
     struct nomodem_now n;
     nomodem_now(&n);
-    if (n.rc != 0) return dial ? "no receiver" : lte_trouble(&n);
-    if (!h->begun) return dial ? "one moment" : "the receiver makes room";
-    if (h->phone && !n.ready) return dial ? "getting ready" : "learning what is always there";
-    return h->phone ? dial ? "waiting for it to send" : "silent now " NOCSIF_DOT " it shows while it sends" : dial ? "listening for the tower" : "tuning to it";
+    if (n.rc != 0) return dial ? TR("no receiver") : lte_trouble(&n);
+    if (!h->begun) return dial ? TR("one moment") : TR("the receiver makes room");
+    if (h->phone && !n.ready) return dial ? TR("getting ready") : TR("learning what is always there");
+    return h->phone ? dial ? TR("waiting for it to send") : TR("silent now " NOCSIF_DOT " it shows while it sends") : dial ? TR("listening for the tower") : TR("tuning to it");
 }
 
 void hunt_lte_level(const hunt_lte_t *h, char *s, size_t n)
 {
     struct nomodem_now now;
     nomodem_now(&now);
-    if (h->phone) snprintf(s, n, "%d dB " NOCSIF_DOT " peak %d", (int)lroundf(h->level), h->peak);
-    else          snprintf(s, n, "%d dB over noise", (now.snr_x10 + (now.snr_x10 < 0 ? -5 : 5)) / 10);
+    if (h->phone) snprintf(s, n, TR("%d dB " NOCSIF_DOT " peak %d"), (int)lroundf(h->level), h->peak);
+    else          snprintf(s, n, TR("%d dB over noise"), (now.snr_x10 + (now.snr_x10 < 0 ? -5 : 5)) / 10);
 }
 
 const cellscan_cell_t *hunt_lte_planned(void)

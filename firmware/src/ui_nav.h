@@ -132,6 +132,15 @@ lv_obj_t *nocsif_screen_scaffold(const char *title, const char *caption, lv_obj_
  * parent it overflows the right corner; use nocsif_menu_list_fit() there instead. */
 #define NOCSIF_CONTENT_INSET  26
 
+/* Touch padding (px per side, invisible) for controls drawn as a bare glyph. The panel is ~315 ppi, so a
+ * fingertip-sized target (~7 mm) is ~85 px: the 22 px back arrow and the 40-48 px glyphs need help. Tune the
+ * feel HERE, not per control. Never use these on keyboard / keypad keys: those tile edge to edge and an
+ * enlarged key steals its neighbour's taps.
+ * ⚠ LVGL only looks for a child under a finger that is inside the PARENT's box, so padding past the parent's
+ * edge does nothing: give the parent real padding too (see the Control Center transport row). */
+#define NOCSIF_HIT_PAD_BACK   40      /* header back arrow: owns the whole top-left corner */
+#define NOCSIF_HIT_PAD_GLYPH  28      /* transport / keynote / volume glyphs               */
+
 /* Add an inset menu list (flex column, NOCSIF_CONTENT_INSET inset, no dividers of its own) to
  * a scaffold content container; append rows to it with nocsif_menu_add_row(). Returns the list.
  * The list is sized to the full panel width and self-insets, so it is correct ONLY inside an
